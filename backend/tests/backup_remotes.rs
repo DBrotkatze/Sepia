@@ -1,0 +1,1219 @@
+//! Remote copy destinations beyond S3: a WebDAV folder, a local directory,
+//! several destinations side by side, and SFTP against an in-process SSH
+//! server whose host key is the tracked test key.
+use axum::{
+    Router,
+    body::Bytes,
+    extract::{Path as WebPath, Request, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::put,
+};
+use base64::Engine;
+use russh::keys::{HashAlg, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId};
+use russh_sftp::protocol::{
+    Attrs, Data, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString, Status,
+    StatusCode as SftpCode, Version,
+};
+use sepia_gateway::{
+    KeyStore, Store,
+    server::{AppState, app},
+    store::UserRole,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tempfile::tempdir;
+use tokio::{net::TcpListener, sync::Mutex};
+
+const ADMIN_PASSWORD: &str = "correct horse battery";
+const RECOVERY_PHRASE: &str = "recovery phrase for the gateway archive";
+/// A throwaway ed25519 key: the SSH server's host key and, in the key-login
+/// test, the user's private key.
+const HOST_KEY: &str = include_str!("fixtures/sftp-test-host-key");
+
+async fn test_app(directory: &Path) -> (AppState, String) {
+    let store = Store::connect(&directory.join("sepia.db")).await.unwrap();
+    store.verify_keystore(&KeyStore::testing()).await.unwrap();
+    store
+        .bootstrap("admin", ADMIN_PASSWORD, "backup-test", "backup-test")
+        .await
+        .unwrap();
+    store
+        .create_user("viewer", ADMIN_PASSWORD, UserRole::Viewer)
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store).await;
+    state.data_directory = directory.to_path_buf();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    (state, format!("http://{address}"))
+}
+
+async fn login(base: &str, username: &str) -> String {
+    let response = reqwest::Client::new()
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({"username": username, "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "login failed for {username}");
+    response
+        .headers()
+        .get("set-cookie")
+        .expect("a session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn enable_backups(client: &reqwest::Client, base: &str, admin: &str) {
+    let response = client
+        .post(format!("{base}/api/v1/backups/recovery"))
+        .header("cookie", admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+}
+
+/// Creates one backup and returns the record as the gateway reports it.
+async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
+    let response = client
+        .post(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .json(&json!({"include_bodies": false}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let record: Value = response.json().await.unwrap();
+    assert_eq!(status, 200, "backup must be created: {record}");
+    record
+}
+
+/// Adds an enabled destination, returning its id or the refusal.
+async fn add_destination(
+    client: &reqwest::Client,
+    base: &str,
+    admin: &str,
+    name: &str,
+    target: Value,
+) -> Result<String, (StatusCode, Value)> {
+    let response = client
+        .post(format!("{base}/api/v1/backups/remotes"))
+        .header("cookie", admin)
+        .json(&json!({"name": name, "enabled": true, "target": target}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    match status {
+        StatusCode::CREATED => Ok(body["id"].as_str().unwrap().to_string()),
+        _ => Err((status, body)),
+    }
+}
+
+async fn add_local(
+    client: &reqwest::Client,
+    base: &str,
+    admin: &str,
+    name: &str,
+    directory: &Path,
+) -> String {
+    add_destination(
+        client,
+        base,
+        admin,
+        name,
+        json!({"kind": "local", "directory": directory}),
+    )
+    .await
+    .expect("a local destination in an existing folder is accepted")
+}
+
+async fn set_enabled(client: &reqwest::Client, base: &str, admin: &str, id: &str, enabled: bool) {
+    let response = client
+        .post(format!("{base}/api/v1/backups/remotes/{id}/enabled"))
+        .header("cookie", admin)
+        .json(&json!({"enabled": enabled}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204, "toggling {id}");
+}
+
+// ---------------------------------------------------------------------------
+// WebDAV: Basic auth, PUT/GET on a folder the first MKCOL creates
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Dav {
+    root: PathBuf,
+    /// Whether the folder exists; the first MKCOL creates it.
+    directory_created: Arc<AtomicBool>,
+    /// When set, every PUT answers 500: an upstream that is up but broken.
+    failing: Arc<AtomicBool>,
+}
+
+fn authorized(headers: &HeaderMap) -> bool {
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("dav-user:dav-pass")
+    );
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        == Some(expected.as_str())
+}
+
+async fn put_object(
+    State(dav): State<Dav>,
+    WebPath(key): WebPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    if !dav.directory_created.load(Ordering::SeqCst) {
+        return StatusCode::NOT_FOUND;
+    }
+    if dav.failing.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    let object = dav.root.join(&key);
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(object, &body).unwrap();
+    StatusCode::CREATED
+}
+
+async fn get_object(
+    State(dav): State<Dav>,
+    WebPath(key): WebPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match std::fs::read(dav.root.join(&key)) {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `MKCOL` has no method-router constant, so it is the route's fallback.
+async fn make_collection(State(dav): State<Dav>, request: Request) -> StatusCode {
+    if request.method().as_str() != "MKCOL" {
+        return StatusCode::METHOD_NOT_ALLOWED;
+    }
+    if !authorized(request.headers()) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    dav.directory_created.store(true, Ordering::SeqCst);
+    StatusCode::CREATED
+}
+
+async fn mock_webdav(root: PathBuf) -> (String, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let directory_created = Arc::new(AtomicBool::new(false));
+    let failing = Arc::new(AtomicBool::new(false));
+    let router = Router::new()
+        .route(
+            "/dav/{*key}",
+            put(put_object).get(get_object).fallback(make_collection),
+        )
+        .with_state(Dav {
+            root,
+            directory_created: directory_created.clone(),
+            failing: failing.clone(),
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, router).into_future());
+    (format!("http://{address}"), directory_created, failing)
+}
+
+#[tokio::test]
+async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let store = directory.path().join("webdav");
+    std::fs::create_dir_all(&store).unwrap();
+    let (dav, folder_created, _failing) = mock_webdav(store.clone()).await;
+    let target = |password: &str| json!({"kind": "webdav", "url": format!("{dav}/dav/sepia/"), "username": "dav-user", "password": password});
+
+    // Credentials the server refuses are reported as an authentication
+    // failure, once: a refused login is never retried.
+    let wrong = add_destination(&client, &base, &admin, "WebDAV", target("dav-wrong"))
+        .await
+        .expect("the destination itself is stored");
+    enable_backups(&client, &base, &admin).await;
+    let refused = create_backup(&client, &base, &admin).await;
+    assert_eq!(refused["remote"], "failed", "{}", refused["error"]);
+    assert_eq!(refused["remotes"][0]["id"], wrong.as_str());
+    assert_eq!(refused["remotes"][0]["remote"], "failed");
+    assert_eq!(refused["remotes"][0]["code"], "auth_failed");
+    assert_eq!(refused["remotes"][0]["error"], "WebDAV returned HTTP 401");
+    assert_eq!(refused["remotes"][0]["attempts"], 1);
+
+    // The real credentials, and a folder that does not exist yet: the first
+    // copy creates it.
+    let removed = client
+        .delete(format!("{base}/api/v1/backups/remotes/{wrong}"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+    let id = add_destination(&client, &base, &admin, "WebDAV", target("dav-pass"))
+        .await
+        .expect("the destination is stored");
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    assert_eq!(created["remotes"][0]["id"], id.as_str());
+    let backup_id = created["id"].as_str().unwrap();
+    let archive = directory
+        .path()
+        .join("backups")
+        .join(format!("{backup_id}.sepia"));
+    let local = std::fs::read(&archive).unwrap();
+    let remote = std::fs::read(store.join("sepia").join(format!("{backup_id}.sepia"))).unwrap();
+    assert_eq!(local, remote);
+    assert!(folder_created.load(Ordering::SeqCst));
+
+    // A backup that only exists on the destination is fetched back and
+    // restore-checked from that copy.
+    std::fs::remove_file(&archive).unwrap();
+    let checked = client
+        .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checked.status(), 200);
+    assert_eq!(std::fs::read(&archive).unwrap(), remote);
+}
+
+#[tokio::test]
+async fn local_destination_copies_into_an_existing_folder_only() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let copies = directory.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::create_dir_all(directory.path().join("backups").join("nested")).unwrap();
+
+    let refusal = |target: Value| {
+        let client = client.clone();
+        let base = base.clone();
+        let admin = admin.clone();
+        async move {
+            let response = client
+                .post(format!("{base}/api/v1/backups/remotes"))
+                .header("cookie", &admin)
+                .json(&json!({"name": "Folder", "target": target}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            (
+                status,
+                body["error"]["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+    };
+    for (target, code) in [
+        (
+            json!({"kind": "local", "directory": directory.path().join("missing")}),
+            "local_missing",
+        ),
+        (
+            json!({"kind": "local", "directory": "relative/folder"}),
+            "local_invalid",
+        ),
+        (
+            json!({"kind": "local", "directory": directory.path().join("backups")}),
+            "local_inside_backups",
+        ),
+        (
+            json!({"kind": "local", "directory": directory.path().join("backups").join("nested")}),
+            "local_inside_backups",
+        ),
+    ] {
+        assert_eq!(
+            refusal(target).await,
+            (StatusCode::BAD_REQUEST, code.to_string())
+        );
+    }
+
+    let id = add_local(&client, &base, &admin, "NAS", &copies).await;
+    enable_backups(&client, &base, &admin).await;
+    let created = create_backup(&client, &base, &admin).await;
+    let backup_id = created["id"].as_str().unwrap();
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    assert_eq!(created["remotes"][0]["remote"], "uploaded");
+    let archive = std::fs::read(
+        directory
+            .path()
+            .join("backups")
+            .join(format!("{backup_id}.sepia")),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(copies.join(format!("{backup_id}.sepia"))).unwrap(),
+        archive
+    );
+    // Nothing a finished copy left behind.
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+
+    // Disabling the destination stops the copy; the list still shows it.
+    set_enabled(&client, &base, &admin, &id, false).await;
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["remotes"].as_array().unwrap().len(), 1);
+    assert_eq!(status["remotes"][0]["enabled"], false);
+    assert_eq!(
+        status["remotes"][0]["target"]["directory"],
+        copies.to_str().unwrap()
+    );
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "not_configured");
+    assert_eq!(created["remotes"].as_array().unwrap().len(), 0);
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 1);
+    // Enabling it again resumes the copies.
+    set_enabled(&client, &base, &admin, &id, true).await;
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded");
+    assert_eq!(std::fs::read_dir(&copies).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn several_destinations_each_report_their_own_outcome() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let copies = directory.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let store = directory.path().join("webdav");
+    std::fs::create_dir_all(&store).unwrap();
+    let (dav, _created, failing) = mock_webdav(store).await;
+    failing.store(true, Ordering::SeqCst);
+
+    let local = add_local(&client, &base, &admin, "NAS", &copies).await;
+    let webdav = add_destination(
+        &client,
+        &base,
+        &admin,
+        "WebDAV",
+        json!({"kind": "webdav", "url": format!("{dav}/dav/sepia/"), "username": "dav-user", "password": "dav-pass"}),
+    )
+    .await
+    .expect("the destination is stored");
+    enable_backups(&client, &base, &admin).await;
+
+    // One destination takes the copy while the other answers 500: the backup
+    // is partial, and each destination is reported on its own.
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "partial");
+    let remotes = created["remotes"].as_array().unwrap();
+    assert_eq!(remotes.len(), 2);
+    assert_eq!(remotes[0]["id"], local.as_str());
+    assert_eq!(remotes[0]["name"], "NAS");
+    assert_eq!(remotes[0]["remote"], "uploaded");
+    assert_eq!(remotes[1]["id"], webdav.as_str());
+    assert_eq!(remotes[1]["name"], "WebDAV");
+    assert_eq!(remotes[1]["remote"], "failed");
+    assert_eq!(remotes[1]["code"], "http_status");
+    assert_eq!(remotes[1]["error"], "WebDAV returned HTTP 500");
+    assert_eq!(remotes[1]["attempts"], 3);
+    let error = created["error"].as_str().unwrap();
+    assert!(error.starts_with("remote upload failed: "), "{error}");
+    assert!(
+        error.contains("WebDAV: WebDAV returned HTTP 500"),
+        "{error}"
+    );
+    assert!(!error.contains("NAS"), "{error}");
+    // The same record, once listed.
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["backups"][0]["remote"], "partial");
+    assert_eq!(status["backups"][0]["remotes"][1]["code"], "http_status");
+
+    // With the local folder gone as well, no destination took the copy.
+    std::fs::remove_dir_all(&copies).unwrap();
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "failed");
+    let remotes = created["remotes"].as_array().unwrap();
+    assert_eq!(remotes[0]["remote"], "failed");
+    assert_eq!(remotes[0]["code"], "local_unavailable");
+    assert_eq!(remotes[0]["attempts"], 1);
+    assert_eq!(remotes[1]["code"], "http_status");
+    let error = created["error"].as_str().unwrap();
+    assert!(error.contains("NAS: local copy failed"), "{error}");
+    assert!(
+        error.contains("WebDAV: WebDAV returned HTTP 500"),
+        "{error}"
+    );
+
+    // Without an enabled destination a backup stays on the gateway only.
+    set_enabled(&client, &base, &admin, &local, false).await;
+    set_enabled(&client, &base, &admin, &webdav, false).await;
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "not_configured");
+    assert_eq!(created["remotes"].as_array().unwrap().len(), 0);
+    assert_eq!(created["error"], "");
+}
+
+#[tokio::test]
+async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let first = directory.path().join("first");
+    let second = directory.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    add_local(&client, &base, &admin, "First", &first).await;
+    add_local(&client, &base, &admin, "Second", &second).await;
+    enable_backups(&client, &base, &admin).await;
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    let backup_id = created["id"].as_str().unwrap();
+    let archive = directory
+        .path()
+        .join("backups")
+        .join(format!("{backup_id}.sepia"));
+    let first_copy = first.join(format!("{backup_id}.sepia"));
+    let second_copy = second.join(format!("{backup_id}.sepia"));
+    assert!(first_copy.is_file() && second_copy.is_file());
+
+    // Only the second destination holds a copy.
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::remove_file(&first_copy).unwrap();
+    let checked = client
+        .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checked.status(), 200);
+    assert_eq!(
+        std::fs::read(&archive).unwrap(),
+        std::fs::read(&second_copy).unwrap()
+    );
+
+    // Nowhere left to fetch from: the record is reported missing, not as a
+    // failed transfer.
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::remove_file(&second_copy).unwrap();
+    let checked = client
+        .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checked.status(), 400);
+    assert!(
+        checked
+            .text()
+            .await
+            .unwrap()
+            .contains("remote backup not found")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SFTP: an in-process SSH server with an in-memory SFTP filesystem
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct SftpStore {
+    files: HashMap<String, Vec<u8>>,
+    directories: HashSet<String>,
+}
+
+#[derive(Clone)]
+struct SshServer {
+    store: Arc<Mutex<SftpStore>>,
+}
+
+impl russh::server::Server for SshServer {
+    type Handler = SshSession;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+        SshSession {
+            store: self.store.clone(),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+struct SshSession {
+    store: Arc<Mutex<SftpStore>>,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+impl russh::server::Handler for SshSession {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.lock().await.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Some(channel) = self.channels.lock().await.remove(&channel_id) else {
+            return session.channel_failure(channel_id);
+        };
+        if name != "sftp" {
+            return session.channel_failure(channel_id);
+        }
+        session.channel_success(channel_id)?;
+        russh_sftp::server::run(
+            channel.into_stream(),
+            MemorySftp {
+                store: self.store.clone(),
+                handles: HashMap::new(),
+                next_handle: 0,
+            },
+        )
+        .await;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum OpenFile {
+    Read { path: String },
+    Write { path: String, data: Vec<u8> },
+}
+
+/// An SFTP server over the shared in-memory store. A file may only be created
+/// inside a directory the server knows, so the gateway's "create the missing
+/// directory and retry" path is exercised for real.
+struct MemorySftp {
+    store: Arc<Mutex<SftpStore>>,
+    handles: HashMap<Vec<u8>, OpenFile>,
+    next_handle: u32,
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("")
+}
+
+fn ok(id: u32) -> Status {
+    Status {
+        id,
+        status_code: SftpCode::Ok,
+        error_message: "Ok".to_string(),
+        language_tag: "en-US".to_string(),
+    }
+}
+
+fn size(id: u32, size: u64) -> Attrs {
+    Attrs {
+        id,
+        attrs: FileAttributes {
+            size: Some(size),
+            ..Default::default()
+        },
+    }
+}
+
+/// One length-prefixed string of an `extended` request, and what follows it.
+fn take_string(bytes: &[u8]) -> Option<(&[u8], String)> {
+    let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    let text = bytes.get(4..4 + length)?;
+    Some((
+        &bytes[4 + length..],
+        String::from_utf8_lossy(text).into_owned(),
+    ))
+}
+
+/// The two length-prefixed strings a `posix-rename` request carries.
+fn extended_strings(data: &[u8]) -> Option<(String, String)> {
+    let (rest, first) = take_string(data)?;
+    let (_, second) = take_string(rest)?;
+    Some((first, second))
+}
+
+impl russh_sftp::server::Handler for MemorySftp {
+    type Error = SftpCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        SftpCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        let mut version = Version::new();
+        version
+            .extensions
+            .insert("posix-rename@openssh.com".to_string(), "1".to_string());
+        Ok(version)
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: SftpString,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let path = filename.to_string();
+        let file = if pflags.contains(OpenFlags::WRITE) {
+            if !self.store.lock().await.directories.contains(parent(&path)) {
+                return Err(SftpCode::NoSuchFile);
+            }
+            OpenFile::Write {
+                path,
+                data: Vec::new(),
+            }
+        } else {
+            if !self.store.lock().await.files.contains_key(&path) {
+                return Err(SftpCode::NoSuchFile);
+            }
+            OpenFile::Read { path }
+        };
+        self.next_handle += 1;
+        let handle = self.next_handle.to_be_bytes().to_vec();
+        self.handles.insert(handle.clone(), file);
+        Ok(Handle {
+            id,
+            handle: SftpHandle::from(handle),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        if let Some(OpenFile::Write { path, data }) = self.handles.remove(handle.as_bytes()) {
+            self.store.lock().await.files.insert(path, data);
+        }
+        Ok(ok(id))
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let Some(OpenFile::Read { path }) = self.handles.get(handle.as_bytes()) else {
+            return Err(SftpCode::Failure);
+        };
+        let store = self.store.lock().await;
+        let Some(bytes) = store.files.get(path) else {
+            return Err(SftpCode::NoSuchFile);
+        };
+        if offset >= bytes.len() as u64 {
+            return Err(SftpCode::Eof);
+        }
+        let end = (offset + len as u64).min(bytes.len() as u64) as usize;
+        Ok(Data {
+            id,
+            data: bytes[offset as usize..end].to_vec(),
+        })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        let Some(OpenFile::Write { data: buffer, .. }) = self.handles.get_mut(handle.as_bytes())
+        else {
+            return Err(SftpCode::Failure);
+        };
+        let end = offset as usize + data.len();
+        if buffer.len() < end {
+            buffer.resize(end, 0);
+        }
+        buffer[offset as usize..end].copy_from_slice(&data);
+        Ok(ok(id))
+    }
+
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+        match self.store.lock().await.files.get(&path.to_string()) {
+            Some(bytes) => Ok(size(id, bytes.len() as u64)),
+            None => Err(SftpCode::NoSuchFile),
+        }
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: SftpString,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        self.store.lock().await.directories.insert(path.to_string());
+        Ok(ok(id))
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: SftpString,
+        newpath: SftpString,
+    ) -> Result<Status, Self::Error> {
+        let mut store = self.store.lock().await;
+        match store.files.remove(&oldpath.to_string()) {
+            Some(bytes) => {
+                store.files.insert(newpath.to_string(), bytes);
+                Ok(ok(id))
+            }
+            None => Err(SftpCode::NoSuchFile),
+        }
+    }
+
+    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
+        self.store.lock().await.files.remove(&filename.to_string());
+        Ok(ok(id))
+    }
+
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
+        Ok(Name {
+            id,
+            files: vec![russh_sftp::protocol::File::dummy(path)],
+        })
+    }
+
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" {
+            return Err(SftpCode::OpUnsupported);
+        }
+        let (oldpath, newpath) = extended_strings(&data).ok_or(SftpCode::BadMessage)?;
+        self.rename(id, SftpString::from(oldpath), SftpString::from(newpath))
+            .await
+            .map(Packet::Status)
+    }
+}
+
+/// An SSH server on a loopback port with the tracked test key as host key.
+async fn mock_sftp(store: Arc<Mutex<SftpStore>>) -> u16 {
+    let mut config = russh::server::Config::default();
+    config.keys = vec![PrivateKey::from_openssh(HOST_KEY).unwrap()];
+    config.auth_rejection_time = Duration::from_secs(1);
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = SshServer { store };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(Arc::new(config), &listener).await;
+    });
+    port
+}
+
+fn sftp_target(port: u16, auth: &str, host_key: &str, path: &str) -> Value {
+    json!({
+        "kind": "sftp", "host": "127.0.0.1", "port": port, "path": path, "auth": auth,
+        "host_key": host_key, "username": "user", "password": "pw", "private_key": HOST_KEY,
+    })
+}
+
+#[tokio::test]
+async fn sftp_destination_copies_only_with_the_saved_host_key() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let store = Arc::new(Mutex::new(SftpStore {
+        files: HashMap::new(),
+        directories: HashSet::from(["/srv/backups".to_string()]),
+    }));
+    let port = mock_sftp(store.clone()).await;
+
+    // The fingerprint is read before anything is saved.
+    let read: Value = client
+        .post(format!("{base}/api/v1/backups/remotes/sftp-host-key"))
+        .header("cookie", &admin)
+        .json(&json!({"host": "127.0.0.1", "port": port}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fingerprint = read["fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(
+        fingerprint,
+        PrivateKey::from_openssh(HOST_KEY)
+            .unwrap()
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string()
+    );
+    // A host nobody answers on is reported, not left waiting.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let unreadable = client
+        .post(format!("{base}/api/v1/backups/remotes/sftp-host-key"))
+        .header("cookie", &admin)
+        .json(&json!({"host": "127.0.0.1", "port": closed_port}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unreadable.status(), 400);
+    assert_eq!(
+        unreadable.json::<Value>().await.unwrap()["error"]["code"],
+        "host_key_unreadable"
+    );
+
+    // Password login.
+    let id = add_destination(
+        &client,
+        &base,
+        &admin,
+        "SFTP",
+        sftp_target(port, "password", &fingerprint, "/srv/backups"),
+    )
+    .await
+    .expect("the destination is stored");
+    enable_backups(&client, &base, &admin).await;
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    assert_eq!(created["remotes"][0]["remote"], "uploaded");
+    let backup_id = created["id"].as_str().unwrap();
+    let local = std::fs::read(
+        directory
+            .path()
+            .join("backups")
+            .join(format!("{backup_id}.sepia")),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .await
+            .files
+            .get(&format!("/srv/backups/{backup_id}.sepia"))
+            .unwrap(),
+        &local
+    );
+    assert!(
+        !store
+            .lock()
+            .await
+            .files
+            .keys()
+            .any(|path| path.ends_with(".tmp")),
+        "the staged name must not survive the copy"
+    );
+
+    // Private-key login with the same destination.
+    let edited = client
+        .put(format!("{base}/api/v1/backups/remotes/{id}"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "SFTP", "enabled": true, "target": sftp_target(port, "key", &fingerprint, "/srv/backups")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), 204);
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    let key_backup = created["id"].as_str().unwrap();
+    assert!(
+        store
+            .lock()
+            .await
+            .files
+            .contains_key(&format!("/srv/backups/{key_backup}.sepia"))
+    );
+
+    // A fingerprint that does not match the server is refused before any
+    // credential is sent.
+    let mut wrong = fingerprint.clone();
+    let last = wrong.pop().unwrap();
+    wrong.push(if last == 'A' { 'B' } else { 'A' });
+    let edited = client
+        .put(format!("{base}/api/v1/backups/remotes/{id}"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "SFTP", "enabled": true, "target": sftp_target(port, "password", &wrong, "/srv/backups")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), 204);
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "failed");
+    assert_eq!(created["remotes"][0]["code"], "host_key_mismatch");
+    assert_eq!(created["remotes"][0]["attempts"], 1);
+    assert_eq!(
+        created["remotes"][0]["error"],
+        "SFTP host key does not match the saved fingerprint"
+    );
+    let refused_backup = created["id"].as_str().unwrap();
+    assert!(
+        !store
+            .lock()
+            .await
+            .files
+            .contains_key(&format!("/srv/backups/{refused_backup}.sepia"))
+    );
+
+    // A remote directory that does not exist yet is created once.
+    let edited = client
+        .put(format!("{base}/api/v1/backups/remotes/{id}"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "SFTP", "enabled": true, "target": sftp_target(port, "password", &fingerprint, "/srv/new")}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edited.status(), 204);
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    let new_backup = created["id"].as_str().unwrap();
+    assert!(store.lock().await.directories.contains("/srv/new"));
+    assert!(
+        store
+            .lock()
+            .await
+            .files
+            .contains_key(&format!("/srv/new/{new_backup}.sepia"))
+    );
+}
+
+#[tokio::test]
+async fn destination_changes_name_their_refusal() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let viewer = login(&base, "viewer").await;
+    let client = reqwest::Client::new();
+    let fingerprint = PrivateKey::from_openssh(HOST_KEY)
+        .unwrap()
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+
+    // Every destination change is an administrator action.
+    let denied = client
+        .post(format!("{base}/api/v1/backups/remotes"))
+        .header("cookie", &viewer)
+        .json(&json!({"name": "x", "target": {"kind": "local", "directory": "C:\\"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+
+    let refusal = |name: &'static str, target: Value| {
+        let client = client.clone();
+        let base = base.clone();
+        let admin = admin.clone();
+        async move {
+            let response = client
+                .post(format!("{base}/api/v1/backups/remotes"))
+                .header("cookie", &admin)
+                .json(&json!({"name": name, "target": target}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = response.json().await.unwrap();
+            (
+                status,
+                body["error"]["code"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        }
+    };
+    for (name, target, code) in [
+        (
+            "",
+            json!({"kind": "local", "directory": "C:\\"}),
+            "name_invalid",
+        ),
+        (
+            "SFTP",
+            sftp_target(22, "password", "", "/srv/backups"),
+            "sftp_invalid",
+        ),
+        (
+            "SFTP",
+            sftp_target(22, "token", &fingerprint, "/srv/backups"),
+            "sftp_invalid",
+        ),
+        (
+            "SFTP",
+            json!({
+                "kind": "sftp", "host": "nas", "path": "/srv", "auth": "key", "host_key": fingerprint,
+                "username": "u", "password": "", "private_key": "not a key",
+            }),
+            "sftp_key_invalid",
+        ),
+    ] {
+        assert_eq!(
+            refusal(name, target).await,
+            (StatusCode::BAD_REQUEST, code.to_string())
+        );
+    }
+
+    // A destination's type is fixed once it exists, and switching the SFTP
+    // authentication method requires the new method's secret.
+    let id = add_destination(
+        &client,
+        &base,
+        &admin,
+        "SFTP",
+        sftp_target(22, "key", &fingerprint, "/srv/backups"),
+    )
+    .await
+    .expect("a well-formed key destination is stored");
+    // The stored private key must not silently become the password: the new
+    // method's secret has to be entered.
+    let mut blank_password = sftp_target(22, "password", &fingerprint, "/srv/backups");
+    blank_password["password"] = json!("");
+    let switched = client
+        .put(format!("{base}/api/v1/backups/remotes/{id}"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "SFTP", "enabled": true, "target": blank_password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), 400);
+    assert_eq!(
+        switched.json::<Value>().await.unwrap()["error"]["code"],
+        "sftp_auth_changed"
+    );
+    let retyped = client
+        .put(format!("{base}/api/v1/backups/remotes/{id}"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "Folder", "enabled": true, "target": {"kind": "local", "directory": "C:\\"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retyped.status(), 400);
+    assert_eq!(
+        retyped.json::<Value>().await.unwrap()["error"]["code"],
+        "type_changed"
+    );
+
+    // An unknown or malformed id is the same as a missing destination.
+    for (method, path) in [
+        (
+            reqwest::Method::DELETE,
+            "/api/v1/backups/remotes/does-not-exist",
+        ),
+        (reqwest::Method::DELETE, "/api/v1/backups/remotes/UPPER"),
+        (
+            reqwest::Method::POST,
+            "/api/v1/backups/remotes/no-such-id/enabled",
+        ),
+    ] {
+        let response = client
+            .request(method, format!("{base}{path}"))
+            .header("cookie", &admin)
+            .json(&json!({"enabled": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{path}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "not_found"
+        );
+    }
+    // The stored list is untouched by every refusal above.
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["remotes"].as_array().unwrap().len(), 1);
+    assert_eq!(status["remotes"][0]["id"], id.as_str());
+    // No credential or username is ever listed.
+    assert!(status["remotes"][0]["target"].get("private_key").is_none());
+    assert!(status["remotes"][0]["target"].get("username").is_none());
+    assert!(status["remotes"][0]["target"].get("password").is_none());
+}

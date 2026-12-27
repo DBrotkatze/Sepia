@@ -2711,6 +2711,10 @@ kbd { font-family: var(--font-mono); }
 .backup-bodies-row > span { color: var(--text-secondary); font-size: 13px; }
 .backup-form > .setting-note { margin-top: 14px; }
 .backup-form > .setting-note:first-of-type { margin-top: 12px; }
+.backup-remote-row > div { min-width: 0; }
+.backup-remote-row > div > span { overflow-wrap: anywhere; }
+.backup-remote-form { display: grid; gap: 14px; }
+.backup-remote-form textarea.field { height: auto; min-height: 110px; padding: 10px 12px; font: inherit; line-height: 1.5; resize: vertical; }
 .backup-list-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 26px; padding-top: 22px; border-top: 1px solid var(--border); }
 .backup-list-head h4 { font-size: 13px; font-weight: 600; color: var(--text); }
 .backup-list-head .database-actions { margin-top: 0; }

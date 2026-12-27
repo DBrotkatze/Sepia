@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+const { ApiError } = await import('./api.ts')
 const {
   backupConfigRequest,
   canDeleteBackup,
+  errorNotice,
   formatBackupSize,
   parseBackupStatus,
   recoveryPhraseIssue,
+  remoteDraft,
+  remoteErrorKey,
   remoteRequest,
-  remoteStateKey,
+  remoteSaveErrorKey,
+  remoteStateKeys,
+  remoteSummaryKey,
+  remoteTargetLabel,
   scheduleDraft,
   validateRemoteDraft,
 } = await import('./backup.ts')
@@ -23,6 +30,31 @@ const draft = (overrides = {}) => ({
   capGiB: '10',
   ...overrides,
 })
+
+const record = (overrides = {}) => ({
+  id: '',
+  created_at: '',
+  bytes: 0,
+  sha256: '',
+  include_bodies: true,
+  verified: true,
+  remote: 'not_configured',
+  remotes: [],
+  error: '',
+  ...overrides,
+})
+
+const fingerprint = `SHA256:${'A'.repeat(43)}`
+
+const s3Remote = { id: 'a1', name: 'S3', enabled: true, target: { kind: 's3', endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', prefix: 'backups' } }
+const webdavRemote = { id: 'b2', name: 'NAS', enabled: false, target: { kind: 'webdav', url: 'https://cloud.example.com/dav/sepia' } }
+const sftpRemote = { id: 'c3', name: 'Server', enabled: true, target: { kind: 'sftp', host: 'nas.example.com', port: 2222, path: '/srv/backups', auth: 'key', hostKey: fingerprint } }
+const localRemote = { id: 'd4', name: 'USB', enabled: true, target: { kind: 'local', directory: '/mnt/usb/sepia' } }
+
+const s3Draft = (overrides = {}) => ({ kind: 's3', name: 'S3', enabled: true, endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', prefix: 'backups', accessKey: 'key', secretKey: 'secret', ...overrides })
+const webdavDraft = (overrides = {}) => ({ kind: 'webdav', name: 'NAS', enabled: true, url: 'https://cloud.example.com/dav/sepia/', username: 'dav-user', password: 'dav-pass', ...overrides })
+const sftpDraft = (overrides = {}) => ({ kind: 'sftp', name: 'Server', enabled: true, host: 'nas.example.com', port: '22', path: '/srv/backups', auth: 'password', username: 'backup', password: 'pw', privateKey: '', hostKey: fingerprint, ...overrides })
+const localDraft = (overrides = {}) => ({ kind: 'local', name: 'USB', enabled: true, directory: '/mnt/usb/sepia', ...overrides })
 
 test('schedule draft serializes to the gateway wire shape', () => {
   const parsed = parseBackupStatus({
@@ -70,52 +102,152 @@ test('status parsing tolerates missing fields and sorts newest first', () => {
   assert.equal(empty.config.daily_time, '02:00')
   assert.equal(empty.config.include_bodies, true)
   assert.deepEqual(empty.backups, [])
+  assert.deepEqual(empty.remotes, [])
   assert.deepEqual(empty.schedule, { last_success_date: '', last_attempt_date: '', attempts: 0, last_error: '' })
-  assert.deepEqual(empty.remote, { configured: false, endpoint: '', bucket: '', region: '', prefix: '' })
 
   const parsed = parseBackupStatus({
     configured: true,
     config: 'not-an-object',
     schedule: { last_success_date: '2026-12-22', attempts: 3 },
-    remote: { configured: true, endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', prefix: '' },
+    remotes: [
+      { id: 'a1', name: 'S3', enabled: true, target: { kind: 's3', endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', prefix: '' } },
+      // A kind this console does not know is skipped, never guessed at.
+      { id: 'z9', name: 'Future', enabled: true, target: { kind: 'tape', url: 'x' } },
+      { name: 'no id', enabled: true, target: { kind: 'local', directory: '/tmp' } },
+      'not a destination',
+      { id: 'c3', name: 'Server', enabled: false, target: { kind: 'sftp', host: 'nas', path: '/srv', auth: 'key', host_key: fingerprint } },
+      { id: 'd4', name: 'USB', enabled: true, target: { kind: 'local', directory: '/mnt/usb' } },
+      { id: 'b2', name: 'NAS', enabled: true, target: { kind: 'webdav', url: 'https://cloud.example.com/dav' } },
+    ],
     backups: [
-      { id: 'older', created_at: '2026-12-21T02:00:00+00:00', bytes: 1, remote: 'uploaded' },
-      { id: 'newer', created_at: '2026-12-22T02:00:00+00:00', bytes: 2, include_bodies: true, verified: true },
+      { id: 'older', created_at: '2026-12-21T02:00:00+00:00', bytes: 1, remote: 'uploaded', remotes: [{ name: 'no id' }, { id: 'r1', name: 'S3', remote: 'failed', attempts: 3, code: 'http_status', error: 'S3 returned HTTP 500' }] },
+      { id: 'newer', created_at: '2026-12-22T02:00:00+00:00', bytes: 2, include_bodies: true, verified: true, remote: 'partial' },
       { created_at: 'no id' },
     ],
   })
   assert.deepEqual(parsed.backups.map((item) => item.id), ['newer', 'older'])
   assert.equal(parsed.backups[1].include_bodies, false)
-  assert.equal(parsed.backups[1].remote_attempts, 0)
+  assert.deepEqual(parsed.backups[1].remotes, [{ id: 'r1', name: 'S3', remote: 'failed', attempts: 3, code: 'http_status', error: 'S3 returned HTTP 500' }])
+  assert.deepEqual(parsed.backups[0].remotes, [])
   assert.equal(parsed.schedule.last_success_date, '2026-12-22')
-  assert.equal(parsed.remote.bucket, 'sepia')
+  assert.deepEqual(
+    parsed.remotes.map((item) => item.id),
+    ['a1', 'c3', 'd4', 'b2'],
+  )
+  assert.deepEqual(parsed.remotes[0].target, { kind: 's3', endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', prefix: '' })
+  // An SFTP destination without a port reads as the default one, and its
+  // fingerprint is the saved host key.
+  assert.deepEqual(parsed.remotes[1], { id: 'c3', name: 'Server', enabled: false, target: { kind: 'sftp', host: 'nas', port: 22, path: '/srv', auth: 'key', hostKey: fingerprint } })
+  assert.deepEqual(parsed.remotes[2].target, { kind: 'local', directory: '/mnt/usb' })
+  assert.deepEqual(parsed.remotes[3].target, { kind: 'webdav', url: 'https://cloud.example.com/dav' })
 })
 
-test('remote destination requires an HTTPS origin and complete credentials', () => {
-  const valid = { endpoint: 'https://objects.example.com/', bucket: 'sepia', region: 'us-east-1', accessKey: 'key', secretKey: 'secret', prefix: 'backups' }
-  assert.equal(validateRemoteDraft(valid, false), null)
-  // A configured destination keeps a stored credential when its field is
-  // blank; a new one needs both.
-  assert.equal(validateRemoteDraft({ ...valid, secretKey: '' }, true), null)
-  assert.equal(validateRemoteDraft({ ...valid, accessKey: '' }, true), null)
-  assert.equal(validateRemoteDraft({ ...valid, secretKey: '' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, accessKey: '' }, false), 'backupRemoteInvalid')
-  assert.deepEqual(remoteRequest({ ...valid, accessKey: ' ', secretKey: '' }), {
-    endpoint: 'https://objects.example.com/',
-    bucket: 'sepia',
-    region: 'us-east-1',
-    access_key: '',
-    secret_key: '',
-    prefix: 'backups',
+test('a destination draft starts empty for a new destination and prefills a saved one without its secrets', () => {
+  assert.deepEqual(remoteDraft(null, 's3'), { kind: 's3', name: '', enabled: true, endpoint: '', bucket: '', region: '', prefix: '', accessKey: '', secretKey: '' })
+  assert.deepEqual(remoteDraft(null, 'sftp'), { kind: 'sftp', name: '', enabled: true, host: '', port: '22', path: '', auth: 'password', username: '', password: '', privateKey: '', hostKey: '' })
+  // The gateway never echoes credentials or usernames: an edit shows every
+  // other field, and blank ones keep the stored values.
+  assert.deepEqual(remoteDraft(webdavRemote, 'webdav'), { kind: 'webdav', name: 'NAS', enabled: false, url: 'https://cloud.example.com/dav/sepia', username: '', password: '' })
+  assert.deepEqual(remoteDraft(sftpRemote, 'sftp'), {
+    kind: 'sftp', name: 'Server', enabled: true, host: 'nas.example.com', port: '2222', path: '/srv/backups', auth: 'key', username: '', password: '', privateKey: '', hostKey: fingerprint,
   })
-  assert.equal(remoteRequest({ ...valid }).access_key, 'key')
+  assert.equal(remoteDraft(localRemote, 'local').directory, '/mnt/usb/sepia')
+  assert.equal(remoteDraft(s3Remote, 's3').secretKey, '')
+})
+
+test('an S3 destination requires an HTTPS origin and complete credentials', () => {
+  assert.equal(validateRemoteDraft(s3Draft(), null), null)
+  // A saved destination keeps a stored credential when its field is blank; a
+  // new one needs both.
+  assert.equal(validateRemoteDraft(s3Draft({ secretKey: '' }), s3Remote), null)
+  assert.equal(validateRemoteDraft(s3Draft({ accessKey: '' }), s3Remote), null)
+  assert.equal(validateRemoteDraft(s3Draft({ secretKey: '' }), null), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ accessKey: '' }), null), 'backupRemoteInvalid')
   // Loopback HTTP is the only plain-HTTP exception.
-  assert.equal(validateRemoteDraft({ ...valid, endpoint: 'http://127.0.0.1:9000' }, false), null)
-  assert.equal(validateRemoteDraft({ ...valid, endpoint: 'http://objects.example.com' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, endpoint: 'https://user:pw@objects.example.com' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, endpoint: 'https://objects.example.com/path' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, endpoint: 'not a url' }, false), 'backupRemoteInvalid')
-  assert.equal(validateRemoteDraft({ ...valid, prefix: 'a/../b' }, false), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ endpoint: 'http://127.0.0.1:9000' }), null), null)
+  assert.equal(validateRemoteDraft(s3Draft({ endpoint: 'http://objects.example.com' }), null), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ endpoint: 'https://user:pw@objects.example.com' }), null), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ endpoint: 'https://objects.example.com/path' }), null), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ endpoint: 'not a url' }), null), 'backupRemoteInvalid')
+  assert.equal(validateRemoteDraft(s3Draft({ prefix: 'a/../b' }), null), 'backupRemoteInvalid')
+})
+
+test('every destination needs a name of at most 64 characters', () => {
+  assert.equal(validateRemoteDraft(s3Draft({ name: '  ' }), null), 'backupRemoteNameInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ name: 'x'.repeat(65) }), null), 'backupRemoteNameInvalid')
+  // The name is counted in characters, not in UTF-16 units.
+  assert.equal(validateRemoteDraft(localDraft({ name: '备'.repeat(64) }), null), null)
+  assert.equal(validateRemoteDraft(localDraft({ name: ' 备份 ' }), null), null)
+})
+
+test('a WebDAV destination requires an HTTPS directory URL and credentials', () => {
+  assert.equal(validateRemoteDraft(webdavDraft(), null), null)
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'http://localhost:8080/dav' }), null), null)
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'http://cloud.example.com/dav' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'https://user:pw@cloud.example.com/dav' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'https://cloud.example.com/dav?x=1' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'not a url' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ url: 'https://cloud.example.com/' + 'a'.repeat(2048) }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ username: '' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ password: '' }), null), 'backupRemoteWebdavInvalid')
+  assert.equal(validateRemoteDraft(webdavDraft({ username: '', password: '' }), webdavRemote), null)
+})
+
+test('an SFTP destination requires a host, a clean path, the host key and a way to authenticate', () => {
+  assert.equal(validateRemoteDraft(sftpDraft(), null), null)
+  assert.equal(validateRemoteDraft(sftpDraft({ port: '' }), null), null)
+  assert.equal(validateRemoteDraft(sftpDraft({ path: 'srv/backups/', auth: 'key', privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----' }), null), null)
+  for (const bad of [
+    { host: '' }, { host: 'a b' }, { host: 'user@nas' }, { host: 'nas/path' },
+    { port: '0' }, { port: '70000' }, { port: 'abc' },
+    { path: '' }, { path: '/srv/../etc' }, { path: '/srv/./x' }, { path: 'a//b' },
+    { hostKey: '' }, { hostKey: 'MD5:abc' }, { hostKey: `${fingerprint}=` },
+    { username: '' }, { password: '' },
+  ]) {
+    assert.equal(validateRemoteDraft(sftpDraft(bad), null), 'backupRemoteSftpInvalid', JSON.stringify(bad))
+  }
+  // A saved destination keeps its stored username and secret when blank…
+  assert.equal(validateRemoteDraft(sftpDraft({ username: '', password: '' }), { ...sftpRemote, target: { ...sftpRemote.target, auth: 'password' } }), null)
+  assert.equal(validateRemoteDraft(sftpDraft({ auth: 'key', privateKey: '' }), { ...sftpRemote, target: { ...sftpRemote.target, auth: 'key' } }), null)
+  // …but switching the authentication method needs the new method's secret.
+  assert.equal(validateRemoteDraft(sftpDraft({ username: '', password: '' }), sftpRemote), 'backupRemoteSftpInvalid')
+  assert.equal(validateRemoteDraft(sftpDraft({ auth: 'key', privateKey: '' }), { ...sftpRemote, target: { ...sftpRemote.target, auth: 'password' } }), 'backupRemoteSftpInvalid')
+  // Switching the method with the new secret entered is fine.
+  assert.equal(validateRemoteDraft(sftpDraft({ username: '', auth: 'key', privateKey: 'KEY' }), { ...sftpRemote, target: { ...sftpRemote.target, auth: 'password' } }), null)
+})
+
+test('a local destination only needs a folder path; the gateway judges the folder itself', () => {
+  assert.equal(validateRemoteDraft(localDraft(), null), null)
+  assert.equal(validateRemoteDraft(localDraft({ directory: 'relative/path' }), null), null)
+  assert.equal(validateRemoteDraft(localDraft({ directory: '  ' }), null), 'backupRemoteLocalInvalid')
+})
+
+test('a destination draft serializes to the gateway wire shape', () => {
+  assert.deepEqual(remoteRequest(s3Draft({ accessKey: ' ', secretKey: '', name: ' S3 ' })), {
+    name: 'S3',
+    enabled: true,
+    target: { kind: 's3', endpoint: 'https://objects.example.com', bucket: 'sepia', region: 'us-east-1', access_key: '', secret_key: '', prefix: 'backups' },
+  })
+  assert.deepEqual(remoteRequest(webdavDraft()), {
+    name: 'NAS',
+    enabled: true,
+    target: { kind: 'webdav', url: 'https://cloud.example.com/dav/sepia/', username: 'dav-user', password: 'dav-pass' },
+  })
+  assert.deepEqual(remoteRequest(sftpDraft({ port: '' })), {
+    name: 'Server',
+    enabled: true,
+    target: { kind: 'sftp', host: 'nas.example.com', path: '/srv/backups', auth: 'password', host_key: fingerprint, username: 'backup', password: 'pw', private_key: '' },
+  })
+  assert.deepEqual(remoteRequest(sftpDraft({ port: '2222', auth: 'key', privateKey: ' KEY ' })), {
+    name: 'Server',
+    enabled: true,
+    target: { kind: 'sftp', host: 'nas.example.com', port: 2222, path: '/srv/backups', auth: 'key', host_key: fingerprint, username: 'backup', password: '', private_key: 'KEY' },
+  })
+  assert.deepEqual(remoteRequest(localDraft({ name: ' USB ', enabled: false })), {
+    name: 'USB',
+    enabled: false,
+    target: { kind: 'local', directory: '/mnt/usb/sepia' },
+  })
 })
 
 test('recovery phrase must be long enough and confirmed', () => {
@@ -125,9 +257,7 @@ test('recovery phrase must be long enough and confirmed', () => {
 })
 
 test('deletion stops once only two verified backups remain', () => {
-  const verified = (id) => ({
-    id, created_at: '', bytes: 0, sha256: '', include_bodies: true, verified: true, remote: 'not_configured', remote_attempts: 0, error: '',
-  })
+  const verified = (id) => record({ id })
   const records = [verified('a'), verified('b'), { ...verified('c'), verified: false }]
   assert.equal(canDeleteBackup(records[0], records), false)
   assert.equal(canDeleteBackup(records[1], records), false)
@@ -136,14 +266,49 @@ test('deletion stops once only two verified backups remain', () => {
 })
 
 test('remote state and size labels follow the gateway record', () => {
-  const state = (remote) => remoteStateKey({ id: '', created_at: '', bytes: 0, sha256: '', include_bodies: true, verified: true, remote, remote_attempts: 0, error: '' })
-  assert.equal(state('not_configured'), 'backupRemoteLocal')
-  assert.equal(state('pending'), 'backupRemotePending')
-  assert.equal(state('uploaded'), 'backupRemoteUploaded')
-  assert.equal(state('failed'), 'backupRemoteFailed')
-  assert.equal(state('something-else'), 'backupRemoteLocal')
+  assert.equal(remoteSummaryKey(record({ remote: 'not_configured' })), 'backupRemoteLocal')
+  assert.equal(remoteSummaryKey(record({ remote: 'pending' })), 'backupRemotePending')
+  assert.equal(remoteSummaryKey(record({ remote: 'uploaded' })), 'backupRemoteUploaded')
+  assert.equal(remoteSummaryKey(record({ remote: 'partial' })), 'backupRemotePartial')
+  assert.equal(remoteSummaryKey(record({ remote: 'failed' })), 'backupRemoteFailed')
+  assert.equal(remoteSummaryKey(record({ remote: 'something-else' })), 'backupRemoteLocal')
+  // One destination of a record is described by the same words, and a
+  // failure by a translatable code.
+  assert.equal(remoteStateKeys.uploaded, 'backupRemoteUploaded')
+  assert.equal(remoteErrorKey('host_key_mismatch'), 'backupRemoteErrorHostKeyMismatch')
+  assert.equal(remoteErrorKey('auth_failed'), 'backupRemoteErrorAuthFailed')
+  assert.equal(remoteErrorKey('forbidden'), 'backupRemoteErrorForbidden')
+  assert.equal(remoteErrorKey('not_found'), 'backupRemoteErrorNotFound')
+  assert.equal(remoteErrorKey('http_status'), 'backupRemoteErrorHttpStatus')
+  assert.equal(remoteErrorKey('unreachable'), 'backupRemoteErrorUnreachable')
+  assert.equal(remoteErrorKey('timeout'), 'backupRemoteErrorTimeout')
+  assert.equal(remoteErrorKey('remote_error'), 'backupRemoteErrorRemoteError')
+  assert.equal(remoteErrorKey('local_unavailable'), 'backupRemoteErrorLocalUnavailable')
+  assert.equal(remoteErrorKey('something_else'), '')
+  assert.equal(remoteTargetLabel(s3Remote), 'sepia · https://objects.example.com')
+  assert.equal(remoteTargetLabel(webdavRemote), 'https://cloud.example.com/dav/sepia')
+  assert.equal(remoteTargetLabel(sftpRemote), 'nas.example.com:2222/srv/backups')
+  assert.equal(remoteTargetLabel(localRemote), '/mnt/usb/sepia')
+  assert.equal(remoteSaveErrorKey('sftp_key_invalid'), 'backupRemotePrivateKeyInvalid')
+  assert.equal(remoteSaveErrorKey('local_inside_backups'), 'backupRemoteLocalInsideBackups')
+  assert.equal(remoteSaveErrorKey('not_found'), 'backupRemoteGone')
+  assert.equal(remoteSaveErrorKey('host_key_unreadable'), 'backupRemoteHostKeyUnreadable')
+  assert.equal(remoteSaveErrorKey('type_changed'), null)
+  assert.equal(remoteSaveErrorKey(''), null)
   assert.equal(formatBackupSize(0, 'en-US'), '0 B')
   assert.equal(formatBackupSize(1024, 'en-US'), '1 KB')
   assert.equal(formatBackupSize(1536, 'en-US'), '1.5 KB')
   assert.equal(formatBackupSize(10 * 1024 ** 3 + 512 * 1024 ** 2, 'en-US'), '10.5 GB')
+})
+
+test('a failure notice is translated when the gateway named a known reason', () => {
+  const translate = (key) => `t:${key}`
+  assert.equal(errorNotice(new ApiError('local copy directory does not exist', 400, 'local_missing'), remoteSaveErrorKey, translate), 't:backupRemoteLocalMissing')
+  assert.equal(errorNotice(new ApiError('remote copy destination not found', 400, 'not_found'), remoteSaveErrorKey, translate), 't:backupRemoteGone')
+  // A reason the console does not know, an error without one and a plain
+  // failure all keep the gateway's own sentence.
+  assert.equal(errorNotice(new ApiError('something new', 400, 'brand_new_code'), remoteSaveErrorKey, translate), 'something new')
+  assert.equal(errorNotice(new ApiError('remote copy settings too large', 400), remoteSaveErrorKey, translate), 'remote copy settings too large')
+  assert.equal(errorNotice(new Error('network down'), remoteSaveErrorKey, translate), 'network down')
+  assert.equal(errorNotice('a string', remoteSaveErrorKey, translate), 'a string')
 })

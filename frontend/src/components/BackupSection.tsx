@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Download, LoaderCircle, RefreshCw, RotateCcw, ShieldCheck, Trash2, TriangleAlert, Upload } from 'lucide-react'
+import { Check, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import {
@@ -7,23 +7,32 @@ import {
   backupConfigRequest,
   backupDownloadPath,
   backupPath,
+  backupRemotePath,
   canDeleteBackup,
+  errorNotice,
   formatBackupSize,
   parseBackupStatus,
   recoveryPhraseIssue,
   remoteDraft,
+  remoteErrorKey,
   remoteRequest,
-  remoteStateKey,
+  remoteSaveErrorKey,
+  remoteStateKeys,
+  remoteSummaryKey,
+  remoteTargetLabel,
   scheduleDraft,
   validateRemoteDraft,
   type BackupIssue,
   type BackupRecord,
+  type BackupRemote,
+  type BackupRemoteKind,
   type BackupScheduleDraft,
   type BackupStatus,
   type RemoteDraft,
 } from '../backup'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
-import { Field, Modal, Toggle } from './UI'
+import { Dropdown } from './Dropdown'
+import { Field, InfoTip, Modal, Toggle } from './UI'
 import { BackupRestoreDialog } from './BackupRestoreDialog'
 
 function errorText(cause: unknown): string {
@@ -44,8 +53,9 @@ export function BackupSection() {
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryConfirm, setRecoveryConfirm] = useState('')
   const [recoveryIssue, setRecoveryIssue] = useState<BackupIssue | null>(null)
-  const [remote, setRemote] = useState<RemoteDraft>({ endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', prefix: '' })
+  const [editor, setEditor] = useState<{ remote: BackupRemote | null; draft: RemoteDraft } | null>(null)
   const [remoteIssue, setRemoteIssue] = useState<BackupIssue | null>(null)
+  const [pendingDeleteRemote, setPendingDeleteRemote] = useState<BackupRemote | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [verifyPhrase, setVerifyPhrase] = useState('')
   const [results, setResults] = useState<Record<string, string>>({})
@@ -59,10 +69,7 @@ export function BackupSection() {
     try {
       const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
       setStatus(next)
-      if (!keepDrafts) {
-        setDraft(scheduleDraft(next.config))
-        setRemote(remoteDraft(next.remote))
-      }
+      if (!keepDrafts) setDraft(scheduleDraft(next.config))
       setStatusError('')
     } catch (cause) {
       setStatusError(errorText(cause))
@@ -76,12 +83,12 @@ export function BackupSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const run = async (key: string, action: () => Promise<void>) => {
+  const run = async (key: string, action: () => Promise<void>, report: (cause: unknown) => string = errorText) => {
     setBusy(key)
     try {
       await action()
     } catch (cause) {
-      notify(errorText(cause))
+      notify(report(cause))
     } finally {
       setBusy(null)
     }
@@ -112,28 +119,92 @@ export function BackupSection() {
       await loadStatus(true)
     })
 
+  // Destination changes report the gateway's reason in the operator's language.
+  const remoteFailure = (cause: unknown) => errorNotice(cause, remoteSaveErrorKey, t)
+  // One field edit of the open destination; a corrected field clears its issue.
+  const patchDraft = (patch: Partial<RemoteDraft>) => {
+    if (!editor) return
+    setEditor({ remote: editor.remote, draft: { ...editor.draft, ...patch } as RemoteDraft })
+    setRemoteIssue(null)
+  }
   const saveRemote = () =>
-    run('remote', async () => {
-      const issue = validateRemoteDraft(remote, status?.remote.configured ?? false)
-      setRemoteIssue(issue)
-      if (issue) return
-      await api(`${backupPath()}/remote`, { method: 'PUT', body: JSON.stringify(remoteRequest(remote)) })
-      setRemote({ ...remote, secretKey: '' })
-      notify(t('backupRemoteSaved'))
-      await loadStatus(true)
-    })
+    run(
+      'remote',
+      async () => {
+        if (!editor) return
+        const issue = validateRemoteDraft(editor.draft, editor.remote)
+        setRemoteIssue(issue)
+        if (issue) return
+        await api(backupRemotePath(editor.remote?.id), {
+          method: editor.remote ? 'PUT' : 'POST',
+          body: JSON.stringify(remoteRequest(editor.draft)),
+        })
+        setEditor(null)
+        notify(t('backupRemoteSaved'))
+        await loadStatus(true)
+      },
+      remoteFailure,
+    )
 
   const removeRemote = () =>
-    run('remote', async () => {
-      await api(`${backupPath()}/remote`, { method: 'DELETE' })
-      notify(t('backupRemoteRemoved'))
-      await loadStatus(true)
-    })
+    run(
+      'remote',
+      async () => {
+        if (!pendingDeleteRemote) return
+        await api(backupRemotePath(pendingDeleteRemote.id), { method: 'DELETE' })
+        setPendingDeleteRemote(null)
+        notify(t('backupRemoteRemoved'))
+        await loadStatus(true)
+      },
+      remoteFailure,
+    )
+
+  const toggleRemote = (remote: BackupRemote) =>
+    run(
+      `remote:${remote.id}`,
+      async () => {
+        await api(`${backupRemotePath(remote.id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled: !remote.enabled }) })
+        notify(t(remote.enabled ? 'backupRemoteDisabledNotice' : 'backupRemoteEnabledNotice', { name: remote.name }))
+        await loadStatus(true)
+      },
+      remoteFailure,
+    )
+
+  const readHostKey = () =>
+    run(
+      'hostKey',
+      async () => {
+        if (!editor || editor.draft.kind !== 'sftp') return
+        const port = editor.draft.port.trim()
+        const { fingerprint } = await api<{ fingerprint: string }>(`${backupRemotePath()}/sftp-host-key`, {
+          method: 'POST',
+          body: JSON.stringify({ host: editor.draft.host.trim(), ...(port ? { port: Number(port) } : {}) }),
+        })
+        setEditor({ remote: editor.remote, draft: { ...editor.draft, hostKey: fingerprint } })
+        setRemoteIssue(null)
+        notify(t('backupRemoteHostKeyRead', { fingerprint }))
+      },
+      remoteFailure,
+    )
+
+  // A failed copy is named by its destination and its translated reason; the
+  // gateway's English sentence only shows for a reason the console does not know.
+  const remoteFailures = (record: BackupRecord) =>
+    record.remotes
+      .filter((entry) => entry.remote === 'failed')
+      .map((entry) => {
+        const reason = remoteErrorKey(entry.code)
+        return `${entry.name}: ${reason ? t(reason) : entry.error}`
+      })
+      .join('; ')
 
   const createNow = (includeBodies: boolean) =>
     run('create', async () => {
       const record = await api<BackupRecord>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
-      notify(record.remote === 'failed' ? t('backupCreatedRemoteFailed', { error: record.error }) : t('backupCreated'))
+      const failure = remoteFailures(record) || record.error
+      if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
+      else if (record.remote === 'failed') notify(t('backupCreatedRemoteFailed', { error: failure }))
+      else notify(t('backupCreated'))
       await loadStatus(true)
     })
 
@@ -269,46 +340,59 @@ export function BackupSection() {
             <div className="setting-row backup-row-title">
               <div>
                 <h4>{t('backupRemoteTitle')}</h4>
-                <p>
-                  {status.remote.configured
-                    ? t('backupRemoteConfigured', { bucket: status.remote.bucket, endpoint: status.remote.endpoint })
-                    : t('backupRemoteNotConfigured')}
-                </p>
+                <p>{t('backupRemoteListHint')}</p>
               </div>
-              {status.remote.configured && (
-                <button type="button" className="button secondary" onClick={() => void removeRemote()} disabled={locked}>
-                  {t('backupRemoteRemove')}
-                </button>
-              )}
-            </div>
-            <div className="settings-fields">
-              <Field label={t('backupRemoteEndpoint')} value={remote.endpoint} placeholder="https://s3.example.com" autoComplete="off" onChange={(next) => { setRemote({ ...remote, endpoint: next }); setRemoteIssue(null) }} />
-              <Field label={t('backupRemoteBucket')} value={remote.bucket} placeholder="sepia-backups" autoComplete="off" onChange={(next) => { setRemote({ ...remote, bucket: next }); setRemoteIssue(null) }} />
-              <Field label={t('backupRemoteRegion')} value={remote.region} placeholder="us-east-1" autoComplete="off" onChange={(next) => { setRemote({ ...remote, region: next }); setRemoteIssue(null) }} />
-              <Field label={t('backupRemotePrefix')} value={remote.prefix} hint={t('backupRemotePrefixHint')} autoComplete="off" onChange={(next) => { setRemote({ ...remote, prefix: next }); setRemoteIssue(null) }} />
-              <Field
-                label={t('backupRemoteAccessKey')}
-                value={remote.accessKey}
-                autoComplete="off"
-                hint={status.remote.configured ? t('backupRemoteAccessKeyKeep') : undefined}
-                onChange={(next) => { setRemote({ ...remote, accessKey: next }); setRemoteIssue(null) }}
-              />
-              <Field
-                label={t('backupRemoteSecretKey')}
-                value={remote.secretKey}
-                type="password"
-                autoComplete="new-password"
-                hint={status.remote.configured ? t('backupRemoteSecretKeep') : undefined}
-                onChange={(next) => { setRemote({ ...remote, secretKey: next }); setRemoteIssue(null) }}
-              />
-            </div>
-            {remoteIssue && <p className="setting-note database-error" role="alert">{t(remoteIssue)}</p>}
-            <div className="database-actions">
-              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked}>
-                {busy === 'remote' && <LoaderCircle className="spin" size={14} />}
-                {t('backupRemoteSave')}
+              <button
+                type="button"
+                className="button secondary"
+                onClick={() => {
+                  setEditor({ remote: null, draft: remoteDraft(null, 's3') })
+                  setRemoteIssue(null)
+                }}
+              >
+                <Plus size={14} />
+                {t('backupRemoteAdd')}
               </button>
             </div>
+            {status.remotes.length === 0 ? (
+              <p className="setting-note">{t('backupRemoteNotConfigured')}</p>
+            ) : (
+              status.remotes.map((remote) => (
+                <div className={`api-key-row backup-remote-row${remote.enabled ? '' : ' is-disabled'}`} key={remote.id}>
+                  <span className="key-icon" aria-hidden="true">
+                    {remote.target.kind === 's3' ? <Database size={16} /> : remote.target.kind === 'webdav' ? <Globe size={16} /> : remote.target.kind === 'sftp' ? <Terminal size={16} /> : <FolderOpen size={16} />}
+                  </span>
+                  <div>
+                    <strong>{remote.name}</strong>
+                    <span>{remoteTargetLabel(remote)}</span>
+                  </div>
+                  <Toggle
+                    label={t('toggleNamed', { name: remote.name })}
+                    checked={remote.enabled}
+                    onChange={() => void toggleRemote(remote)}
+                  />
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={t('editNamed', { name: remote.name })}
+                    onClick={() => {
+                      setEditor({ remote, draft: remoteDraft(remote, remote.target.kind) })
+                      setRemoteIssue(null)
+                    }}
+                  >
+                    <Pencil size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button danger-icon"
+                    aria-label={t('deleteNamed', { name: remote.name })}
+                    onClick={() => setPendingDeleteRemote(remote)}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              ))
+            )}
           </fieldset>
         )}
 
@@ -368,8 +452,19 @@ export function BackupSection() {
                         <td>{formatBackupSize(record.bytes, locale)}</td>
                         <td>{record.include_bodies ? t('backupBodiesIncluded') : t('backupBodiesExcluded')}</td>
                         <td>
-                          <strong>{t(remoteStateKey(record))}</strong>
-                          {record.error && <span className="database-error backup-id" title={record.error}>{record.error}</span>}
+                          <strong>{t(remoteSummaryKey(record))}</strong>
+                          {record.remotes.length > 0
+                            ? record.remotes.map((entry) => {
+                                const reason = entry.code ? remoteErrorKey(entry.code) : ''
+                                const detail = entry.remote === 'failed' ? (reason ? t(reason) : entry.error) : ''
+                                return (
+                                  <span className="backup-id" key={entry.id} title={entry.error}>
+                                    {entry.name}: {t(remoteStateKeys[entry.remote] ?? 'backupRemoteLocal')}
+                                    {detail && ` — ${detail}`}
+                                  </span>
+                                )
+                              })
+                            : record.error && <span className="database-error backup-id" title={record.error}>{record.error}</span>}
                           {results[record.id] && <span className="backup-result"><Check size={13} /> {results[record.id]}</span>}
                         </td>
                         <td className="management-actions">
@@ -418,6 +513,194 @@ export function BackupSection() {
             void loadStatus(true)
           }}
         />
+      )}
+      {editor && (
+        <Modal open onClose={() => setEditor(null)} title={t(editor.remote ? 'backupRemoteEdit' : 'backupRemoteAdd')} description={t('backupRemoteDialogHint')}>
+          <div className="backup-remote-form">
+            <Dropdown
+              label={t('backupRemoteKind')}
+              value={editor.draft.kind}
+              disabled={editor.remote !== null}
+              options={[
+                { value: 's3', label: t('backupRemoteKindS3') },
+                { value: 'webdav', label: t('backupRemoteKindWebdav') },
+                { value: 'sftp', label: t('backupRemoteKindSftp') },
+                { value: 'local', label: t('backupRemoteKindLocal') },
+              ]}
+              onChange={(kind) => {
+                setEditor({ remote: editor.remote, draft: remoteDraft(editor.remote, kind as BackupRemoteKind) })
+                setRemoteIssue(null)
+              }}
+            />
+            <Field
+              label={t('backupRemoteName')}
+              value={editor.draft.name}
+              autoComplete="off"
+              onChange={(next) => patchDraft({ name: next })}
+            />
+            <div className="setting-row">
+              <span>{t('enabled')}</span>
+              <Toggle label={t('enabled')} checked={editor.draft.enabled} onChange={() => setEditor({ remote: editor.remote, draft: { ...editor.draft, enabled: !editor.draft.enabled } })} />
+            </div>
+            {editor.draft.kind === 's3' && (
+              <div className="settings-fields">
+                <Field label={t('backupRemoteEndpoint')} value={editor.draft.endpoint} placeholder="https://s3.example.com" autoComplete="off" onChange={(next) => patchDraft({ endpoint: next })} />
+                <Field label={t('backupRemoteBucket')} value={editor.draft.bucket} placeholder="sepia-backups" autoComplete="off" onChange={(next) => patchDraft({ bucket: next })} />
+                <Field label={t('backupRemoteRegion')} value={editor.draft.region} placeholder="us-east-1" autoComplete="off" onChange={(next) => patchDraft({ region: next })} />
+                <Field label={t('backupRemotePrefix')} value={editor.draft.prefix} hint={t('backupRemotePrefixHint')} autoComplete="off" onChange={(next) => patchDraft({ prefix: next })} />
+                <Field
+                  label={t('backupRemoteAccessKey')}
+                  value={editor.draft.accessKey}
+                  autoComplete="off"
+                  hint={editor.remote ? t('backupRemoteAccessKeyKeep') : undefined}
+                  onChange={(next) => patchDraft({ accessKey: next })}
+                />
+                <Field
+                  label={t('backupRemoteSecretKey')}
+                  value={editor.draft.secretKey}
+                  type="password"
+                  autoComplete="new-password"
+                  hint={editor.remote ? t('backupRemoteSecretKeep') : undefined}
+                  onChange={(next) => patchDraft({ secretKey: next })}
+                />
+              </div>
+            )}
+            {editor.draft.kind === 'webdav' && (
+              <div className="settings-fields">
+                <Field
+                  label={t('backupRemoteUrl')}
+                  value={editor.draft.url}
+                  placeholder="https://cloud.example.com/dav/sepia/"
+                  hint={t('backupRemoteUrlHint')}
+                  autoComplete="off"
+                  onChange={(next) => patchDraft({ url: next })}
+                />
+                <Field
+                  label={t('backupRemoteUsername')}
+                  value={editor.draft.username}
+                  autoComplete="off"
+                  hint={editor.remote ? t('backupRemoteUsernameKeep') : undefined}
+                  onChange={(next) => patchDraft({ username: next })}
+                />
+                <Field
+                  label={t('backupRemotePassword')}
+                  value={editor.draft.password}
+                  type="password"
+                  autoComplete="new-password"
+                  hint={editor.remote ? t('backupRemotePasswordKeep') : undefined}
+                  onChange={(next) => patchDraft({ password: next })}
+                />
+              </div>
+            )}
+            {editor.draft.kind === 'sftp' && (
+              <>
+                <div className="settings-fields">
+                  <Field label={t('backupRemoteHost')} value={editor.draft.host} autoComplete="off" onChange={(next) => patchDraft({ host: next })} />
+                  <Field label={t('backupRemotePort')} value={editor.draft.port} placeholder="22" autoComplete="off" onChange={(next) => patchDraft({ port: next })} />
+                  <Field label={t('backupRemotePath')} value={editor.draft.path} placeholder="/srv/backups" autoComplete="off" onChange={(next) => patchDraft({ path: next })} />
+                  <Dropdown
+                    label={t('backupRemoteAuth')}
+                    value={editor.draft.auth}
+                    options={[
+                      { value: 'password', label: t('backupRemoteAuthPassword') },
+                      { value: 'key', label: t('backupRemoteAuthKey') },
+                    ]}
+                    onChange={(method) => {
+                      if (editor.draft.kind !== 'sftp') return
+                      setEditor({ remote: editor.remote, draft: { ...editor.draft, auth: method as 'password' | 'key' } })
+                      setRemoteIssue(null)
+                    }}
+                  />
+                  <Field
+                    label={t('backupRemoteUsername')}
+                    value={editor.draft.username}
+                    autoComplete="off"
+                    hint={editor.remote ? t('backupRemoteUsernameKeep') : undefined}
+                    onChange={(next) => patchDraft({ username: next })}
+                  />
+                  {editor.draft.auth === 'password' ? (
+                    <Field
+                      label={t('backupRemotePassword')}
+                      value={editor.draft.password}
+                      type="password"
+                      autoComplete="new-password"
+                      hint={editor.remote ? t('backupRemotePasswordKeep') : undefined}
+                      onChange={(next) => patchDraft({ password: next })}
+                    />
+                  ) : (
+                    <label className="form-field">
+                      <span className="field-label">
+                        {t('backupRemotePrivateKey')}
+                        <InfoTip text={t('backupRemotePrivateKeyHint')} />
+                        {editor.remote && <InfoTip text={t('backupRemotePrivateKeyKeep')} />}
+                      </span>
+                      <textarea
+                        className="field"
+                        rows={6}
+                        value={editor.draft.privateKey}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => patchDraft({ privateKey: e.target.value })}
+                      />
+                    </label>
+                  )}
+                </div>
+                <Field
+                  label={t('backupRemoteHostKey')}
+                  value={editor.draft.hostKey}
+                  placeholder="SHA256:…"
+                  hint={t('backupRemoteHostKeyHint')}
+                  autoComplete="off"
+                  onChange={(next) => patchDraft({ hostKey: next })}
+                />
+                <div className="database-actions">
+                  <button
+                    type="button"
+                    className="button secondary"
+                    disabled={locked || busy === 'hostKey' || !editor.draft.host.trim()}
+                    onClick={() => void readHostKey()}
+                  >
+                    {busy === 'hostKey' && <LoaderCircle className="spin" size={14} />}
+                    {t('backupRemoteReadHostKey')}
+                  </button>
+                </div>
+              </>
+            )}
+            {editor.draft.kind === 'local' && (
+              <Field
+                label={t('backupRemoteDirectory')}
+                value={editor.draft.directory}
+                placeholder="D:\Backups\sepia"
+                hint={t('backupRemoteDirectoryHint')}
+                autoComplete="off"
+                onChange={(next) => patchDraft({ directory: next })}
+              />
+            )}
+            {remoteIssue && <p className="setting-note database-error" role="alert">{t(remoteIssue)}</p>}
+            <div className="dialog-actions">
+              <button type="button" className="button secondary" onClick={() => setEditor(null)} disabled={locked}>
+                {t('cancel')}
+              </button>
+              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked || busy === 'hostKey'}>
+                {busy === 'remote' && <LoaderCircle className="spin" size={14} />}
+                {t('backupRemoteSave')}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {pendingDeleteRemote && (
+        <Modal open onClose={() => setPendingDeleteRemote(null)} title={t('backupRemoteDeleteTitle')} description={t('backupRemoteRemoveDescription', { name: pendingDeleteRemote.name })}>
+          <div className="dialog-actions">
+            <button type="button" className="button secondary" onClick={() => setPendingDeleteRemote(null)} disabled={locked}>
+              {t('cancel')}
+            </button>
+            <button type="button" className="button danger-solid" onClick={() => void removeRemote()} disabled={locked}>
+              {busy === 'remote' && <LoaderCircle className="spin" size={14} />}
+              {t('backupRemoteRemove')}
+            </button>
+          </div>
+        </Modal>
       )}
       {pendingDelete && (
         <Modal open onClose={() => setPendingDelete(null)} title={t('backupDeleteTitle')} description={t('backupDeleteDescription', { id: pendingDelete.id })}>

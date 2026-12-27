@@ -1,7 +1,9 @@
+import { ApiError } from './api.ts'
 import type { TranslationKey } from './i18n'
 
 // Backup and remote-replication state lives outside the workspace snapshot:
-// the recovery phrase and the S3 secret are never echoed by the gateway.
+// the recovery phrase and every destination secret are never echoed by the
+// gateway.
 
 export type BackupIssue =
   | 'backupTimeInvalid'
@@ -9,7 +11,11 @@ export type BackupIssue =
   | 'backupCapInvalid'
   | 'backupRecoveryTooShort'
   | 'backupRecoveryMismatch'
+  | 'backupRemoteNameInvalid'
   | 'backupRemoteInvalid'
+  | 'backupRemoteWebdavInvalid'
+  | 'backupRemoteSftpInvalid'
+  | 'backupRemoteLocalInvalid'
 
 export type BackupConfig = {
   enabled: boolean
@@ -28,18 +34,29 @@ export type BackupRecord = {
   sha256: string
   include_bodies: boolean
   verified: boolean
-  remote: 'not_configured' | 'pending' | 'uploaded' | 'failed' | string
-  remote_attempts: number
+  /** One word for every destination: `uploaded` when all took the copy,
+   *  `partial` when only some did, `failed` when none did. */
+  remote: 'not_configured' | 'pending' | 'uploaded' | 'partial' | 'failed' | string
+  /** What became of the copy on each destination that was enabled when the
+   *  backup ran, in the gateway's file order. */
+  remotes: RemoteResult[]
   error: string
 }
 
 export type BackupSchedule = { last_success_date: string; last_attempt_date: string; attempts: number; last_error: string }
-export type BackupRemote = { configured: boolean; endpoint: string; bucket: string; region: string; prefix: string }
+export type BackupRemoteKind = 's3' | 'webdav' | 'sftp' | 'local'
+export type BackupRemoteTarget =
+  | { kind: 's3'; endpoint: string; bucket: string; region: string; prefix: string }
+  | { kind: 'webdav'; url: string }
+  | { kind: 'sftp'; host: string; port: number; path: string; auth: 'password' | 'key'; hostKey: string }
+  | { kind: 'local'; directory: string }
+export type BackupRemote = { id: string; name: string; enabled: boolean; target: BackupRemoteTarget }
+export type RemoteResult = { id: string; name: string; remote: string; attempts: number; code: string; error: string }
 export type BackupStatus = {
   configured: boolean
   config: BackupConfig
   schedule: BackupSchedule
-  remote: BackupRemote
+  remotes: BackupRemote[]
   backups: BackupRecord[]
 }
 
@@ -53,11 +70,19 @@ export type BackupScheduleDraft = {
   capGiB: string
 }
 
-export type RemoteDraft = { endpoint: string; bucket: string; region: string; accessKey: string; secretKey: string; prefix: string }
+/** A destination being edited. Credentials and usernames stay empty on an
+ *  edit because the gateway never echoes them; an empty value keeps the stored
+ *  one. */
+export type RemoteDraft =
+  | { kind: 's3'; name: string; enabled: boolean; endpoint: string; bucket: string; region: string; prefix: string; accessKey: string; secretKey: string }
+  | { kind: 'webdav'; name: string; enabled: boolean; url: string; username: string; password: string }
+  | { kind: 'sftp'; name: string; enabled: boolean; host: string; port: string; path: string; auth: 'password' | 'key'; username: string; password: string; privateKey: string; hostKey: string }
+  | { kind: 'local'; name: string; enabled: boolean; directory: string }
 
 export const backupPath = () => '/api/v1/backups'
 export const backupDownloadPath = (id: string) => `${backupPath()}/${encodeURIComponent(id)}/download`
 export const backupActionPath = (id: string, action: 'verify' | 'restore-check') => `${backupPath()}/${encodeURIComponent(id)}/${action}`
+export const backupRemotePath = (id?: string) => `${backupPath()}/remotes${id ? `/${encodeURIComponent(id)}` : ''}`
 
 const GIB = 1024 * 1024 * 1024
 
@@ -104,14 +129,65 @@ export function parseBackupRecord(raw: unknown): BackupRecord | null {
     include_bodies: flag(raw, 'include_bodies'),
     verified: flag(raw, 'verified'),
     remote: text(raw, 'remote') || 'not_configured',
-    remote_attempts: record(raw, 'remote_attempts', 0),
+    remotes: parseRemoteResults(fields(raw).remotes),
     error: text(raw, 'error'),
+  }
+}
+
+function parseRemoteResults(raw: unknown): RemoteResult[] {
+  const results: RemoteResult[] = []
+  if (!Array.isArray(raw)) return results
+  for (const item of raw) {
+    const id = text(item, 'id')
+    if (!id) continue
+    results.push({
+      id,
+      name: text(item, 'name'),
+      remote: text(item, 'remote'),
+      attempts: record(item, 'attempts', 0),
+      code: text(item, 'code'),
+      error: text(item, 'error'),
+    })
+  }
+  return results
+}
+
+// One destination as the gateway lists it. An entry of an unknown kind or
+// without an identity is skipped rather than shown as something it is not.
+function parseRemote(raw: unknown): BackupRemote | null {
+  const id = text(raw, 'id')
+  const name = text(raw, 'name')
+  if (!id || !name) return null
+  const target = fields(fields(raw).target)
+  const enabled = flag(raw, 'enabled')
+  switch (text(target, 'kind')) {
+    case 's3':
+      return { id, name, enabled, target: { kind: 's3', endpoint: text(target, 'endpoint'), bucket: text(target, 'bucket'), region: text(target, 'region'), prefix: text(target, 'prefix') } }
+    case 'webdav':
+      return { id, name, enabled, target: { kind: 'webdav', url: text(target, 'url') } }
+    case 'sftp':
+      return {
+        id,
+        name,
+        enabled,
+        target: {
+          kind: 'sftp',
+          host: text(target, 'host'),
+          port: record(target, 'port', 22),
+          path: text(target, 'path'),
+          auth: text(target, 'auth') === 'key' ? 'key' : 'password',
+          hostKey: text(target, 'host_key'),
+        },
+      }
+    case 'local':
+      return { id, name, enabled, target: { kind: 'local', directory: text(target, 'directory') } }
+    default:
+      return null
   }
 }
 
 export function parseBackupStatus(raw: unknown): BackupStatus {
   const schedule = fields(fields(raw).schedule)
-  const remote = fields(fields(raw).remote)
   const listed = fields(raw).backups
   const backups: BackupRecord[] = []
   if (Array.isArray(listed)) {
@@ -121,6 +197,14 @@ export function parseBackupStatus(raw: unknown): BackupStatus {
     }
   }
   backups.sort((a, b) => b.created_at.localeCompare(a.created_at))
+  const remotes: BackupRemote[] = []
+  const destinations = fields(raw).remotes
+  if (Array.isArray(destinations)) {
+    for (const item of destinations) {
+      const parsed = parseRemote(item)
+      if (parsed) remotes.push(parsed)
+    }
+  }
   return {
     configured: flag(raw, 'configured'),
     config: parseBackupConfig(fields(raw).config),
@@ -130,13 +214,7 @@ export function parseBackupStatus(raw: unknown): BackupStatus {
       attempts: record(schedule, 'attempts', 0),
       last_error: text(schedule, 'last_error'),
     },
-    remote: {
-      configured: flag(remote, 'configured'),
-      endpoint: text(remote, 'endpoint'),
-      bucket: text(remote, 'bucket'),
-      region: text(remote, 'region'),
-      prefix: text(remote, 'prefix'),
-    },
+    remotes,
     backups,
   }
 }
@@ -187,61 +265,180 @@ export function backupConfigRequest(
   }
 }
 
-export function remoteDraft(remote: BackupRemote): RemoteDraft {
-  return {
-    endpoint: remote.configured ? remote.endpoint : '',
-    bucket: remote.configured ? remote.bucket : '',
-    region: remote.configured ? remote.region : '',
-    accessKey: '',
-    secretKey: '',
-    prefix: remote.configured ? remote.prefix : '',
+// The only hosts a plain-HTTP destination may point at.
+const loopback = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
+
+/** A fresh destination of `kind`, or the editable fields of `remote` when it
+ *  is given; credentials and usernames are never echoed, so they start empty. */
+export function remoteDraft(remote: BackupRemote | null, kind: BackupRemoteKind): RemoteDraft {
+  const name = remote?.name ?? ''
+  const enabled = remote?.enabled ?? true
+  const target = remote?.target
+  switch (kind) {
+    case 's3':
+      return {
+        kind,
+        name,
+        enabled,
+        endpoint: target?.kind === 's3' ? target.endpoint : '',
+        bucket: target?.kind === 's3' ? target.bucket : '',
+        region: target?.kind === 's3' ? target.region : '',
+        prefix: target?.kind === 's3' ? target.prefix : '',
+        accessKey: '',
+        secretKey: '',
+      }
+    case 'webdav':
+      return { kind, name, enabled, url: target?.kind === 'webdav' ? target.url : '', username: '', password: '' }
+    case 'sftp':
+      return {
+        kind,
+        name,
+        enabled,
+        host: target?.kind === 'sftp' ? target.host : '',
+        port: target?.kind === 'sftp' ? String(target.port) : '22',
+        path: target?.kind === 'sftp' ? target.path : '',
+        auth: target?.kind === 'sftp' ? target.auth : 'password',
+        username: '',
+        password: '',
+        privateKey: '',
+        hostKey: target?.kind === 'sftp' ? target.hostKey : '',
+      }
+    case 'local':
+      return { kind, name, enabled, directory: target?.kind === 'local' ? target.directory : '' }
   }
 }
 
-// The gateway never echoes either credential, so on a configured destination
-// a blank access key or secret keeps the stored one; on a new destination
-// every field is required.
-export function validateRemoteDraft(draft: RemoteDraft, configured: boolean): BackupIssue | null {
-  let origin: URL | null = null
-  try {
-    origin = draft.endpoint.trim() ? new URL(draft.endpoint.trim()) : null
-  } catch {
-    origin = null
+// The gateway never echoes a credential or a username, so on a saved
+// destination a blank one keeps the stored value; a new destination must carry
+// both.
+export function validateRemoteDraft(draft: RemoteDraft, stored: BackupRemote | null): BackupIssue | null {
+  const name = draft.name.trim()
+  if (!name || [...name].length > 64) return 'backupRemoteNameInvalid'
+  const required = stored === null
+  switch (draft.kind) {
+    case 's3': {
+      let origin: URL | null = null
+      try {
+        origin = draft.endpoint.trim() ? new URL(draft.endpoint.trim()) : null
+      } catch {
+        origin = null
+      }
+      if (
+        !origin ||
+        !(origin.protocol === 'https:' || (origin.protocol === 'http:' && loopback(origin.hostname))) ||
+        !(origin.pathname === '/' || origin.pathname === '') ||
+        origin.username ||
+        origin.password ||
+        origin.search ||
+        origin.hash
+      ) {
+        return 'backupRemoteInvalid'
+      }
+      if (
+        !draft.bucket.trim() ||
+        !draft.region.trim() ||
+        (!draft.accessKey.trim() && required) ||
+        (!draft.secretKey.trim() && required) ||
+        draft.prefix.split('/').some((part) => part === '..' || part === '.')
+      ) {
+        return 'backupRemoteInvalid'
+      }
+      return null
+    }
+    case 'webdav': {
+      let directory: URL | null = null
+      try {
+        directory = draft.url.trim() ? new URL(draft.url.trim()) : null
+      } catch {
+        directory = null
+      }
+      if (
+        !directory ||
+        !(directory.protocol === 'https:' || (directory.protocol === 'http:' && loopback(directory.hostname))) ||
+        directory.username ||
+        directory.password ||
+        directory.search ||
+        directory.hash ||
+        draft.url.trim().length > 2048
+      ) {
+        return 'backupRemoteWebdavInvalid'
+      }
+      if ((required && !draft.username.trim()) || (required && !draft.password)) return 'backupRemoteWebdavInvalid'
+      return null
+    }
+    case 'sftp': {
+      const previous = stored?.target.kind === 'sftp' ? stored.target : null
+      const methodChanged = previous !== null && previous.auth !== draft.auth
+      const port = draft.port.trim()
+      const path = draft.path.trim().replace(/\/+$/, '')
+      const parts = path.split('/')
+      const invalid =
+        !draft.host.trim() ||
+        /[\s/\\@#?]/.test(draft.host.trim()) ||
+        (port !== '' && !/^\d+$/.test(port)) ||
+        (port !== '' && (Number(port) < 1 || Number(port) > 65535)) ||
+        !path ||
+        parts.some((part, index) => (part === '' ? !(index === 0 && path.startsWith('/')) : part === '.' || part === '..')) ||
+        !/^SHA256:[A-Za-z0-9+/]{43}$/.test(draft.hostKey.trim()) ||
+        (required && !draft.username.trim()) ||
+        (methodChanged && draft.auth === 'password' && !draft.password.trim()) ||
+        (methodChanged && draft.auth === 'key' && !draft.privateKey.trim())
+      if (invalid) return 'backupRemoteSftpInvalid'
+      if (draft.auth === 'password' && required && !draft.password) return 'backupRemoteSftpInvalid'
+      if (draft.auth === 'key' && required && !draft.privateKey.trim()) return 'backupRemoteSftpInvalid'
+      return null
+    }
+    case 'local':
+      return draft.directory.trim() ? null : 'backupRemoteLocalInvalid'
   }
-  const loopback = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]'
-  if (
-    !origin ||
-    !(origin.protocol === 'https:' || (origin.protocol === 'http:' && loopback(origin.hostname))) ||
-    !(origin.pathname === '/' || origin.pathname === '') ||
-    origin.username ||
-    origin.password ||
-    origin.search ||
-    origin.hash
-  ) {
-    return 'backupRemoteInvalid'
-  }
-  if (
-    !draft.bucket.trim() ||
-    !draft.region.trim() ||
-    (!draft.accessKey.trim() && !configured) ||
-    (!draft.secretKey.trim() && !configured) ||
-    draft.prefix.split('/').some((part) => part === '..' || part === '.')
-  ) {
-    return 'backupRemoteInvalid'
-  }
-  return null
 }
 
 export function remoteRequest(draft: RemoteDraft) {
-  const secretKey = draft.secretKey.trim()
-  return {
-    endpoint: draft.endpoint.trim(),
-    bucket: draft.bucket.trim(),
-    region: draft.region.trim(),
-    access_key: draft.accessKey.trim(),
-    // The gateway treats an empty credential as "keep the stored one".
-    secret_key: secretKey,
-    prefix: draft.prefix.trim(),
+  const name = draft.name.trim()
+  const enabled = draft.enabled
+  switch (draft.kind) {
+    case 's3':
+      return {
+        name,
+        enabled,
+        target: {
+          kind: 's3',
+          endpoint: draft.endpoint.trim(),
+          bucket: draft.bucket.trim(),
+          region: draft.region.trim(),
+          access_key: draft.accessKey.trim(),
+          // The gateway treats an empty credential as "keep the stored one".
+          secret_key: draft.secretKey.trim(),
+          prefix: draft.prefix.trim(),
+        },
+      }
+    case 'webdav':
+      return {
+        name,
+        enabled,
+        target: { kind: 'webdav', url: draft.url.trim(), username: draft.username.trim(), password: draft.password.trim() },
+      }
+    case 'sftp': {
+      const port = draft.port.trim()
+      return {
+        name,
+        enabled,
+        target: {
+          kind: 'sftp',
+          host: draft.host.trim(),
+          // An empty port field leaves the gateway's default (22).
+          ...(port ? { port: Number(port) } : {}),
+          path: draft.path.trim(),
+          auth: draft.auth,
+          host_key: draft.hostKey.trim(),
+          username: draft.username.trim(),
+          password: draft.auth === 'password' ? draft.password.trim() : '',
+          private_key: draft.auth === 'key' ? draft.privateKey.trim() : '',
+        },
+      }
+    }
+    case 'local':
+      return { name, enabled, target: { kind: 'local', directory: draft.directory.trim() } }
   }
 }
 
@@ -249,11 +446,71 @@ export const remoteStateKeys: Record<string, TranslationKey> = {
   not_configured: 'backupRemoteLocal',
   pending: 'backupRemotePending',
   uploaded: 'backupRemoteUploaded',
+  partial: 'backupRemotePartial',
   failed: 'backupRemoteFailed',
 }
 
-export function remoteStateKey(record: BackupRecord): TranslationKey {
+/** One word for a record across all of its destinations. */
+export function remoteSummaryKey(record: BackupRecord): TranslationKey {
   return remoteStateKeys[record.remote] ?? 'backupRemoteLocal'
+}
+
+/** The console's wording for one destination failure; `''` when the code is
+ *  not one the console knows, in which case the gateway's sentence is shown. */
+export function remoteErrorKey(code: string): TranslationKey | '' {
+  switch (code) {
+    case 'host_key_mismatch': return 'backupRemoteErrorHostKeyMismatch'
+    case 'auth_failed': return 'backupRemoteErrorAuthFailed'
+    case 'forbidden': return 'backupRemoteErrorForbidden'
+    case 'not_found': return 'backupRemoteErrorNotFound'
+    case 'http_status': return 'backupRemoteErrorHttpStatus'
+    case 'unreachable': return 'backupRemoteErrorUnreachable'
+    case 'timeout': return 'backupRemoteErrorTimeout'
+    case 'remote_error': return 'backupRemoteErrorRemoteError'
+    case 'local_unavailable': return 'backupRemoteErrorLocalUnavailable'
+    default: return ''
+  }
+}
+
+/** Where a destination copies to, in one line. */
+export function remoteTargetLabel(remote: BackupRemote): string {
+  switch (remote.target.kind) {
+    case 's3': return `${remote.target.bucket} · ${remote.target.endpoint}`
+    case 'webdav': return remote.target.url
+    case 'sftp': return `${remote.target.host}:${remote.target.port}${remote.target.path}`
+    case 'local': return remote.target.directory
+  }
+}
+
+/** The console's wording for a destination change the gateway refused; `null`
+ *  when the reason is not one the console knows. */
+export function remoteSaveErrorKey(code: string): TranslationKey | null {
+  switch (code) {
+    case 'name_invalid': return 'backupRemoteNameInvalid'
+    case 's3_invalid': return 'backupRemoteInvalid'
+    case 'webdav_invalid': return 'backupRemoteWebdavInvalid'
+    case 'sftp_invalid': return 'backupRemoteSftpInvalid'
+    case 'sftp_key_invalid': return 'backupRemotePrivateKeyInvalid'
+    case 'sftp_auth_changed': return 'backupRemoteAuthChanged'
+    case 'local_invalid': return 'backupRemoteLocalInvalid'
+    case 'local_missing': return 'backupRemoteLocalMissing'
+    case 'local_unwritable': return 'backupRemoteLocalUnwritable'
+    case 'local_inside_backups': return 'backupRemoteLocalInsideBackups'
+    case 'not_found': return 'backupRemoteGone'
+    case 'host_key_unreadable': return 'backupRemoteHostKeyUnreadable'
+    default: return null
+  }
+}
+
+/** A failure notice in the operator's language when the gateway named a
+ *  reason the console knows, otherwise the gateway's own sentence. */
+export function errorNotice(
+  cause: unknown,
+  keyOf: (code: string) => TranslationKey | null,
+  translate: (key: TranslationKey) => string,
+): string {
+  if (cause instanceof ApiError && cause.code && keyOf(cause.code)) return translate(keyOf(cause.code) as TranslationKey)
+  return cause instanceof Error ? cause.message : String(cause)
 }
 
 export function canDeleteBackup(record: BackupRecord, records: BackupRecord[]): boolean {

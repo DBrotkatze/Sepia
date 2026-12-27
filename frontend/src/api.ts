@@ -37,11 +37,15 @@ export type ApiTunnelStatus = { state: string; binary_path: string; version: str
 
 export class ApiError extends Error {
   readonly status: number
+  /** A machine-readable reason the gateway attaches to some errors, so the
+   *  console can name it in the operator's language. */
+  readonly code?: string
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -68,10 +72,10 @@ export function apiClient(fetcher: typeof fetch = fetch) {
       }
     }
     if (!response.ok) {
-      const message = typeof body === 'object' && body !== null && 'error' in body
-        ? (body.error as { message?: string } | null)?.message
-        : undefined
-      throw new ApiError(message || `Request failed (${response.status})`, response.status)
+      const detail = typeof body === 'object' && body !== null && 'error' in body
+        ? (body.error as { message?: string; code?: string } | null)
+        : null
+      throw new ApiError(detail?.message || `Request failed (${response.status})`, response.status, detail?.code)
     }
     return body as T
   }

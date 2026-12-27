@@ -1,11 +1,17 @@
 //! Encrypted, authenticated gateway backup archives and SQLite snapshot helpers.
+mod remote;
+
+pub use remote::{
+    RemoteInput, RemoteRejected, RemoteSaveError, RemoteStatus, create_remote, delete_remote,
+    remote_status, set_remote_enabled, sftp_host_key_fingerprint, update_remote,
+};
+
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
 use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::Datelike;
-use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::{
@@ -43,8 +49,8 @@ pub struct ArchiveSettings {
     pub recovery: Option<Vec<u8>>,
     /// `backup-config.json`: schedule, retention and size cap.
     pub config: Option<Vec<u8>>,
-    /// `backup-remote.json`: S3 destination, its secret sealed under the
-    /// master key.
+    /// `backup-remote.json`: remote copy destinations, their secrets sealed
+    /// under the master key.
     pub remote: Option<Vec<u8>>,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -114,8 +120,13 @@ pub struct BackupRecord {
     pub sha256: String,
     pub include_bodies: bool,
     pub verified: bool,
+    /// `uploaded` when every enabled destination took the copy, `partial`
+    /// when only some did, `failed` when none did or the outcome was never
+    /// recorded.
     pub remote: String,
-    pub remote_attempts: u8,
+    /// One entry per enabled destination at backup time, in file order.
+    #[serde(default)]
+    pub remotes: Vec<RemoteResult>,
     pub error: String,
 }
 impl Default for BackupRecord {
@@ -128,37 +139,22 @@ impl Default for BackupRecord {
             include_bodies: false,
             verified: false,
             remote: "not_configured".into(),
-            remote_attempts: 0,
+            remotes: Vec::new(),
             error: String::new(),
         }
     }
 }
-#[derive(serde::Deserialize)]
-pub struct RemoteInput {
-    pub endpoint: String,
-    pub bucket: String,
-    pub region: String,
-    pub access_key: String,
-    pub secret_key: String,
-    pub prefix: String,
-}
-#[derive(serde::Serialize, serde::Deserialize)]
-struct RemoteStored {
-    endpoint: String,
-    bucket: String,
-    region: String,
-    access_key: String,
-    prefix: String,
-    secret_nonce: String,
-    secret_ciphertext: String,
-}
-#[derive(Debug, serde::Serialize)]
-pub struct RemoteStatus {
-    pub configured: bool,
-    pub endpoint: String,
-    pub bucket: String,
-    pub region: String,
-    pub prefix: String,
+/// What became of one backup's copy on one remote destination.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteResult {
+    pub id: String,
+    pub name: String,
+    /// `pending`, `uploaded` or `failed`.
+    pub remote: String,
+    pub attempts: u8,
+    /// The failure code the console translates; empty unless `failed`.
+    pub code: String,
+    pub error: String,
 }
 #[derive(Debug, serde::Serialize, Default, serde::Deserialize)]
 #[serde(default)]
@@ -204,7 +200,7 @@ fn staging_path(path: &Path) -> Result<(PathBuf, Cleanup), String> {
 /// and the recovery-phrase derivation are synchronous and read or write the
 /// whole archive; on a worker thread they would stall inference and streams
 /// for as long as a multi-gigabyte archive takes.
-pub(crate) async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     match tokio::task::spawn_blocking(work).await {
@@ -225,7 +221,7 @@ pub(crate) async fn decrypt_on_worker(
 }
 
 /// SHA-256 of a whole file, for the signed payload hash of an upload.
-fn file_sha256(path: &Path) -> Result<String, String> {
+pub(super) fn file_sha256(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|_| "backup file unavailable")?;
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
@@ -240,7 +236,7 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     }
 }
 
-fn private_create(path: &Path) -> Result<File, String> {
+pub(super) fn private_create(path: &Path) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -784,7 +780,7 @@ pub async fn import_archive(
         include_bodies: true,
         verified: true,
         remote: "not_configured".into(),
-        remote_attempts: 0,
+        remotes: Vec::new(),
         error: String::new(),
     };
     write_record(directory, &record)?;
@@ -797,113 +793,8 @@ fn recovery_path(directory: &Path) -> PathBuf {
 pub fn recovery_configured(directory: &Path) -> bool {
     recovery_path(directory).is_file()
 }
-fn remote_path(directory: &Path) -> PathBuf {
+pub(super) fn remote_path(directory: &Path) -> PathBuf {
     directory.join("backup-remote.json")
-}
-pub fn remote_status(directory: &Path) -> RemoteStatus {
-    let stored = load_remote(directory);
-    match stored {
-        Some(r) => RemoteStatus {
-            configured: true,
-            endpoint: r.endpoint,
-            bucket: r.bucket,
-            region: r.region,
-            prefix: r.prefix,
-        },
-        None => RemoteStatus {
-            configured: false,
-            endpoint: String::new(),
-            bucket: String::new(),
-            region: String::new(),
-            prefix: String::new(),
-        },
-    }
-}
-fn load_remote(directory: &Path) -> Option<RemoteStored> {
-    let bytes = fs::read(remote_path(directory)).ok()?;
-    if bytes.len() > 8192 {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-pub fn save_remote(
-    directory: &Path,
-    keys: &crate::KeyStore,
-    input: &RemoteInput,
-) -> Result<(), String> {
-    let url = url::Url::parse(&input.endpoint).map_err(|_| "S3 endpoint URL invalid")?;
-    if !matches!(url.scheme(), "https" | "http")
-        || url.host_str().is_none()
-        || url.username() != ""
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || (!url.path().is_empty() && url.path() != "/")
-    {
-        return Err(
-            "S3 endpoint must be a plain HTTP(S) origin without credentials or path".into(),
-        );
-    }
-    if url.scheme() != "https"
-        && !url
-            .host_str()
-            .is_some_and(|host| host == "localhost" || host == "127.0.0.1" || host == "::1")
-    {
-        return Err("S3 endpoint must use HTTPS except for loopback testing".into());
-    }
-    // The console never echoes either credential, so a blank one keeps the
-    // stored value; a first destination needs both.
-    let stored = load_remote(directory);
-    let missing = |value: &str| value.is_empty() && stored.is_none();
-    if input.bucket.is_empty()
-        || !input
-            .bucket
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
-        || input.region.is_empty()
-        || input.region.len() > 64
-        || input.access_key.len() > 256
-        || input.secret_key.len() > 512
-        || missing(&input.access_key)
-        || missing(&input.secret_key)
-        || input
-            .prefix
-            .split('/')
-            .any(|part| part == ".." || part == ".")
-    {
-        return Err("S3 backup destination fields are invalid".into());
-    }
-    let access_key = match (&stored, input.access_key.as_str()) {
-        (Some(stored), "") => stored.access_key.clone(),
-        (_, value) => value.to_string(),
-    };
-    let (secret_nonce, secret_ciphertext) = match (&stored, input.secret_key.as_str()) {
-        (Some(stored), "") => (
-            stored.secret_nonce.clone(),
-            stored.secret_ciphertext.clone(),
-        ),
-        (_, secret) => keys.encrypt(secret)?,
-    };
-    let value = RemoteStored {
-        endpoint: input.endpoint.trim_end_matches('/').into(),
-        bucket: input.bucket.clone(),
-        region: input.region.clone(),
-        access_key,
-        prefix: input.prefix.trim_matches('/').to_owned(),
-        secret_nonce,
-        secret_ciphertext,
-    };
-    crate::db_settings::write_private_file(
-        &remote_path(directory),
-        &serde_json::to_vec(&value).map_err(|_| "S3 config encoding failed")?,
-    )
-}
-pub fn clear_remote(directory: &Path) -> Result<(), String> {
-    match fs::remove_file(remote_path(directory)) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("S3 config could not be removed".into()),
-    }
 }
 pub fn configure_recovery(
     directory: &Path,
@@ -1206,7 +1097,7 @@ async fn run_backup(
         include_bodies,
         verified: true,
         remote: "not_configured".into(),
-        remote_attempts: 0,
+        remotes: Vec::new(),
         error: String::new(),
     };
     write_record(&state.data_directory, &record)?;
@@ -1222,12 +1113,11 @@ pub async fn restore_preflight(
 ) -> Result<serde_json::Value, String> {
     let directory = &state.data_directory;
     validate_id(id)?;
-    let expected_bytes = list(directory)
+    let record = list(directory)
         .into_iter()
         .find(|record| record.id == id)
-        .map(|record| record.bytes)
         .ok_or("backup not found")?;
-    let archive = download_remote(directory, &state.keys, id, expected_bytes).await?;
+    let archive = download_remote(directory, &state.keys, id, &record).await?;
     let temp = directory
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
@@ -1277,205 +1167,121 @@ pub async fn restore_preflight(
         serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":true}),
     )
 }
-fn signing_key(secret: &str, date: &str, region: &str) -> [u8; 32] {
-    fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC key length");
-        mac.update(message);
-        mac.finalize().into_bytes().to_vec()
-    }
-    let date_key = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-    let region_key = hmac(&date_key, region.as_bytes());
-    let service_key = hmac(&region_key, b"s3");
-    let final_key = hmac(&service_key, b"aws4_request");
-    final_key.try_into().expect("HMAC output length")
-}
-async fn remote_request(
-    directory: &Path,
-    keys: &crate::KeyStore,
-    method: &str,
-    id: &str,
-    body_path: Option<&Path>,
-) -> Result<reqwest::Response, String> {
-    validate_id(id)?;
-    let remote = load_remote(directory).ok_or("S3 backup is not configured")?;
-    let secret = keys
-        .decrypt(&remote.secret_nonce, &remote.secret_ciphertext)
-        .map_err(|_| "S3 credential cannot be decrypted")?;
-    let endpoint = url::Url::parse(&remote.endpoint).map_err(|_| "S3 endpoint invalid")?;
-    let host = match endpoint.port() {
-        Some(port) => format!("{}:{port}", endpoint.host_str().unwrap_or("")),
-        None => endpoint.host_str().unwrap_or("").to_owned(),
-    };
-    let key = if remote.prefix.is_empty() {
-        format!("{id}.sepia")
-    } else {
-        format!("{}/{id}.sepia", remote.prefix)
-    };
-    let encode = |s: &str| {
-        s.bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect::<String>()
-    };
-    let path = format!(
-        "/{}/{}",
-        encode(&remote.bucket),
-        key.split('/').map(encode).collect::<Vec<_>>().join("/")
-    );
-    let url = format!(
-        "{}://{}{}{}",
-        endpoint.scheme(),
-        host,
-        endpoint.path().trim_end_matches('/'),
-        path
-    );
-    let payload_hash = if let Some(file) = body_path {
-        let file = file.to_path_buf();
-        blocking(move || file_sha256(&file)).await?
-    } else {
-        hex::encode(Sha256::digest([]))
-    };
-    let now = chrono::Utc::now();
-    let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
-    let date = now.format("%Y%m%d").to_string();
-    let canonical_headers =
-        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{stamp}\n");
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    // SigV4: CanonicalHeaders end with one newline, then SignedHeaders on its own line.
-    let canonical =
-        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
-    let scope = format!("{date}/{}/s3/aws4_request", remote.region);
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
-    );
-    let signature = hex::encode(hmac_sign(
-        &signing_key(&secret, &date, &remote.region),
-        string_to_sign.as_bytes(),
-    ));
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
-        remote.access_key
-    );
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|_| "S3 client unavailable")?;
-    let mut request = client
-        .request(method.parse().map_err(|_| "S3 method invalid")?, &url)
-        .header("host", host)
-        .header("x-amz-date", stamp)
-        .header("x-amz-content-sha256", payload_hash)
-        .header("authorization", authorization);
-    if let Some(file) = body_path {
-        let file = tokio::fs::File::open(file)
-            .await
-            .map_err(|_| "backup file unavailable")?;
-        let stream = async_stream::stream! {use tokio::io::AsyncReadExt;let mut file=file;let mut buffer=vec![0;64*1024];loop{match file.read(&mut buffer).await{Ok(0)=>break,Ok(n)=>yield Ok::<_,std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n])),Err(e)=>{yield Err(e);break}}}};
-        request = request.body(reqwest::Body::wrap_stream(stream));
-    }
-    let response = request.send().await.map_err(|_| "S3 request failed")?;
-    if !response.status().is_success() {
-        return Err(format!("S3 returned HTTP {}", response.status().as_u16()));
-    }
-    Ok(response)
-}
-fn hmac_sign(key: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC key length");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
-}
-async fn upload_remote(directory: &Path, keys: &crate::KeyStore, id: &str) -> Result<(), String> {
-    let path = directory.join("backups").join(format!("{id}.sepia"));
-    let _ = remote_request(directory, keys, "PUT", id, Some(&path)).await?;
-    Ok(())
-}
 /// Upper bound for a fetched archive whose recorded size is unknown, so a
 /// misbehaving remote cannot fill the data volume.
 const MAX_REMOTE_ARCHIVE_BYTES: u64 = 64 << 30;
+
+/// Brings the archive of `record` back from the first destination that holds
+/// a copy, trying the enabled destinations in file order. A destination the
+/// record says did not take the copy is skipped; a record written before
+/// per-destination outcomes is tried against every destination.
 async fn download_remote(
     directory: &Path,
     keys: &crate::KeyStore,
     id: &str,
-    expected_bytes: u64,
+    record: &BackupRecord,
 ) -> Result<PathBuf, String> {
     let path = directory.join("backups").join(format!("{id}.sepia"));
     if path.exists() {
         return Ok(path);
     }
-    let limit = if expected_bytes > 0 {
-        expected_bytes
+    let limit = if record.bytes > 0 {
+        record.bytes
     } else {
         MAX_REMOTE_ARCHIVE_BYTES
     };
-    let response = remote_request(directory, keys, "GET", id, None).await?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit)
+    let mut last_error: Option<String> = None;
+    for stored in remote::load_remotes(directory)
+        .into_iter()
+        .filter(|stored| stored.enabled)
     {
-        return Err("remote backup is larger than its record".into());
-    }
-    let (staging, mut cleanup) = staging_path(&path)?;
-    let mut file = private_create(&staging)?;
-    let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
-    let mut written = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| "S3 download failed")?;
-        written = written.saturating_add(chunk.len() as u64);
-        if written > limit {
-            // `cleanup` removes the partial staging file on return.
-            return Err("remote backup is larger than its record".into());
+        let took_the_copy = record
+            .remotes
+            .iter()
+            .any(|entry| entry.id == stored.id && entry.remote == "uploaded");
+        if !record.remotes.is_empty() && !took_the_copy {
+            continue;
         }
-        file.write_all(&chunk)
-            .map_err(|_| "S3 download write failed")?;
+        let (staging, mut cleanup) = staging_path(&path)?;
+        let fetched = async {
+            remote::Destination::open(&stored, keys)?
+                .fetch(id, limit, &staging)
+                .await
+        }
+        .await;
+        match fetched {
+            Ok(()) => {
+                // `cleanup` removes the staging file if the publish fails.
+                fs::rename(&staging, &path).map_err(|_| "remote download publish failed")?;
+                cleanup.disarm();
+                return Ok(path);
+            }
+            // A destination without the copy is not an error: the next one
+            // may hold it.
+            Err(failure) if failure.code == remote::RemoteFailureCode::NotFound => {}
+            Err(failure) => last_error = Some(failure.detail),
+        }
     }
-    file.sync_all().map_err(|_| "S3 download flush failed")?;
-    drop(file);
-    fs::rename(&staging, &path).map_err(|_| "S3 download publish failed")?;
-    cleanup.disarm();
-    Ok(path)
+    Err(match last_error {
+        Some(detail) => format!("remote backup could not be fetched: {detail}"),
+        None => "remote backup not found".to_string(),
+    })
 }
 
+/// Copies a new archive to every enabled destination in file order and
+/// records each outcome as it lands, so the console shows a copy that is
+/// still running and one that failed while the others continued.
 async fn record_remote_result(directory: &Path, keys: &crate::KeyStore, record: &mut BackupRecord) {
-    if load_remote(directory).is_none() {
+    let enabled: Vec<_> = remote::load_remotes(directory)
+        .into_iter()
+        .filter(|stored| stored.enabled)
+        .collect();
+    if enabled.is_empty() {
         record.remote = "not_configured".into();
+        record.remotes.clear();
         return;
     }
+    record.remotes = enabled
+        .iter()
+        .map(|stored| RemoteResult {
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+            remote: "pending".into(),
+            attempts: 0,
+            code: String::new(),
+            error: String::new(),
+        })
+        .collect();
     record.remote = "pending".into();
     if write_record(directory, record).is_err() {
         record.remote = "failed".into();
         record.error = "backup status could not be saved".into();
         return;
     }
-    let mut uploaded = false;
-    let mut last_error = String::new();
-    for attempt in 1..=3 {
-        record.remote_attempts = attempt;
-        match upload_remote(directory, keys, &record.id).await {
-            Ok(()) => {
-                uploaded = true;
-                break;
-            }
-            Err(message) => {
-                last_error = message;
-                if attempt < 3 {
-                    tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt as u32 - 1)))
-                        .await
-                }
-            }
-        }
+    let archive = directory
+        .join("backups")
+        .join(format!("{}.sepia", record.id));
+    for (index, stored) in enabled.iter().enumerate() {
+        record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive).await;
+        let _ = write_record(directory, record);
     }
-    record.remote = if uploaded { "uploaded" } else { "failed" }.into();
-    if !uploaded {
-        record.error = format!("remote upload failed: {last_error}");
+    let failed: Vec<String> = record
+        .remotes
+        .iter()
+        .filter(|entry| entry.remote != "uploaded")
+        .map(|entry| format!("{}: {}", entry.name, entry.error))
+        .collect();
+    record.remote = match (record.remotes.len(), failed.len()) {
+        (_, 0) => "uploaded",
+        (total, failed) if failed == total => "failed",
+        (_, _) => "partial",
     }
+    .into();
+    record.error = if failed.is_empty() {
+        String::new()
+    } else {
+        format!("remote upload failed: {}", failed.join("; "))
+    };
     let _ = write_record(directory, record);
 }
 

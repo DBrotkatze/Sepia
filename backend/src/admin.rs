@@ -618,17 +618,38 @@ struct BackupCreateInput {
     include_bodies: bool,
 }
 #[derive(Deserialize)]
-struct BackupRemoteInput {
-    endpoint: String,
-    bucket: String,
-    region: String,
-    access_key: String,
-    secret_key: String,
-    prefix: String,
+struct BackupRemoteEnabledInput {
+    enabled: bool,
+}
+#[derive(Deserialize)]
+struct BackupRemoteHostKeyInput {
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
 }
 fn admin_only(session: &AdminSession) -> Option<Response> {
     (session.role != UserRole::Admin)
         .then(|| error(StatusCode::FORBIDDEN, "administrator role required"))
+}
+/// An error whose reason the console can translate by `code`.
+fn coded_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({"error":{"message":message.into(),"code":code}})),
+    )
+        .into_response()
+}
+fn remote_save_error(failure: crate::backup::RemoteSaveError) -> Response {
+    use crate::backup::RemoteSaveError;
+    match failure {
+        RemoteSaveError::Rejected(rejected) => {
+            coded_error(StatusCode::BAD_REQUEST, rejected.code, rejected.message)
+        }
+        RemoteSaveError::TooLarge => {
+            error(StatusCode::BAD_REQUEST, "remote copy settings too large")
+        }
+        RemoteSaveError::Storage(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 async fn backup_status(
     State(state): State<AppState>,
@@ -637,39 +658,72 @@ async fn backup_status(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remote":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::list(&state.data_directory)})).into_response()
+    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::list(&state.data_directory)})).into_response()
 }
-async fn backup_remote(
+async fn backup_remote_create(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
-    Json(input): Json<BackupRemoteInput>,
+    Json(input): Json<crate::backup::RemoteInput>,
 ) -> Response {
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    let remote = crate::backup::RemoteInput {
-        endpoint: input.endpoint,
-        bucket: input.bucket,
-        region: input.region,
-        access_key: input.access_key,
-        secret_key: input.secret_key,
-        prefix: input.prefix,
-    };
-    match crate::backup::save_remote(&state.data_directory, &state.keys, &remote) {
+    match crate::backup::create_remote(&state.data_directory, &state.keys, &input) {
+        Ok(id) => (StatusCode::CREATED, Json(json!({"id": id}))).into_response(),
+        Err(error) => remote_save_error(error),
+    }
+}
+async fn backup_remote_update(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Json(input): Json<crate::backup::RemoteInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::update_remote(&state.data_directory, &state.keys, &id, &input) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => error(StatusCode::BAD_REQUEST, e),
+        Err(error) => remote_save_error(error),
     }
 }
 async fn backup_remote_delete(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
 ) -> Response {
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::clear_remote(&state.data_directory) {
+    match crate::backup::delete_remote(&state.data_directory, &id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(error) => remote_save_error(error),
+    }
+}
+async fn backup_remote_enabled(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+    Json(input): Json<BackupRemoteEnabledInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::set_remote_enabled(&state.data_directory, &id, input.enabled) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => remote_save_error(error),
+    }
+}
+async fn backup_remote_host_key(
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<BackupRemoteHostKeyInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::backup::sftp_host_key_fingerprint(&input.host, input.port.unwrap_or(22)).await {
+        Ok(fingerprint) => Json(json!({"fingerprint": fingerprint})).into_response(),
+        Err(rejected) => coded_error(StatusCode::BAD_REQUEST, rejected.code, rejected.message),
     }
 }
 async fn backup_recovery_setup(
@@ -3973,10 +4027,16 @@ pub fn router(state: AppState) -> Router<AppState> {
             get(backup_status).put(backup_config).post(backup_create),
         )
         .route("/backups/recovery", post(backup_recovery_setup))
+        .route("/backups/remotes", post(backup_remote_create))
         .route(
-            "/backups/remote",
-            put(backup_remote).delete(backup_remote_delete),
+            "/backups/remotes/sftp-host-key",
+            post(backup_remote_host_key),
         )
+        .route(
+            "/backups/remotes/{id}",
+            put(backup_remote_update).delete(backup_remote_delete),
+        )
+        .route("/backups/remotes/{id}/enabled", post(backup_remote_enabled))
         .route("/backups/{id}/verify", post(backup_verify))
         .route("/backups/{id}/restore-check", post(backup_restore_check))
         .route("/backups/{id}/restore", post(backup_restore))

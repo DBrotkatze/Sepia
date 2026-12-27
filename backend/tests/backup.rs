@@ -681,11 +681,16 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
     let client = reqwest::Client::new();
     let object_store = directory.path().join("object-store");
     let endpoint = mock_s3(object_store.clone()).await;
+    let s3 = |endpoint: &str, access_key: &str, secret_key: &str| json!({"name": "S3", "enabled": true, "target": {"kind": "s3", "endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": access_key, "secret_key": secret_key, "prefix": "sepia 2026"}});
 
     let rejected = client
-        .put(format!("{base}/api/v1/backups/remote"))
+        .post(format!("{base}/api/v1/backups/remotes"))
         .header("cookie", &admin)
-        .json(&json!({"endpoint": "http://objects.example.com", "bucket": "bucket", "region": "us-east-1", "access_key": "backup-key", "secret_key": "backup-secret", "prefix": "sepia"}))
+        .json(&s3(
+            "http://objects.example.com",
+            "backup-key",
+            "backup-secret",
+        ))
         .send()
         .await
         .unwrap();
@@ -694,15 +699,21 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         400,
         "plain HTTP to a non-loopback endpoint must be refused"
     );
+    let body: Value = rejected.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "s3_invalid");
 
     let saved = client
-        .put(format!("{base}/api/v1/backups/remote"))
+        .post(format!("{base}/api/v1/backups/remotes"))
         .header("cookie", &admin)
-        .json(&json!({"endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": "backup-key", "secret_key": "backup-secret", "prefix": "sepia 2026"}))
+        .json(&s3(&endpoint, "backup-key", "backup-secret"))
         .send()
         .await
         .unwrap();
-    assert_eq!(saved.status(), 204);
+    assert_eq!(saved.status(), 201);
+    let destination = saved.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let status: Value = client
         .get(format!("{base}/api/v1/backups"))
         .header("cookie", &admin)
@@ -712,9 +723,15 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         .json()
         .await
         .unwrap();
-    // The stored config never echoes the secret.
-    assert_eq!(status["remote"]["configured"], true);
-    assert!(status["remote"].get("secret_key").is_none());
+    // The listed destination names the object but never echoes a credential.
+    let remotes = status["remotes"].as_array().unwrap();
+    assert_eq!(remotes.len(), 1);
+    assert_eq!(remotes[0]["id"], destination.as_str());
+    assert_eq!(remotes[0]["target"]["kind"], "s3");
+    assert_eq!(remotes[0]["target"]["bucket"], "bucket");
+    assert_eq!(remotes[0]["target"]["prefix"], "sepia 2026");
+    assert!(remotes[0]["target"].get("secret_key").is_none());
+    assert!(remotes[0]["target"].get("access_key").is_none());
     let stored = std::fs::read_to_string(directory.path().join("backup-remote.json")).unwrap();
     assert!(!stored.contains("backup-secret"));
 
@@ -756,9 +773,9 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
 
     // Editing the destination with a blank secret keeps the stored credential.
     let edited = client
-        .put(format!("{base}/api/v1/backups/remote"))
+        .put(format!("{base}/api/v1/backups/remotes/{destination}"))
         .header("cookie", &admin)
-        .json(&json!({"endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": "backup-key", "secret_key": "", "prefix": "sepia 2026"}))
+        .json(&s3(&endpoint, "backup-key", ""))
         .send()
         .await
         .unwrap();
@@ -767,9 +784,9 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
     // A blank access key keeps the stored one as well, so another field can
     // be edited without re-entering a credential the console never echoes.
     let edited = client
-        .put(format!("{base}/api/v1/backups/remote"))
+        .put(format!("{base}/api/v1/backups/remotes/{destination}"))
         .header("cookie", &admin)
-        .json(&json!({"endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": "", "secret_key": "", "prefix": "sepia 2026"}))
+        .json(&s3(&endpoint, "", ""))
         .send()
         .await
         .unwrap();
@@ -795,4 +812,108 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
             .unwrap()
             .contains("backup-secret")
     );
+}
+
+#[tokio::test]
+async fn legacy_s3_destination_file_migrates_into_the_list() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let object_store = directory.path().join("object-store");
+    let endpoint = mock_s3(object_store.clone()).await;
+
+    // The flat single-S3 object a gateway before destination lists wrote.
+    let sealed = KeyStore::testing().encrypt("backup-secret").unwrap();
+    let legacy = json!({
+        "endpoint": endpoint, "bucket": "bucket", "region": "us-east-1",
+        "access_key": "backup-key", "prefix": "legacy",
+        "secret_nonce": sealed.0, "secret_ciphertext": sealed.1
+    });
+    let path = directory.path().join("backup-remote.json");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let remotes = status["remotes"].as_array().unwrap();
+    assert_eq!(remotes.len(), 1);
+    assert_eq!(remotes[0]["id"], "legacy-s3");
+    assert_eq!(remotes[0]["target"]["kind"], "s3");
+    assert_eq!(remotes[0]["enabled"], true);
+    assert_eq!(remotes[0]["target"]["prefix"], "legacy");
+    // Reading leaves the old file exactly as it was.
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
+        legacy
+    );
+
+    // The migrated destination still receives backups under its own id.
+    client
+        .post(format!("{base}/api/v1/backups/recovery"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    let created: Value = client
+        .post(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .json(&json!({"include_bodies": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    assert_eq!(created["remotes"][0]["id"], "legacy-s3");
+    assert_eq!(created["remotes"][0]["remote"], "uploaded");
+    let backup_id = created["id"].as_str().unwrap();
+    assert!(
+        object_store
+            .join("legacy")
+            .join(format!("{backup_id}.sepia"))
+            .is_file()
+    );
+
+    // The first change rewrites the whole list in the version 2 layout,
+    // keeping the legacy entry and its sealed secret first.
+    let copies = directory.path().join("copies");
+    std::fs::create_dir_all(&copies).unwrap();
+    let made = client
+        .post(format!("{base}/api/v1/backups/remotes"))
+        .header("cookie", &admin)
+        .json(&json!({"name": "NAS", "enabled": true, "target": {"kind": "local", "directory": copies}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(made.status(), 201);
+    let made_id = made.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(file["version"], 2);
+    let destinations = file["destinations"].as_array().unwrap();
+    assert_eq!(destinations.len(), 2);
+    assert_eq!(destinations[0]["id"], "legacy-s3");
+    assert_eq!(destinations[0]["target"]["secret_ciphertext"], sealed.1);
+    assert_eq!(destinations[1]["id"], made_id.as_str());
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["remotes"].as_array().unwrap().len(), 2);
+    assert_eq!(status["remotes"][1]["target"]["kind"], "local");
 }
