@@ -29,6 +29,10 @@ export type ApiAnalyticsTotals = { requests: number; successful: number; failed?
 export type ApiProviderAggregate = { provider_id: number | null; attempts: number; requests: number; successful_requests: number; successful_attempts: number; latency_ms: number }
 export type ApiProviderSeriesPoint = { time: string; provider_id: number | null; attempts: number; successful_attempts?: number }
 export type ApiAnalytics = ApiAnalyticsTotals & { previous_totals?: ApiAnalyticsTotals | null; window?: { from: string | null; to: string | null; bucket_seconds: number }; coverage?: { has_usage: boolean; first_request_at: string | null; latest_request_at: string | null }; series?: { time: string; requests: number; successful: number; cost_micros: number; tokens: number; latency_ms: number }[]; by_model?: { model: string; requests: number }[]; by_provider?: ApiProviderAggregate[]; by_provider_series?: ApiProviderSeriesPoint[]; by_route?: { route: string; requests: number; successful: number; tokens: number; latency_ms: number }[] }
+/** The Overview's window read: `/analytics?fields=…` returns only the sections the board uses. */
+export type ApiOverviewAnalytics = Omit<ApiAnalytics, 'by_model' | 'by_route'>
+/** `GET /api/v1/analytics/activity` — daily buckets over the 53 Monday-first weeks the activity grid shows. */
+export type ApiActivityResponse = { window: { from: string | null; to: string | null; bucket_seconds: number }; series: { time: string; requests: number; tokens: number }[] }
 export type ApiProxyPool = { id: number; name: string; enabled: boolean; strategy: string; fail_threshold: number; cooldown_seconds: number; entry_count: number }
 export type ApiProxyEntry = { id: number; pool_id: number; scheme: string; host: string; port: number; username: string; has_secret: boolean; enabled: boolean; source: string; subscription_id: number | null; position: number; is_tunnel: boolean; local_port: number | null }
 export type ApiProxyHealth = { consecutive_failures: number; cooldown_until: string | null; last_error: string; last_latency_ms: number | null }

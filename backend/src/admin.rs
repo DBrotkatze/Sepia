@@ -2455,11 +2455,18 @@ async fn usage_series(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
-    match state
-        .store
-        .usage_series(period, group_by, from, to, key_id)
+    let compute = || state.store.usage_series(period, group_by, from, to, key_id);
+    let result = if period == "all" {
+        all_time_aggregate(
+            &state.all_time_cache,
+            format!("usage-series|{group_by}|{}", scope_key(key_id)),
+            compute,
+        )
         .await
-    {
+    } else {
+        compute().await
+    };
+    match result {
         Ok(series) => Json(series).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -3281,19 +3288,88 @@ async fn settings(State(state): State<AppState>) -> Response {
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// `period=all` aggregates are cached for the configured TTL: the first reader
+/// after expiry recomputes, readers arriving during that recomputation take
+/// the previous value, and only the very first read of a key can run twice
+/// concurrently.
+async fn all_time_aggregate<F, Fut>(
+    cache: &crate::analytics_cache::AllTimeCache,
+    key: String,
+    compute: F,
+) -> Result<serde_json::Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<serde_json::Value, String>>,
+{
+    if let Some(value) = cache.fresh(&key) {
+        return Ok(value);
+    }
+    if !cache.begin_refresh(&key) {
+        if let Some(value) = cache.stale(&key) {
+            return Ok(value);
+        }
+        return compute().await;
+    }
+    match compute().await {
+        Ok(value) => {
+            cache.store(&key, value.clone());
+            Ok(value)
+        }
+        Err(message) => {
+            cache.end_refresh(&key);
+            Err(message)
+        }
+    }
+}
+/// The `key_id` scope as a cache-key fragment; `-` is the unscoped read.
+fn scope_key(key_id: Option<i64>) -> String {
+    key_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
 async fn analytics(
     State(state): State<AppState>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let period = query.get("period").map(String::as_str).unwrap_or("30 days");
     let (from, to) = range_bounds(&query);
+    let sections = match query.get("fields") {
+        None => crate::settings::AnalyticsSections::ALL,
+        Some(raw) => match crate::settings::AnalyticsSections::parse(raw) {
+            Ok(sections) => sections,
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        },
+    };
     let key_id = match key_scope(&state, &query).await {
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
-    match state.store.analytics_for(period, from, to, key_id).await {
+    let compute = || {
+        state
+            .store
+            .analytics_for_sections(period, from, to, key_id, &sections)
+    };
+    let result = if period == "all" {
+        all_time_aggregate(
+            &state.all_time_cache,
+            format!("analytics|{}|{}", scope_key(key_id), sections.key()),
+            compute,
+        )
+        .await
+    } else {
+        compute().await
+    };
+    match result {
         Ok(analytics) => Json(analytics).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+/// The Overview's year activity grid: daily buckets over the 53 Monday-first
+/// weeks it shows.
+async fn analytics_activity(State(state): State<AppState>) -> Response {
+    match state.store.activity_calendar(chrono::Utc::now()).await {
+        Ok(calendar) => Json(calendar).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 async fn usage(
@@ -3307,11 +3383,18 @@ async fn usage(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
-    match state
-        .store
-        .usage_for(period, group_by, from, to, key_id)
+    let compute = || state.store.usage_for(period, group_by, from, to, key_id);
+    let result = if period == "all" {
+        all_time_aggregate(
+            &state.all_time_cache,
+            format!("usage|{group_by}|{}", scope_key(key_id)),
+            compute,
+        )
         .await
-    {
+    } else {
+        compute().await
+    };
+    match result {
         Ok(usage) => Json(usage).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
@@ -4120,6 +4203,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/settings", get(settings).post(update_settings))
         .route("/privacy/dry-run", post(privacy_dry_run))
         .route("/analytics", get(analytics))
+        .route("/analytics/activity", get(analytics_activity))
         .route("/usage", get(usage))
         .route("/usage/series", get(usage_series))
         .route("/usage/live", get(usage_live))

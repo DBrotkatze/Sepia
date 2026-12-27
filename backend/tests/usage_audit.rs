@@ -30,12 +30,27 @@ async fn harness() -> (
     tokio::task::JoinHandle<std::io::Result<()>>,
     AppState,
 ) {
+    harness_with(sepia_gateway::analytics_cache::AllTimeCache::disabled()).await
+}
+
+/// Same gateway as `harness()`, with the all-time cache the test chooses.
+async fn harness_with(
+    all_time_cache: sepia_gateway::analytics_cache::AllTimeCache,
+) -> (
+    String,
+    reqwest::Client,
+    Store,
+    tempfile::TempDir,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    AppState,
+) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("usage-audit.db"))
         .await
         .unwrap();
     let state = AppState {
         store: store.clone(),
+        all_time_cache,
         keys: KeyStore::testing(),
         http: std::sync::Arc::new(std::sync::Mutex::new((10, reqwest::Client::new()))),
         bootstrap_token: "test".into(),
@@ -2028,4 +2043,267 @@ async fn thinking_level_is_recorded_per_request_and_exposed_on_the_log() {
     assert!(levels.contains(&Some("high")));
     assert!(levels.contains(&Some("persistent")));
     assert!(levels.contains(&None));
+}
+
+#[tokio::test]
+async fn analytics_fields_select_sections_and_reject_unknown_names() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("ops")).await.unwrap();
+    let provider = seed_provider(&store, "fields-provider", &["demo-model"]).await;
+    seed_success(
+        &store,
+        created.id,
+        provider,
+        "demo-model",
+        "demo-model",
+        SeedUsage {
+            input: 10,
+            output: 5,
+            cost: 0,
+        },
+    )
+    .await;
+
+    let lean = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all&fields=totals,coverage"),
+        &admin,
+    )
+    .await;
+    assert_eq!(lean.status(), 200);
+    let lean: Value = lean.json().await.unwrap();
+    assert_eq!(lean["requests"], 1);
+    assert!(lean["coverage"]["has_usage"].as_bool().unwrap());
+    assert_eq!(lean["window"]["bucket_seconds"], 86400);
+    for absent in [
+        "series",
+        "by_model",
+        "by_provider",
+        "by_provider_series",
+        "by_route",
+        "previous_totals",
+    ] {
+        assert!(lean.get(absent).is_none(), "{absent} must not be computed");
+    }
+
+    let bad = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all&fields=totals,bogus"),
+        &admin,
+    )
+    .await;
+    assert_eq!(bad.status(), 400);
+
+    let series_only = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all&fields=series"),
+        &admin,
+    )
+    .await;
+    let series_only: Value = series_only.json().await.unwrap();
+    assert!(series_only.get("requests").is_none());
+    assert!(series_only["series"].is_array());
+}
+
+#[tokio::test]
+async fn activity_calendar_covers_the_monday_first_year_only() {
+    use chrono::Datelike;
+    let (base, client, store, directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("ops")).await.unwrap();
+    let provider = seed_provider(&store, "calendar-provider", &["demo-model"]).await;
+    seed_success(
+        &store,
+        created.id,
+        provider,
+        "demo-model",
+        "demo-model",
+        SeedUsage {
+            input: 3,
+            output: 2,
+            cost: 0,
+        },
+    )
+    .await;
+    let now = chrono::Utc::now();
+    let monday =
+        now.date_naive() - chrono::Duration::days(i64::from(now.weekday().num_days_from_monday()));
+    let start = monday - chrono::Duration::days(52 * 7);
+    let outside = start - chrono::Duration::days(7);
+    let old = seed_success(
+        &store,
+        created.id,
+        provider,
+        "demo-model",
+        "demo-model",
+        SeedUsage {
+            input: 1,
+            output: 1,
+            cost: 0,
+        },
+    )
+    .await;
+    // Backdate in the SAME RFC3339 shape `begin_request` writes.
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("usage-audit.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
+        .bind(format!("{}T12:00:00+00:00", outside.format("%Y-%m-%d")))
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let response = get_as(&client, format!("{base}/api/v1/analytics/activity"), &admin).await;
+    assert_eq!(response.status(), 200);
+    let calendar: Value = response.json().await.unwrap();
+    assert_eq!(
+        calendar["window"]["from"],
+        format!("{}T00:00:00+00:00", start.format("%Y-%m-%d")).as_str()
+    );
+    assert_eq!(calendar["window"]["bucket_seconds"], 86400);
+    let series = calendar["series"].as_array().unwrap();
+    let inside = series
+        .iter()
+        .map(|row| row["requests"].as_i64().unwrap())
+        .sum::<i64>();
+    assert_eq!(inside, 1, "only today's request lies in the calendar");
+    let outside_day = outside.format("%Y-%m-%d").to_string();
+    assert!(
+        !series
+            .iter()
+            .any(|row| row["time"].as_str().unwrap().starts_with(&outside_day))
+    );
+}
+
+#[tokio::test]
+async fn all_time_reads_are_cached_for_the_ttl_while_windowed_reads_stay_exact() {
+    let (base, client, store, _directory, _server, _state) = harness_with(
+        sepia_gateway::analytics_cache::AllTimeCache::shared(std::time::Duration::from_millis(300)),
+    )
+    .await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let created = store.create_client_key(key_input("ops")).await.unwrap();
+    let provider = seed_provider(&store, "cache-provider", &["demo-model"]).await;
+    let seed = || {
+        seed_success(
+            &store,
+            created.id,
+            provider,
+            "demo-model",
+            "demo-model",
+            SeedUsage {
+                input: 1,
+                output: 1,
+                cost: 0,
+            },
+        )
+    };
+    seed().await;
+    let count =
+        |value: &Value, pointer: &str| value.pointer(pointer).and_then(Value::as_i64).unwrap();
+
+    let first = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await;
+    assert_eq!(count(&first.json::<Value>().await.unwrap(), "/requests"), 1);
+    let usage_first = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        usage_first.json::<Value>().await.unwrap()["totals"]["requests"],
+        1
+    );
+    let series_first = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=key"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        series_first.json::<Value>().await.unwrap()["series"][0]["requests"],
+        1
+    );
+
+    // A new request lands; the all-time reads still answer from the cache.
+    seed().await;
+    let cached = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        count(&cached.json::<Value>().await.unwrap(), "/requests"),
+        1
+    );
+    let usage_cached = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        usage_cached.json::<Value>().await.unwrap()["totals"]["requests"],
+        1
+    );
+    let series_cached = get_as(
+        &client,
+        format!("{base}/api/v1/usage/series?period=all&group_by=key"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        series_cached.json::<Value>().await.unwrap()["series"][0]["requests"],
+        1
+    );
+
+    // A bounded window is never cached: it sees the new row at once.
+    let windowed = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=24%20hours"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        count(&windowed.json::<Value>().await.unwrap(), "/requests"),
+        2
+    );
+
+    // After the TTL the next reader recomputes.
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let refreshed = get_as(
+        &client,
+        format!("{base}/api/v1/analytics?period=all"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        count(&refreshed.json::<Value>().await.unwrap(), "/requests"),
+        2
+    );
+    let usage_refreshed = get_as(
+        &client,
+        format!("{base}/api/v1/usage?period=all&group_by=key"),
+        &admin,
+    )
+    .await;
+    assert_eq!(
+        usage_refreshed.json::<Value>().await.unwrap()["totals"]["requests"],
+        2
+    );
 }

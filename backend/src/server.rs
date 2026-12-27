@@ -23,6 +23,8 @@ pub struct KeyHealth {
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
+    /// Short cache for the unbounded `period=all` aggregates (see `analytics_cache`).
+    pub all_time_cache: crate::analytics_cache::AllTimeCache,
     pub keys: KeyStore,
     /// Shared outbound client cached with the connect budget it was built
     /// for; reqwest only exposes connect_timeout at client level.
@@ -117,6 +119,7 @@ impl AppState {
     pub async fn for_testing(store: Store) -> Self {
         Self {
             store: store.clone(),
+            all_time_cache: crate::analytics_cache::AllTimeCache::disabled(),
             keys: KeyStore::testing(),
             http: std::sync::Arc::new(std::sync::Mutex::new((
                 10,

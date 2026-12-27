@@ -258,6 +258,7 @@ async fn start_gateway(
     let epoch_ticker = runtime.spawn_epoch_ticker();
     let state = AppState {
         store,
+        all_time_cache: sepia_gateway::analytics_cache::AllTimeCache::default(),
         keys,
         http: std::sync::Arc::new(std::sync::Mutex::new((
             snapshots.get().connect_timeout_seconds,

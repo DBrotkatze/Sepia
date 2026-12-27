@@ -8,7 +8,7 @@ import { ArrowLeftRight, Clock, History, KeyRound, LayoutGrid, Plus, Receipt, Re
 import { useLiveRead } from '../use-live-read'
 import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
-import { api, type ApiAnalytics } from '../api'
+import { api, type ApiActivityResponse, type ApiOverviewAnalytics } from '../api'
 import { CopyButton } from '../components/Provider'
 import { SectionHeading, StatusDot } from '../components/UI'
 import { Dropdown, type DropdownOption } from '../components/Dropdown'
@@ -92,6 +92,10 @@ const ACTIVITY_WEEKS = 53
 const ACTIVITY_TTL_MS = 5 * 60_000
 /** Event bursts and period changes collapse into one read of the window. */
 const RELOAD_DEBOUNCE_MS = 400
+/** Event-triggered re-reads start at most this often; manual refresh, window and lens changes start right away. */
+const EVENT_RELOAD_FLOOR_MS = 5_000
+/** The board never reads the model or route ranking from analytics; the usage reads carry them. */
+const WINDOW_FIELDS = 'totals,previous_totals,series,by_provider,by_provider_series,coverage'
 
 const sum = (lines: ReceiptItem[], pick: (line: ReceiptItem) => number) => lines.reduce((total, line) => total + pick(line), 0)
 
@@ -136,7 +140,7 @@ export function OverviewView({
   // The page reads its own window: every figure on the board belongs to one
   // period, so none of them may come from a workspace snapshot loaded for
   // another page's period.
-  const [stats, setStats] = useState<ApiAnalytics | null>(null)
+  const [stats, setStats] = useState<ApiOverviewAnalytics | null>(null)
   const [usage, setUsage] = useState<UsageResponse | null>(null)
   const [keySeries, setKeySeries] = useState<UsageSeriesRow[]>([])
   const [rankings, setRankings] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageGroup[]>>>({})
@@ -148,15 +152,28 @@ export function OverviewView({
   const [reloadTick, setReloadTick] = useState(0)
   const sequence = useRef(0)
   const readWindow = useRef<string | null>(null)
+  // The reload tick and lens the previous effect run saw: a run that changed
+  // neither was triggered by a workspace event, not by the operator.
+  const lastDirect = useRef({ reloadTick: -1, dimension: '' })
+  const inFlight = useRef(0)
+  const rerun = useRef(false)
+  const lastStart = useRef(0)
+  const trailingTimer = useRef<number | undefined>(undefined)
   const reload = useCallback(() => setReloadTick((tick) => tick + 1), [])
   const dimension = lens === 'clients' ? 'client' : naming === 'upstream' ? 'upstream_model' : 'model'
 
   useEffect(() => {
-    const current = ++sequence.current
-    // A new window starts with an empty board: figures read for the period before must not
-    // linger under the new period's label while the new read is in flight or after it fails.
     const windowKey = `${period}|${range?.from ?? ''}|${range?.to ?? ''}|${keyFilter ?? ''}`
-    if (readWindow.current !== windowKey) {
+    const windowChanged = readWindow.current !== windowKey
+    // A run is event-triggered when neither the window, the lens nor an explicit reload asked for it.
+    const eventTriggered =
+      !windowChanged &&
+      reloadTick === lastDirect.current.reloadTick &&
+      dimension === lastDirect.current.dimension
+    lastDirect.current = { reloadTick, dimension }
+    if (windowChanged) {
+      // A new window starts with an empty board: figures read for the period before must not
+      // linger under the new period's label while the new read is in flight or after it fails.
       readWindow.current = windowKey
       setStats(null)
       setUsage(null)
@@ -168,12 +185,25 @@ export function OverviewView({
       setFailures({ stats: false, usage: false, ranking: false, dimension: null })
       setActivityFailed(false)
     }
+    const delay = eventTriggered
+      ? Math.max(RELOAD_DEBOUNCE_MS, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now())
+      : RELOAD_DEBOUNCE_MS
     const timer = window.setTimeout(() => {
+      // One event-triggered batch at a time: events that arrive while it is read are answered by one more read afterwards.
+      if (eventTriggered && inFlight.current > 0) {
+        rerun.current = true
+        return
+      }
+      // A batch the window or the operator asked for reads fresh data, so it supersedes any event still waiting for a re-read.
+      if (!eventTriggered) rerun.current = false
+      const current = ++sequence.current
+      lastStart.current = Date.now()
+      inFlight.current += 1
       const scope = keyFilter === null ? '' : `&key_id=${keyFilter}`
       const query = `${periodQuery(period, range)}${scope}`
       const readActivity = Date.now() - activityAt.current > ACTIVITY_TTL_MS
       void Promise.allSettled([
-        api<ApiAnalytics>(`/api/v1/analytics?${query}`),
+        api<ApiOverviewAnalytics>(`/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`),
         api<UsageResponse>(`/api/v1/usage?${query}&group_by=key`),
         api<UsageSeriesResponse>(`/api/v1/usage/series?${query}&group_by=key`),
         api<UsageResponse>(`/api/v1/usage?${query}&group_by=model`),
@@ -181,9 +211,19 @@ export function OverviewView({
         // The active lens's ranking; the call-model ranking above always loads for the receipt.
         dimension === 'model' ? Promise.resolve(null) : api<UsageResponse>(`/api/v1/usage?${query}&group_by=${dimension}`),
         // The activity grid is a gateway-wide year calendar, never key- or period-scoped.
-        readActivity ? api<ApiAnalytics>('/api/v1/analytics?period=all') : Promise.resolve(null),
+        readActivity ? api<ApiActivityResponse>('/api/v1/analytics/activity') : Promise.resolve(null),
       ] as const).then((results) => {
-        if (current !== sequence.current) return
+        inFlight.current = Math.max(0, inFlight.current - 1)
+        if (rerun.current && inFlight.current === 0) {
+          rerun.current = false
+          window.clearTimeout(trailingTimer.current)
+          trailingTimer.current = window.setTimeout(
+            () => reload(),
+            Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
+          )
+        }
+        // A read for a window that was left, or superseded by a newer read, is dropped.
+        if (current !== sequence.current || readWindow.current !== windowKey) return
         const value = <Value,>(result: PromiseSettledResult<Value>): Value | null =>
           result.status === 'fulfilled' ? result.value : null
         const statsRead = value(results[0])
@@ -202,7 +242,7 @@ export function OverviewView({
         if (lensTrend) setRankSeries((held) => ({ ...held, [dimension]: lensTrend.series }))
         if (readActivity) {
           if (activityRead) {
-            setActivity((activityRead.series ?? []).map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
+            setActivity(activityRead.series.map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
             activityAt.current = Date.now()
             setActivityFailed(false)
           } else {
@@ -216,10 +256,12 @@ export function OverviewView({
           dimension,
         })
       })
-    }, RELOAD_DEBOUNCE_MS)
+    }, delay)
     return () => window.clearTimeout(timer)
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
   }, [period, range, keyFilter, dimension, analytics, reloadTick])
+
+  useEffect(() => () => window.clearTimeout(trailingTimer.current), [])
 
   const quotaRevision = useMemo(() => ({ clientKeys, requests, reloadTick }), [clientKeys, requests, reloadTick])
   const { data: quotas, failed: keyUsageFailed } = useLiveRead<KeyUsageResponse>(
@@ -415,7 +457,6 @@ export function OverviewView({
       // own window above.
       const base = period === 'custom' || !['24 hours', '7 days', '30 days', '90 days', 'all'].includes(period) ? '30 days' : period
       await refresh(base, ['providers', 'routes', 'requests', 'analytics'])
-      activityAt.current = 0
       setActivityFailed(false)
       reload()
       onNotify(t('metricsRefreshed'))

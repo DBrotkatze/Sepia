@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod ai;
+pub mod analytics_cache;
 pub mod attempts;
 pub mod auxiliary;
 pub mod backup;

@@ -360,6 +360,101 @@ pub(crate) fn usage_group(group_by: &str) -> Result<(String, String, &'static st
         _ => Err("group_by must be key, route, provider, model, upstream_model or client".into()),
     }
 }
+/// Sections `GET /analytics?fields=…` may select. Omitted sections are not
+/// computed and do not appear in the response; `window` is always present.
+pub const ANALYTICS_SECTIONS: &[&str] = &[
+    "totals",
+    "previous_totals",
+    "series",
+    "by_model",
+    "by_provider",
+    "by_provider_series",
+    "by_route",
+    "coverage",
+];
+
+/// Which sections of the analytics response one read computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalyticsSections {
+    pub totals: bool,
+    pub previous_totals: bool,
+    pub series: bool,
+    pub by_model: bool,
+    pub by_provider: bool,
+    pub by_provider_series: bool,
+    pub by_route: bool,
+    pub coverage: bool,
+}
+
+impl AnalyticsSections {
+    pub const ALL: Self = Self {
+        totals: true,
+        previous_totals: true,
+        series: true,
+        by_model: true,
+        by_provider: true,
+        by_provider_series: true,
+        by_route: true,
+        coverage: true,
+    };
+
+    const NONE: Self = Self {
+        totals: false,
+        previous_totals: false,
+        series: false,
+        by_model: false,
+        by_provider: false,
+        by_provider_series: false,
+        by_route: false,
+        coverage: false,
+    };
+
+    /// Comma-separated section names; duplicates are fine, an empty token or an
+    /// unknown name is an error.
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut sections = Self::NONE;
+        for raw in list.split(',') {
+            let name = raw.trim();
+            if !ANALYTICS_SECTIONS.contains(&name) {
+                return Err(format!("unknown analytics section '{name}'"));
+            }
+            match name {
+                "totals" => sections.totals = true,
+                "previous_totals" => sections.previous_totals = true,
+                "series" => sections.series = true,
+                "by_model" => sections.by_model = true,
+                "by_provider" => sections.by_provider = true,
+                "by_provider_series" => sections.by_provider_series = true,
+                "by_route" => sections.by_route = true,
+                "coverage" => sections.coverage = true,
+                // Every `ANALYTICS_SECTIONS` name has an arm above.
+                _ => unreachable!("unknown analytics section passed the name check"),
+            }
+        }
+        Ok(sections)
+    }
+
+    /// Cache-key fingerprint: the selected names in canonical order.
+    pub fn key(&self) -> String {
+        let mut names = Vec::new();
+        for (name, on) in [
+            ("totals", self.totals),
+            ("previous_totals", self.previous_totals),
+            ("series", self.series),
+            ("by_model", self.by_model),
+            ("by_provider", self.by_provider),
+            ("by_provider_series", self.by_provider_series),
+            ("by_route", self.by_route),
+            ("coverage", self.coverage),
+        ] {
+            if on {
+                names.push(name);
+            }
+        }
+        names.join(",")
+    }
+}
+
 impl Store {
     pub(crate) async fn normalization_settings(
         tx: &mut crate::database::DatabaseTransaction<'_>,
@@ -601,6 +696,19 @@ impl Store {
         to: Option<&str>,
         key_id: Option<i64>,
     ) -> Result<serde_json::Value, String> {
+        self.analytics_for_sections(period, from, to, key_id, &AnalyticsSections::ALL)
+            .await
+    }
+    /// `analytics_for` computing only the selected sections: the others are
+    /// neither queried nor present in the response (`window` always is).
+    pub async fn analytics_for_sections(
+        &self,
+        period: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        key_id: Option<i64>,
+        sections: &AnalyticsSections,
+    ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (time_predicates, time_binds) = window_predicates(&window, "r.created_at");
         let mut predicates = time_predicates;
@@ -738,68 +846,134 @@ impl Store {
                 "unpriced_requests": row.get::<i64, _>("unpriced_requests"),
             })
         };
-        let totals = read_totals(
-            &bind_strings(sqlx::query(&totals_sql), &binds)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?,
-        );
+        let mut response = serde_json::Map::new();
+        if sections.totals {
+            let totals = read_totals(
+                &bind_strings(sqlx::query(&totals_sql), &binds)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            // The totals are the response's own top-level fields.
+            response.extend(totals.as_object().cloned().unwrap_or_default());
+        }
         // Period-over-period: the preceding comparison span (equal length for
         // sliding/custom windows, the previous calendar segment for calendar
         // periods). `all` has no previous window and reports null.
-        let previous_totals = match &window.previous {
-            Some((previous_from, previous_to)) => {
-                let mut previous_predicates = vec![
-                    "r.created_at >= ?".to_string(),
-                    "r.created_at < ?".to_string(),
-                ];
-                let mut previous_binds = vec![previous_from.clone(), previous_to.clone()];
-                if let Some(key_id) = key_id {
-                    previous_predicates.push("r.client_key_id = ?".to_string());
-                    previous_binds.push(key_id.to_string());
+        if sections.previous_totals {
+            let previous_totals = match &window.previous {
+                Some((previous_from, previous_to)) => {
+                    let mut previous_predicates = vec![
+                        "r.created_at >= ?".to_string(),
+                        "r.created_at < ?".to_string(),
+                    ];
+                    let mut previous_binds = vec![previous_from.clone(), previous_to.clone()];
+                    if let Some(key_id) = key_id {
+                        previous_predicates.push("r.client_key_id = ?".to_string());
+                        previous_binds.push(key_id.to_string());
+                    }
+                    let sql = format!(
+                        "SELECT {totals_measures} FROM requests r{}",
+                        where_clause(&previous_predicates)
+                    );
+                    read_totals(
+                        &bind_strings(sqlx::query(&sql), &previous_binds)
+                            .fetch_one(&self.pool)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    )
                 }
-                let sql = format!(
-                    "SELECT {totals_measures} FROM requests r{}",
-                    where_clause(&previous_predicates)
-                );
-                read_totals(
-                    &bind_strings(sqlx::query(&sql), &previous_binds)
-                        .fetch_one(&self.pool)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                )
-            }
-            None => serde_json::Value::Null,
-        };
-        let series = bind_strings(sqlx::query(&series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_model = bind_strings(sqlx::query(&by_model_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})).collect::<Vec<_>>();
-        let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
-        let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})).collect::<Vec<_>>();
-        let by_route = bind_strings(sqlx::query(&by_route_sql), &binds).fetch_all(&self.pool).await.map_err(|e| e.to_string())?.into_iter().map(|row| serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})).collect::<Vec<_>>();
+                None => serde_json::Value::Null,
+            };
+            response.insert("previous_totals".to_string(), previous_totals);
+        }
+        if sections.series {
+            let series = bind_strings(sqlx::query(&series_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})
+                })
+                .collect::<Vec<_>>();
+            response.insert("series".to_string(), serde_json::json!(series));
+        }
+        if sections.by_model {
+            let by_model = bind_strings(sqlx::query(&by_model_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({"model":row.get::<String, _>("resolved_model"),"requests":row.get::<i64, _>("requests")})
+                })
+                .collect::<Vec<_>>();
+            response.insert("by_model".to_string(), serde_json::json!(by_model));
+        }
+        if sections.by_provider {
+            let by_provider = bind_strings(sqlx::query(&by_provider_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"requests":row.get::<i64, _>("requests"),"successful_requests":row.get::<i64, _>("successful_requests"),"successful_attempts":row.get::<i64, _>("successful_attempts"),"latency_ms":row.get::<f64, _>("latency_ms")})
+                })
+                .collect::<Vec<_>>();
+            response.insert("by_provider".to_string(), serde_json::json!(by_provider));
+        }
+        if sections.by_provider_series {
+            let by_provider_series = bind_strings(sqlx::query(&by_provider_series_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({"time":row.get::<String, _>("time"),"provider_id":row.get::<Option<i64>, _>("provider_id"),"attempts":row.get::<i64, _>("attempts"),"successful_attempts":row.get::<i64, _>("successful_attempts")})
+                })
+                .collect::<Vec<_>>();
+            response.insert(
+                "by_provider_series".to_string(),
+                serde_json::json!(by_provider_series),
+            );
+        }
+        if sections.by_route {
+            let by_route = bind_strings(sqlx::query(&by_route_sql), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({"route":row.get::<String, _>("route"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})
+                })
+                .collect::<Vec<_>>();
+            response.insert("by_route".to_string(), serde_json::json!(by_route));
+        }
         // Coverage is gateway-wide (never period- or key-scoped): it answers
         // "has this gateway ever served traffic" and gives the `all` window a
-        // start for RPM/TPM without a second `period=all` fetch.
-        let coverage = sqlx::query(
-            "SELECT COUNT(*) has_requests, MIN(created_at) first_request_at, MAX(created_at) latest_request_at FROM requests",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let has_usage = coverage.get::<i64, _>("has_requests") > 0;
-        let mut response = totals;
-        response["previous_totals"] = previous_totals;
-        response["window"] = window_json(&window);
-        response["coverage"] = serde_json::json!({
-            "has_usage": has_usage,
-            "first_request_at": coverage.get::<Option<String>, _>("first_request_at"),
-            "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
-        });
-        response["series"] = serde_json::json!(series);
-        response["by_model"] = serde_json::json!(by_model);
-        response["by_provider"] = serde_json::json!(by_provider);
-        response["by_provider_series"] = serde_json::json!(by_provider_series);
-        response["by_route"] = serde_json::json!(by_route);
-        Ok(response)
+        // start for RPM/TPM without a second `period=all` fetch. MIN/MAX walk
+        // the `requests_created` index; a COUNT(*) would scan the whole table.
+        if sections.coverage {
+            let coverage = sqlx::query(
+                "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            // `requests.created_at` is NOT NULL, so the gateway has usage exactly when a row exists.
+            let first_request_at = coverage.get::<Option<String>, _>("first_request_at");
+            response.insert(
+                "coverage".to_string(),
+                serde_json::json!({
+                    "has_usage": first_request_at.is_some(),
+                    "first_request_at": first_request_at,
+                    "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
+                }),
+            );
+        }
+        response.insert("window".to_string(), window_json(&window));
+        Ok(serde_json::Value::Object(response))
     }
     /// Token/cost usage over one window, grouped by key, route, provider,
     /// model, upstream_model or client (User-Agent). Attribution is per
@@ -820,13 +994,19 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
-        // For route/model/client the identity IS the display value; `label`
-        // reads the grouping expression directly because a bare SELECT alias
-        // is not resolvable inside another select-list expression in SQLite.
-        let display_expr = match group_by {
-            "key" => "COALESCE(k.name, '(deleted key)')".to_string(),
-            "provider" => "COALESCE(p.name, '(deleted provider)')".to_string(),
-            _ => group_expr.clone(),
+        // Group by identity first and join the display label onto the grouped
+        // rows, so the per-request `SERVED_PROVIDER` subquery never runs just
+        // to name a group.
+        let label_join = match group_by {
+            "key" => "LEFT JOIN client_keys k ON k.id = g.group_value",
+            "provider" => "LEFT JOIN providers p ON p.id = g.group_value",
+            _ => "",
+        };
+        // For route/model/upstream_model/client the identity IS the display value.
+        let label_expr = match group_by {
+            "key" => "COALESCE(k.name, '(deleted key)')",
+            "provider" => "COALESCE(p.name, '(deleted provider)')",
+            _ => "g.group_value",
         };
         let (mut predicates, mut binds) = window_predicates(&window, "r.created_at");
         if let Some(key_id) = key_id {
@@ -850,20 +1030,14 @@ impl Store {
             cost_micros = sum("r.cost_micros"),
             avg_first_byte_ms = avg("CASE WHEN r.status = 'success' THEN r.first_byte_ms END"),
         );
-        let joins = format!(
-            "FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER}"
-        );
-        // The identity expression is selected under a dedicated alias and
-        // grouped via that alias: SQLite resolves `GROUP BY <alias>` against a
-        // same-named SOURCE COLUMN first, so the alias deliberately avoids the
-        // source names (`providers.group_id` exists). PostgreSQL and MySQL
-        // cannot group a display-only joined column either, so the label alias
-        // joins the grouping list; identity stays the group key, so equal
-        // display names never merge.
+        // The identity expression is grouped via its own alias; the label is
+        // joined onto the grouped rows afterwards, so equal display names never
+        // merge two identities.
         let groups_sql = format!(
-            "SELECT {group_expr} AS group_value, {display_expr} AS label, {measures} {joins} WHERE {group_filter}{filters} GROUP BY group_value, label ORDER BY requests DESC, label"
+            "SELECT g.group_value, {label_expr} AS label, g.requests, g.successful, g.input_tokens, g.output_tokens, g.cached_tokens, g.reasoning_tokens, g.cost_micros, g.avg_first_byte_ms, g.last_active FROM (SELECT {group_expr} AS group_value, {measures} FROM requests r WHERE {group_filter}{filters} GROUP BY group_value) g {label_join} ORDER BY g.requests DESC, label"
         );
-        let totals_sql = format!("SELECT {measures} {joins} WHERE {group_filter}{filters}");
+        // Totals carry no label and never join.
+        let totals_sql = format!("SELECT {measures} FROM requests r WHERE {group_filter}{filters}");
         let groups = bind_strings(sqlx::query(&groups_sql), &binds);
         let totals = bind_strings(sqlx::query(&totals_sql), &binds);
         let read = |row: &sqlx::any::AnyRow| {
@@ -964,10 +1138,15 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
-        let display_expr = match group_by {
-            "key" => "COALESCE(k.name, '(deleted key)')".to_string(),
-            "provider" => "COALESCE(p.name, '(deleted provider)')".to_string(),
-            _ => group_expr.clone(),
+        let label_join = match group_by {
+            "key" => "LEFT JOIN client_keys k ON k.id = g.group_value",
+            "provider" => "LEFT JOIN providers p ON p.id = g.group_value",
+            _ => "",
+        };
+        let label_expr = match group_by {
+            "key" => "COALESCE(k.name, '(deleted key)')",
+            "provider" => "COALESCE(p.name, '(deleted provider)')",
+            _ => "g.group_value",
         };
         let (mut predicates, mut binds) = window_predicates(&window, "r.created_at");
         if let Some(key_id) = key_id {
@@ -979,7 +1158,7 @@ impl Store {
         let sum = |expression: &str| int_sum(kind, expression);
         let bucket = bucket_key(kind, "r.created_at", window.bucket_seconds);
         let sql = format!(
-            "SELECT {bucket} time, {group_expr} AS group_value, {display_expr} AS label, COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cached_tokens} cached_tokens, {reasoning_tokens} reasoning_tokens, {cost_micros} cost_micros FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id LEFT JOIN providers p ON p.id = {SERVED_PROVIDER} WHERE {group_filter}{filters} GROUP BY time, group_value, label ORDER BY time, requests DESC, label",
+            "SELECT g.time, g.group_value, {label_expr} AS label, g.requests, g.input_tokens, g.output_tokens, g.cached_tokens, g.reasoning_tokens, g.cost_micros FROM (SELECT {bucket} time, {group_expr} AS group_value, COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cached_tokens} cached_tokens, {reasoning_tokens} reasoning_tokens, {cost_micros} cost_micros FROM requests r WHERE {group_filter}{filters} GROUP BY time, group_value) g {label_join} ORDER BY g.time, g.requests DESC, label",
             input_tokens = sum("r.input_tokens"),
             output_tokens = sum("r.output_tokens"),
             cached_tokens = sum("r.cached_tokens"),
@@ -1023,6 +1202,43 @@ impl Store {
             "window": window_json(&window),
             "series": series,
         }))
+    }
+    /// The Overview's year activity grid: daily request/token buckets over the
+    /// 53 Monday-first UTC weeks ending this week — the only days the grid can
+    /// show — instead of a `period=all` scan of the whole request table. The
+    /// bucket keys are exactly the daily keys of `analytics.series`.
+    pub async fn activity_calendar(&self, now: DateTime<Utc>) -> Result<Value, String> {
+        let today = day_start(now);
+        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+        let from = monday - Duration::days(52 * 7);
+        let window = PeriodWindow {
+            from: Some(cutoff_floor(from)),
+            to: Some(cutoff(now)),
+            previous: None,
+            bucket_seconds: 86400,
+        };
+        let (predicates, binds) = window_predicates(&window, "r.created_at");
+        let kind = self.pool.kind();
+        let tokens = int_sum(kind, "r.input_tokens + r.output_tokens");
+        let sql = format!(
+            "SELECT {} time, COUNT(*) requests, {tokens} tokens FROM requests r{} GROUP BY time ORDER BY time",
+            bucket_key(kind, "r.created_at", 86400),
+            where_clause(&predicates),
+        );
+        let series = bind_strings(sqlx::query(&sql), &binds)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|row| {
+                serde_json::json!({
+                    "time": row.get::<String, _>("time"),
+                    "requests": row.get::<i64, _>("requests"),
+                    "tokens": row.get::<i64, _>("tokens"),
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({ "window": window_json(&window), "series": series }))
     }
     /// Live routing lane: per key/model aggregates over the last `window`
     /// seconds, read straight from the request rows (the quota minute buckets
