@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 import { Check, ChevronDown, Layers3, Plus, X } from 'lucide-react'
 import { useTranslation } from '../workspace'
 
-export type DropdownOption = { value: string; label: string; description?: string; badge?: string; title?: string }
+export type DropdownOption = { value: string; label: string; description?: string; badge?: string; title?: string; heading?: string }
 type DropdownProps = {
   label: string
   value: string
@@ -42,7 +42,7 @@ export function Dropdown({ label, value, options, onChange, onCreate, placeholde
       </button>
       {open && !disabled && <div className={`dropdown-menu ${closing ? 'is-closing' : ''}`} role="listbox" aria-label={label}>
         {variant === 'field' && <div className="dropdown-menu-top"><span>{label}</span><button type="button" className="icon-button" onClick={closeMenu} aria-label={t('close')}><X size={13} /></button></div>}
-        <div className="dropdown-options">{options.map((option) => <button type="button" role="option" aria-selected={value === option.value} className={`dropdown-option ${value === option.value ? 'selected' : ''}`} key={option.value} title={option.title} onClick={() => { onChange(option.value); closeMenu() }}>{variant === 'field' && <span className="dropdown-option-icon"><Layers3 size={15} /></span>}<span className="dropdown-option-copy"><strong title={option.label}>{option.label}</strong>{option.description && <small>{option.description}</small>}</span>{option.badge && <span className="dropdown-badge">{option.badge}</span>}<span className="dropdown-check">{value === option.value && <Check size={15} />}</span></button>)}</div>
+        <div className="dropdown-options">{options.map((option) => <Fragment key={option.value}>{option.heading && <div className="dropdown-heading" role="presentation">{option.heading}</div>}<button type="button" role="option" aria-selected={value === option.value} className={`dropdown-option ${value === option.value ? 'selected' : ''}`} title={option.title} onClick={() => { onChange(option.value); closeMenu() }}>{variant === 'field' && <span className="dropdown-option-icon"><Layers3 size={15} /></span>}<span className="dropdown-option-copy"><strong title={option.label}>{option.label}</strong>{option.description && <small>{option.description}</small>}</span>{option.badge && <span className="dropdown-badge">{option.badge}</span>}<span className="dropdown-check">{value === option.value && <Check size={15} />}</span></button></Fragment>)}</div>
         {onCreate && <button type="button" className="dropdown-create" onClick={() => { closeMenu(); onCreate() }}><Plus size={15} />{t('manageChannelGroups')}</button>}
       </div>}
     </div>

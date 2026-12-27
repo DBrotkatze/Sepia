@@ -44,6 +44,25 @@ export function analyticsPeriodLabelKey(period: string): TranslationKey {
   return periodLabelKeys[period as OverviewPeriod] ?? '30d'
 }
 
+/** The Overview's range picker names rolling windows "last N" so they read as distinct from the calendar segments beside them. */
+const overviewRollingLabelKeys: Partial<Record<OverviewPeriod, TranslationKey>> = {
+  '24 hours': 'dashPeriodLast24h',
+  '7 days': 'dashPeriodLast7d',
+  '30 days': 'dashPeriodLast30d',
+  '90 days': 'dashPeriodLast90d',
+}
+
+export function overviewPeriodLabelKey(period: string): TranslationKey {
+  return overviewRollingLabelKeys[period as OverviewPeriod] ?? analyticsPeriodLabelKey(period)
+}
+
+/** Group heading the Overview's range picker draws above a segment; null for options that open no segment. */
+export function overviewPeriodGroupKey(period: string): TranslationKey | null {
+  if (period === 'today') return 'dashPeriodCalendarGroup'
+  if (period === '24 hours') return 'dashPeriodRollingGroup'
+  return null
+}
+
 /**
  * The query string every period-scoped endpoint reads. `custom` carries its
  * bounds; a custom range without valid bounds falls back to the default window

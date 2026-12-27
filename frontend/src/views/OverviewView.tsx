@@ -20,7 +20,7 @@ import { OverviewProvidersList } from '../components/OverviewProvidersList'
 import { OverviewRouting } from '../components/OverviewRouting'
 import { OverviewTokenHeatmap, type TokenHeatDay } from '../components/OverviewTokenHeatmap'
 import type { ReceiptInput, ReceiptItem } from '../components/OverviewReceipt'
-import { analyticsPeriodLabelKey, customRangeError, overviewPeriods, periodQuery, type CustomRange, type OverviewPeriod } from '../analytics'
+import { customRangeError, overviewPeriodGroupKey, overviewPeriodLabelKey, overviewPeriods, periodQuery, type CustomRange, type OverviewPeriod } from '../analytics'
 import { heatmapCalendarBuckets } from '../overview-heatmap'
 import {
   bucketMinutes,
@@ -382,7 +382,7 @@ export function OverviewView({
     // A closed calendar/custom window ends at its own bound; open windows run to the present.
     const closed = period === 'custom' || period === 'yesterday' || period === 'last week' || period === 'last month'
     return {
-      periodLabel: t(analyticsPeriodLabelKey(period)),
+      periodLabel: t(overviewPeriodLabelKey(period)),
       from: windowFrom,
       to: closed && windowEcho?.to ? Date.parse(windowEcho.to) : null,
       keyLabel: selectedKey ? `${selectedKey.name}${selectedKey.token_hint ? ` (${selectedKey.token_hint})` : ''}` : undefined,
@@ -447,7 +447,15 @@ export function OverviewView({
         className="filter-select ov-toolbar-range"
         icon={<Clock size={15} />}
         value={period}
-        options={overviewPeriods.map((item) => ({ value: item, label: t(analyticsPeriodLabelKey(item)), title: item === 'today' || item === 'this week' || item === 'this month' || item === 'custom' ? t('dashCustomHint') : undefined }))}
+        options={overviewPeriods.map((item) => {
+          const group = overviewPeriodGroupKey(item)
+          return {
+            value: item,
+            label: t(overviewPeriodLabelKey(item)),
+            heading: group ? t(group) : undefined,
+            title: item === 'today' || item === 'this week' || item === 'this month' || item === 'custom' ? t('dashCustomHint') : undefined,
+          }
+        })}
         onChange={(value) => {
           if (value === 'custom') {
             // datetime-local cannot carry the stored ISO instant's zone/seconds:

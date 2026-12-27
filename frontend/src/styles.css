@@ -1609,6 +1609,8 @@ kbd { font-family: var(--font-mono); }
 .dropdown-field:last-child .dropdown-menu { left: auto; right: 0; }
 .dropdown-menu-top { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: 12px; }
 .dropdown-options { flex: 1; min-height: 0; max-height: 290px; padding: 5px; overflow-y: auto; }
+.dropdown-heading { padding: 8px 9px 4px; color: var(--text-muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.dropdown-heading:first-child { padding-top: 3px; }
 .dropdown-option { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 9px; border: 1px solid transparent; border-radius: 6px; background: transparent; text-align: left; }
 .dropdown-option:hover { background: var(--hover); }
 .dropdown-option.selected { background: var(--accent-soft); border-color: var(--accent-border); }

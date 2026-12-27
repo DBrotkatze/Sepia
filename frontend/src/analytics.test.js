@@ -7,6 +7,8 @@ import {
   customRangeError,
   formatRequestDateTime,
   modelPerformanceRows,
+  overviewPeriodGroupKey,
+  overviewPeriodLabelKey,
   overviewPeriods,
   periodQuery,
   providerSeriesBuckets,
@@ -181,6 +183,22 @@ test('the overview range list covers calendar segments and a custom span', () =>
   }
   assert.equal(analyticsPeriodLabelKey('today'), 'dashPeriodToday')
   assert.equal(analyticsPeriodLabelKey('custom'), 'dashPeriodCustom')
+})
+
+test('the overview range picker labels rolling windows as last N and groups calendar and rolling segments', () => {
+  assert.equal(overviewPeriodLabelKey('24 hours'), 'dashPeriodLast24h')
+  assert.equal(overviewPeriodLabelKey('90 days'), 'dashPeriodLast90d')
+  // Calendar segments, all time and custom keep the shared labels.
+  assert.equal(overviewPeriodLabelKey('this week'), 'dashPeriodThisWeek')
+  assert.equal(overviewPeriodLabelKey('all'), 'allTime')
+  assert.equal(overviewPeriodLabelKey('custom'), 'dashPeriodCustom')
+  // Headings open the two segments only.
+  assert.equal(overviewPeriodGroupKey('today'), 'dashPeriodCalendarGroup')
+  assert.equal(overviewPeriodGroupKey('yesterday'), null)
+  assert.equal(overviewPeriodGroupKey('24 hours'), 'dashPeriodRollingGroup')
+  assert.equal(overviewPeriodGroupKey('90 days'), null)
+  assert.equal(overviewPeriodGroupKey('all'), null)
+  assert.equal(overviewPeriodGroupKey('custom'), null)
 })
 
 test('the period query encodes custom bounds and never sends an invalid custom range', () => {
