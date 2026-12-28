@@ -59,6 +59,10 @@ struct Gateway {
     store: Store,
     state: AppState,
     cookie: String,
+    /// Keeps the database directory alive for as long as the gateway runs:
+    /// dropping it deletes the SQLite file while a new pool connection or a
+    /// snapshot refresh still needs to open it (Linux CI unlinks it at once).
+    _directory: tempfile::TempDir,
 }
 
 impl Gateway {
@@ -129,6 +133,7 @@ async fn gateway(name: &str, role: Option<&str>, master: [u8; 32]) -> Gateway {
         store,
         state,
         cookie,
+        _directory: directory,
     }
 }
 
