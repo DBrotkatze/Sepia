@@ -335,7 +335,7 @@ fn ceil_hour(time: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 /// The rollup's hour key: exactly the hourly bucket key `analytics.series` uses.
-fn hour_key(time: DateTime<Utc>) -> String {
+pub(crate) fn hour_key(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:00:00Z").to_string()
 }
 
@@ -619,6 +619,28 @@ async fn rollup_range(
         _ => "INSERT INTO usage_hourly_dirty (hour) VALUES (?) ON CONFLICT (hour) DO NOTHING",
     };
     for key in open {
+        sqlx::query(remember)
+            .bind(&key)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Remembers whole hours for re-aggregation inside the maintained coverage,
+/// for rows that arrive after their hour was rolled (a replica's backfilled
+/// requests). Callers pass the hours in `hour_key` form.
+pub(crate) async fn remember_dirty_hours(
+    transaction: &mut DatabaseTransaction<'_>,
+    kind: DatabaseKind,
+    hours: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let remember = match kind {
+        DatabaseKind::MySql => "INSERT IGNORE INTO usage_hourly_dirty (hour) VALUES (?)",
+        _ => "INSERT INTO usage_hourly_dirty (hour) VALUES (?) ON CONFLICT (hour) DO NOTHING",
+    };
+    for key in hours {
         sqlx::query(remember)
             .bind(&key)
             .execute(&mut *transaction)

@@ -2137,6 +2137,7 @@ kbd { font-family: var(--font-mono); }
 .site-comparison tbody th { color: var(--text); font-weight: 500; }
 .site-comparison td { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .site-replica-chip { display: inline-flex; align-items: center; min-height: 26px; padding: 0 10px; border: 1px solid var(--warning); border-radius: 999px; color: var(--warning); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: help; }
+.origin-site-badge { display: inline-flex; align-items: center; flex-shrink: 0; margin-left: 6px; padding: 1px 7px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-muted); font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; cursor: help; }
 .update-error { color: var(--danger); overflow-wrap: anywhere; }
 .release-notes { margin: 14px 0 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-recessed); color: var(--text); font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
 .settings-card .release-notes + .text-button { margin-top: 10px; }

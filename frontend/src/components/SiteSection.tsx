@@ -223,7 +223,10 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
             <div><dt>{t('siteSyncedVersion')}</dt><dd>{link.last_sync_version}</dd></div>
             <div><dt>{t('siteSyncCount')}</dt><dd>{link.sync_count}</dd></div>
             <div><dt>{t('siteSyncProblem')}</dt><dd>{link.last_sync_error ? syncErrorText(link.last_sync_error) : '—'}</dd></div>
+            <div><dt>{t('siteBackfillCount')}</dt><dd>{link.backfill_count}</dd></div>
+            <div><dt>{t('siteBackfillThrough')}</dt><dd>{link.backfill_through ? formatRequestDateTime(link.backfill_through, locale) : '—'}</dd></div>
           </dl>
+          <p className="setting-note">{t('siteBackfillHint')}</p>
           {isAdmin && (
             <button type="button" className="button secondary site-action" onClick={() => void syncNow()} disabled={busy}>
               {busy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}

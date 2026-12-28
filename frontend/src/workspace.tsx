@@ -143,6 +143,9 @@ export type RequestRecord = {
   // Thinking level the client asked for (low, high, none …); null when the
   // request carried no thinking control.
   reasoningEffort: string | null
+  /** Pairing name of the replica that served this request; '' when the
+   *  gateway itself did (`replication.rs`). */
+  originSite: string
   // What the privacy policy did with the request; null when protection was
   // off or nothing sensitive was found.
   privacy: RequestPrivacy | null

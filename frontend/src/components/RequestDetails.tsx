@@ -15,7 +15,7 @@ import { privacyFindingRows, privacyKinds } from '../privacy'
 import { bodyPreview, BODY_PREVIEW_CHARS } from '../request-body'
 import { isActiveStatus, statusMeta, type StatusTone } from '../status'
 import type { TranslationKey } from '../i18n'
-import { ProviderCell, StatusBadge, ThinkingBadge } from './UI'
+import { OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from './UI'
 
 type Bodies = { request_body: string; response_body: string | null }
 
@@ -366,6 +366,12 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <dt>{t('thinkingLevelLabel')}</dt>
           <dd>{request.reasoningEffort ? <ThinkingBadge level={request.reasoningEffort} /> : '—'}</dd>
         </div>
+        {request.originSite && (
+          <div>
+            <dt>{t('requestOriginSiteLabel')}</dt>
+            <dd><OriginSiteBadge site={request.originSite} /></dd>
+          </div>
+        )}
         <div className="request-detail-wide">
           <dt>{t('tokensDetail')}</dt>
           <dd className="tabular">

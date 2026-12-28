@@ -230,6 +230,16 @@ export function StatusBadge({ status }: { status: string }) {
   )
 }
 
+/** Marks a request a replica served and uploaded to this gateway. */
+export function OriginSiteBadge({ site }: { site: string }) {
+  const t = useTranslation()
+  return (
+    <span className="origin-site-badge" title={t('requestOriginSiteTitle', { site })}>
+      {t('requestOriginSite', { site })}
+    </span>
+  )
+}
+
 /** The thinking level the client asked for, shown beside the model of a
  *  request-log row. The level is the recorded request control verbatim
  *  (`low`, `high`, `none` …); rows without one render nothing. */

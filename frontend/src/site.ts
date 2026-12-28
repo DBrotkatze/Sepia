@@ -10,6 +10,8 @@ export type ReplicaLink = {
   last_sync_version: number
   last_sync_error: string | null
   sync_count: number
+  backfill_count: number
+  backfill_through: string | null
 }
 
 export type SitePairing = {

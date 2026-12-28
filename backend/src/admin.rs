@@ -4523,6 +4523,10 @@ pub fn router(state: AppState) -> Router<AppState> {
             "/replica/snapshot",
             get(crate::replication::replica_snapshot_handler),
         )
+        .route(
+            "/replica/requests",
+            post(crate::replication::replica_requests_handler),
+        )
         .route("/auth/login", post(login))
         .route(
             "/database-transition/{id}",

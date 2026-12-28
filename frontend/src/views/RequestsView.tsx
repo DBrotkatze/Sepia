@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { ProviderCell, StatusBadge, ThinkingBadge } from '../components/UI'
+import { OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api, mapRequest, type ApiLiveRequests, type ApiRequestPage } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -71,6 +71,7 @@ export function RequestsTable({
                     {row.model}
                   </span>
                   {row.reasoningEffort && <ThinkingBadge level={row.reasoningEffort} />}
+                  {row.originSite && <OriginSiteBadge site={row.originSite} />}
                 </td>
                 <td data-label={t('route')}>
                   <code className="mono">{row.route}</code>

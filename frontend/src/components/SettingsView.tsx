@@ -445,7 +445,7 @@ export default function SettingsView() {
       }, null, 2))
     } else {
       const header =
-        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,reasoning_effort,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
+        'id,time,model,route,provider,tokens,input_tokens,output_tokens,cached_tokens,cache_write_tokens,reasoning_tokens,reasoning_effort,origin_site,latency_ms,first_byte_ms,client_ip,user_agent,status,key,cost\n'
       // Quote-doubling alone does not stop Excel/LibreOffice evaluating a
       // cell that starts with =, +, -, @ or a tab as a formula; client-sent
       // fields (user_agent, model) are attacker-controlled, so neutralize the
@@ -473,6 +473,7 @@ export default function SettingsView() {
                 row.cacheWriteTokens,
                 row.reasoningTokens,
                 row.reasoningEffort ?? '',
+                row.originSite,
                 row.latencyMs,
                 row.firstByteMs ?? '',
                 row.clientIp ?? '',

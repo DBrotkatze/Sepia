@@ -37,6 +37,9 @@ test('maps real backend records to existing UI shapes', () => {
   assert.equal(failedRequest.status, 'failed')
   assert.equal(failedRequest.requestedModel, 'gpt-4o')
   assert.deepEqual(failedRequest.errors, ['upstream HTTP 529', 'upstream HTTP 500'])
+  // A request a replica uploaded carries the pairing name it came from.
+  assert.equal(mapRequest(remoteRequest).originSite, '')
+  assert.equal(mapRequest({ ...remoteRequest, origin_site: 'office' }).originSite, 'office')
 })
 
 test('maps the model sync status the console translates', () => {

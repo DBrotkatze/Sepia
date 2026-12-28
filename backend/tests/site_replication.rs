@@ -534,6 +534,180 @@ async fn sync_removes_what_the_primary_deleted_and_keeps_the_replicas_history() 
 }
 
 #[tokio::test]
+async fn requests_served_by_the_replica_are_backfilled_with_their_quota() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [11; 32]).await;
+    let replica = gateway("replica", Some("replica"), [12; 32]).await;
+    let provider_id = create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (status, route) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/routes",
+            json!({"slug":"mirror-route","name":"Mirror","description":"","patterns":["mirror-route"],"candidates":[[provider_id,"gpt-a"]]}),
+        )
+        .await;
+    assert_eq!(status, 200, "route: {route}");
+    let (status, key) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/keys",
+            json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":"client-mirror-secret"}),
+        )
+        .await;
+    assert_eq!(status, 200, "key: {key}");
+    let (_, token) = issue_pairing(&primary, "office").await;
+    pair(&replica, &primary, &token, false).await;
+
+    // A request still running when the replica reports holds the cursor.
+    let keys = replica.store.client_keys().await.unwrap();
+    let in_flight = replica
+        .store
+        .begin_request(
+            keys[0].id,
+            sepia_gateway::store::ProviderProtocol::OpenAI,
+            "mirror-route",
+        )
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(replica.url("/v1/chat/completions"))
+        .header("authorization", "Bearer client-mirror-secret")
+        .json(&json!({"model":"mirror-route","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    // The newest 200 rows include the one still running; only the finished
+    // one may leave.
+    let served = replica.store.requests().await.unwrap();
+    assert_eq!(served.len(), 2);
+    let served_id = served
+        .iter()
+        .find(|request| request.status == "success")
+        .expect("the served request")
+        .id
+        .clone();
+    let link = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+
+    let pending = replica
+        .store
+        .backfill_batch(&link.backfill_through.clone().unwrap_or_default(), 200)
+        .await
+        .unwrap()
+        .map(|(batch, _)| {
+            batch
+                .requests
+                .iter()
+                .map(|request| (request.id.clone(), request.status.clone()))
+                .collect::<Vec<_>>()
+        })
+        .expect("the finished request is waiting");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].0, served_id,
+        "the running request is not offered yet"
+    );
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 1);
+    let mut on_primary = primary.store.requests().await.unwrap();
+    assert_eq!(on_primary.len(), 1);
+    assert_eq!(on_primary[0].id, served_id);
+    assert!(
+        !on_primary.iter().any(|request| request.id == in_flight),
+        "the running request waits"
+    );
+    assert_eq!(on_primary[0].origin_site, "office");
+    let link = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(
+        link.backfill_count, 1,
+        "the running request is not uploaded yet"
+    );
+
+    // The running request ends (a cancelled orphan here) and follows.
+    replica.store.recover_orphaned_requests().await.unwrap();
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 1);
+    on_primary = primary.store.requests().await.unwrap();
+    assert_eq!(on_primary.len(), 2);
+    assert!(
+        on_primary
+            .iter()
+            .all(|request| request.origin_site == "office")
+    );
+    let attempts = primary.store.attempts(&served_id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].provider_id, Some(provider_id));
+
+    // The quota the replica charged now counts on the primary's key.
+    let usage = primary.get("/api/v1/keys/usage?period=30 days").await;
+    let row = usage["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == key["id"])
+        .unwrap();
+    assert_eq!(row["token_limit_used"], 3, "2 prompt + 1 completion token");
+
+    // Uploading the same history again changes nothing.
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 0);
+    let again = reqwest::Client::new()
+        .post(primary.url("/api/v1/replica/requests"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"requests": [], "attempts": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+    let usage = primary.get("/api/v1/keys/usage?period=30 days").await;
+    let row = usage["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == key["id"])
+        .unwrap();
+    assert_eq!(row["token_limit_used"], 3);
+    assert_eq!(primary.store.requests().await.unwrap().len(), 2);
+}
+
+async fn backfill(
+    state: &AppState,
+    link: &sepia_gateway::replication::ReplicaLink,
+    token: &str,
+) -> u64 {
+    sepia_gateway::replication::backfill_requests(state, link, token)
+        .await
+        .expect("the primary accepts the batch")
+}
+
+#[tokio::test]
 async fn bootstrap_rejects_an_unknown_role_and_an_invalid_pairing_address() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("site.db"))

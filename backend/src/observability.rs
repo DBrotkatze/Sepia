@@ -7,6 +7,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestRecord {
     pub id: String,
+    /// The pairing name of the replica that served this request and uploaded
+    /// it (`replication.rs`); empty for requests served by this gateway.
+    pub origin_site: String,
     pub protocol: String,
     pub model: String,
     pub requested_model: String,
@@ -779,7 +782,7 @@ impl Store {
              r.latency_ms, r.created_at, r.client_ip, r.user_agent, r.reasoning_effort, COALESCE(r.first_byte_ms, \
              (SELECT a.latency_ms FROM attempts a WHERE a.request_id = r.id AND a.status = 'streaming' \
              ORDER BY a.id DESC LIMIT 1)) first_byte_ms, r.cached_tokens, r.cache_write_tokens, \
-             r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, ").push(SERVING_PROVIDER).push(" provider, k.name key \
+             r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, r.origin_site, ").push(SERVING_PROVIDER).push(" provider, k.name key \
              FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id",
         );
         if let Some(id) = id {
@@ -804,6 +807,7 @@ impl Store {
             .into_iter()
             .map(|row| RequestRecord {
                 id: row.get("id"),
+                origin_site: row.get("origin_site"),
                 protocol: row.get("protocol"),
                 model: row.get("model"),
                 requested_model: row.get("requested_model"),
