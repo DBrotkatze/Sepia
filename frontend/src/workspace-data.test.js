@@ -199,6 +199,7 @@ test('absent server settings fall back to gateway defaults instead of stale brow
     'mcpServerEnabled',
     'proxyPoolEnabled',
     'requireTotpForKeyCopy',
+    'keyLoginMaxFailed',
     'singBoxPath',
   ]) {
     assert.deepEqual(merged[key], defaultSettings[key], key)

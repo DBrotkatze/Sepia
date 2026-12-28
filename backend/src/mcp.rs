@@ -817,6 +817,11 @@ const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
         "Days to keep request history and captured bodies, 0-3650; 0 keeps them forever",
     ),
     (
+        "key_login_max_failed",
+        SettingKind::Integer,
+        "Failed sign-in attempts with a client key one client address may make within 10 minutes before it is refused, 1-100",
+    ),
+    (
         "retry_empty_stream",
         SettingKind::Boolean,
         "Try the next candidate when a stream ends before any usable output",

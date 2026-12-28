@@ -1930,6 +1930,44 @@ kbd { font-family: var(--font-mono); }
 .gateway-login-card .button.secondary.gateway-setup-submit { margin-top: 10px; }
 .gateway-login-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .gateway-login-note svg { flex-shrink: 0; margin-top: 2px; color: var(--accent); }
+/* Key login: signing in with a client key, and the panel its holder sees. */
+.gateway-login-mode { display: flex; margin: 18px 0 2px; }
+.gateway-login-mode button { flex: 1; padding: 7px 9px; font-size: 13px; }
+.key-panel { min-height: 100svh; display: flex; flex-direction: column; padding: 28px clamp(16px, 4vw, 64px) 48px; background: var(--bg); color: var(--text); }
+.key-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; max-width: 1120px; margin: 0 auto; }
+.key-panel-actions { display: flex; align-items: center; gap: 6px; }
+.key-panel-sign-out { gap: 7px; }
+.key-panel-body { width: 100%; max-width: 1120px; margin: 24px auto 0; }
+.key-panel-hero { display: grid; gap: 24px; padding: 28px; }
+.key-panel-icon { display: grid; place-items: center; width: 46px; height: 46px; margin-bottom: 14px; border: 1px solid var(--accent-border); border-radius: 11px; background: var(--accent-soft); color: var(--accent); }
+.key-panel h1 { margin: 0; font-size: 26px; font-weight: 500; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.key-panel-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 14px 0 0; font-size: 14px; }
+.key-panel-label { font-size: 13px; color: var(--text-secondary); }
+.key-panel-total { display: block; margin-top: 6px; font-size: 44px; font-weight: 600; letter-spacing: -.03em; color: var(--accent); overflow-wrap: anywhere; }
+.key-panel-limit { display: flex; justify-content: space-between; gap: 12px; margin: 12px 0 0; font-size: 14px; }
+.key-panel-progress { height: 8px; margin-top: 8px; border-radius: 999px; background: var(--surface-recessed); overflow: hidden; }
+.key-panel-progress i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+.key-panel-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+.key-panel-stat { padding: 20px 24px; }
+.key-panel-stat h2 { margin: 0; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+.key-panel-stat p { margin: 8px 0 0; font-size: 26px; font-weight: 600; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.key-panel-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+.key-panel-card { padding: 24px; }
+.key-panel-card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.key-panel-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.key-panel-split h3 { margin: 0; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+.key-panel-split p { margin: 6px 0 0; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.key-panel-models { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.key-panel-models code { padding: 4px 10px; border-radius: 7px; background: var(--surface-recessed); font-size: 13px; overflow-wrap: anywhere; }
+.key-panel-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 20px; }
+.key-panel-note { margin: 0; font-size: 12px; color: var(--text-muted); }
+.key-panel-refresh { gap: 7px; }
+.key-panel-error { margin: 16px 0 0; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border)); border-radius: 8px; color: var(--danger); font-size: 14px; }
+@media (min-width: 760px) {
+  .key-panel-hero { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .key-panel-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .key-panel-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 .reduce-motion *, .reduce-motion *::before, .reduce-motion *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 .compact-tables .requests-table td { padding-top: 9px; padding-bottom: 9px; }

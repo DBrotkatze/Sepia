@@ -278,6 +278,11 @@ export default function SettingsView() {
       notify(t('bodyRetentionValidation'))
       return
     }
+    const keyLoginMaxFailed = Number(nextSettings.keyLoginMaxFailed)
+    if (!Number.isInteger(keyLoginMaxFailed) || keyLoginMaxFailed < 1 || keyLoginMaxFailed > 100) {
+      notify(t('keyLoginMaxFailedValidation'))
+      return
+    }
     const monitorInterval = Number(nextSettings.providerMonitorInterval)
     const monitorTimeout = Number(nextSettings.providerMonitorTimeout)
     const monitorFailureThreshold = Number(nextSettings.providerMonitorFailureThreshold)
@@ -561,7 +566,11 @@ export default function SettingsView() {
           </div>
         </nav>
 
-        <form id="settings-form" className="settings-content" onSubmit={save}>
+        {/* `save` validates every field it posts and says what is wrong in a
+            notice. Browser validation would instead stop the whole save on
+            the first invalid control anywhere in the form, such as the empty
+            required fields of the console-user card on the Security tab. */}
+        <form id="settings-form" className="settings-content" onSubmit={save} noValidate>
           <div className="settings-section-heading">
             <h2>{t(activeTabMeta.key)}</h2>
             <p>{t(activeTabMeta.description)}</p>
@@ -1276,6 +1285,24 @@ export default function SettingsView() {
             <>
               {isAdmin && !isReplica && <TotpSection />}
               {isAdmin && <UserManagementSection />}
+              <section className="settings-card glass-panel">
+                <h3>{t('keyLoginTitle')}</h3>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica}>
+                  <SettingRow title={t('keyLoginMaxFailed')} description={t('keyLoginMaxFailedDescription')}>
+                    <input
+                      className="field"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={draft.keyLoginMaxFailed}
+                      onChange={(e) => update('keyLoginMaxFailed', e.target.value)}
+                      aria-label={t('keyLoginMaxFailed')}
+                    />
+                  </SettingRow>
+                </fieldset>
+                {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
+                {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
+              </section>
               <PasskeySection />
               <section className="settings-card glass-panel">
                 <h3>{t('mcpServerTitle')}</h3>

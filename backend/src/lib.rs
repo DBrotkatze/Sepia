@@ -15,6 +15,7 @@ pub mod db_settings;
 pub mod discovery;
 pub mod events;
 pub mod fingerprint;
+pub mod key_login;
 pub mod lifecycle;
 pub mod live;
 pub mod maintenance;

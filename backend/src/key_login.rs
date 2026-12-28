@@ -1,0 +1,279 @@
+//! Key login: the holder of a client key signs in to the console with the
+//! key itself and sees that key's own usage — no console account, no other
+//! page. `GET /api/v1/auth/key` carries the key as a Bearer credential like
+//! an inference call and is public (no session), next to the sign-in
+//! endpoints. The key is judged by the inference rules: an unknown, a
+//! disabled and an expired key are one indistinguishable rejection, and the
+//! key's IP whitelist applies.
+//!
+//! Rejections are counted per client address. Once an address has collected
+//! `key_login_max_failed` of them (default 5) inside `FAILURE_WINDOW`,
+//! further attempts from it are refused until those failures have aged out.
+use crate::server::AppState;
+use axum::Json;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// How long after it happened a failed attempt stops counting.
+const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Addresses whose failures are held at once. A failure of an address beyond
+/// it is served but not counted: refusing it would let anyone who can
+/// present many addresses switch key login off for everyone.
+const MAX_TRACKED_ADDRESSES: usize = 4096;
+
+/// Failed key-login attempts per client address, each with the instant it
+/// happened. Process memory only: a restart forgets them.
+#[derive(Default)]
+pub struct KeyLoginLimiter {
+    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+}
+
+impl KeyLoginLimiter {
+    /// Drops `ip`'s failures that have left the window and returns how many
+    /// remain.
+    fn live_failures(&self, ip: IpAddr, now: Instant) -> usize {
+        let mut failures = self.lock();
+        if let Some(times) = failures.get_mut(&ip) {
+            times.retain(|at| now.duration_since(*at) < FAILURE_WINDOW);
+            if times.is_empty() {
+                failures.remove(&ip);
+            }
+        }
+        failures.get(&ip).map_or(0, Vec::len)
+    }
+
+    /// Whether `ip` already has `limit` failures inside the window. `limit`
+    /// is at least 1, as the store reads it.
+    pub fn is_blocked(&self, ip: IpAddr, limit: u64, now: Instant) -> bool {
+        usize::try_from(limit).is_ok_and(|limit| self.live_failures(ip, now) >= limit)
+    }
+
+    /// Records a failed attempt from `ip`.
+    pub fn record_failure(&self, ip: IpAddr, now: Instant) {
+        let mut failures = self.lock();
+        if let Some(times) = failures.get_mut(&ip) {
+            times.retain(|at| now.duration_since(*at) < FAILURE_WINDOW);
+            if times.is_empty() {
+                failures.remove(&ip);
+            }
+        }
+        if failures.len() >= MAX_TRACKED_ADDRESSES && !failures.contains_key(&ip) {
+            return;
+        }
+        failures.entry(ip).or_default().push(now);
+    }
+
+    /// Forgets `ip`'s failures: a successful sign-in.
+    pub fn forget(&self, ip: IpAddr) {
+        self.lock().remove(&ip);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Vec<Instant>>> {
+        self.failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The key of a `Bearer` request header; `None` without one.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Why a sign-in attempt did not produce a panel.
+enum Rejection {
+    /// The key is not usable: the attempt counts against its address.
+    Key(StatusCode, &'static str, &'static str),
+    /// The gateway could not read its own state: nothing is counted.
+    Unavailable(String),
+}
+
+async fn load_panel(
+    state: &AppState,
+    token: &str,
+    peer: IpAddr,
+) -> Result<serde_json::Value, Rejection> {
+    // Unknown, disabled and expired keys answer alike, exactly like inference.
+    let key = match state.store.authenticate_client(token).await {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return Err(Rejection::Key(
+                StatusCode::UNAUTHORIZED,
+                "invalid_key",
+                "invalid API key",
+            ));
+        }
+        Err(message) => return Err(Rejection::Unavailable(message)),
+    };
+    let policy = match state.store.client_policy(key.id).await {
+        Ok(policy) => policy,
+        Err(message) => return Err(Rejection::Unavailable(message)),
+    };
+    if !crate::Store::ip_allowed(&policy, peer) {
+        return Err(Rejection::Key(
+            StatusCode::FORBIDDEN,
+            "key_ip_not_allowed",
+            "client IP is not allowed",
+        ));
+    }
+    let usage = state
+        .store
+        .key_panel_usage(key.id)
+        .await
+        .map_err(Rejection::Unavailable)?;
+    let quota = state
+        .store
+        .key_panel_quota(key.id)
+        .await
+        .map_err(Rejection::Unavailable)?;
+    Ok(json!({
+        "key": {
+            "id": key.id,
+            "name": key.name,
+            "expires_at": key.expires_at,
+            "models": key.models,
+            "token_limit": key.token_limit,
+            "max_amount_micros": key.max_amount_micros,
+            "rpm": key.rpm,
+            "tpm": key.tpm,
+        },
+        "usage": usage,
+        "quota": quota,
+    }))
+}
+
+/// `GET /api/v1/auth/key`: the key-login panel of the key in the `Bearer`
+/// credential.
+pub async fn key_panel(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip = crate::client_ip::client_ip(&headers, peer.ip(), state.trusted_proxy);
+    let limit = match state.store.key_login_max_failed().await {
+        Ok(limit) => limit,
+        Err(message) => {
+            eprintln!("key login limit unavailable: {message}");
+            crate::settings::KEY_LOGIN_MAX_FAILED_DEFAULT
+        }
+    };
+    let limiter = state.key_login_limiter.clone();
+    if limiter.is_blocked(ip, limit, Instant::now()) {
+        return crate::admin::coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "key_login_blocked",
+            "too many key login attempts",
+        );
+    }
+    // A request without a key did not try to sign in.
+    let Some(token) = bearer_token(&headers) else {
+        return crate::admin::coded_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_key",
+            "invalid API key",
+        );
+    };
+    match load_panel(&state, token, peer.ip()).await {
+        Ok(panel) => {
+            limiter.forget(ip);
+            Json(panel).into_response()
+        }
+        Err(Rejection::Key(status, code, message)) => {
+            limiter.record_failure(ip, Instant::now());
+            crate::admin::coded_error(status, code, message)
+        }
+        Err(Rejection::Unavailable(message)) => {
+            eprintln!("key login unavailable: {message}");
+            crate::server::error(StatusCode::INTERNAL_SERVER_ERROR, "key login unavailable")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn address(last: u8) -> IpAddr {
+        std::net::Ipv4Addr::new(192, 0, 2, last).into()
+    }
+
+    #[test]
+    fn an_address_is_refused_once_it_has_the_limit_of_failures_inside_the_window() {
+        let limiter = KeyLoginLimiter::default();
+        let start = Instant::now();
+        let ip = address(1);
+        for _ in 0..4 {
+            limiter.record_failure(ip, start);
+            assert!(!limiter.is_blocked(ip, 5, start));
+        }
+        limiter.record_failure(ip, start);
+        assert!(limiter.is_blocked(ip, 5, start));
+        // Another address is judged on its own failures.
+        assert!(!limiter.is_blocked(address(2), 5, start));
+        // The limit is the administrator's: a smaller one refuses sooner.
+        assert!(limiter.is_blocked(ip, 3, start));
+        assert!(!limiter.is_blocked(ip, 6, start));
+    }
+
+    #[test]
+    fn failures_age_out_after_the_window_and_a_success_forgets_them() {
+        let limiter = KeyLoginLimiter::default();
+        let start = Instant::now();
+        let aged = address(3);
+        for _ in 0..5 {
+            limiter.record_failure(aged, start);
+        }
+        assert!(limiter.is_blocked(aged, 5, start + FAILURE_WINDOW - Duration::from_secs(1)));
+        // The window is measured from each failure: a new one counts beside
+        // those still inside.
+        let later = start + Duration::from_secs(9 * 60);
+        limiter.record_failure(aged, later);
+        assert!(limiter.is_blocked(aged, 5, later));
+        // Once the first five have aged out, only the newer one remains.
+        assert!(!limiter.is_blocked(aged, 5, later + Duration::from_secs(61)));
+
+        let signed_in = address(4);
+        for _ in 0..5 {
+            limiter.record_failure(signed_in, later);
+        }
+        assert!(limiter.is_blocked(signed_in, 5, later));
+        limiter.forget(signed_in);
+        assert!(!limiter.is_blocked(signed_in, 5, later));
+    }
+
+    #[test]
+    fn a_request_without_a_bearer_key_carries_no_key() {
+        let mut headers = HeaderMap::new();
+        assert!(bearer_token(&headers).is_none());
+        headers.insert(AUTHORIZATION, "Basic dXNlcjpwYXNz".parse().unwrap());
+        assert!(bearer_token(&headers).is_none());
+        headers.insert(AUTHORIZATION, "Bearer ".parse().unwrap());
+        assert!(bearer_token(&headers).is_none());
+        headers.insert(AUTHORIZATION, "Bearer sk-secret ".parse().unwrap());
+        assert_eq!(bearer_token(&headers), Some("sk-secret"));
+    }
+
+    #[test]
+    fn a_full_tracker_counts_new_addresses_no_longer_but_never_refuses_them() {
+        let limiter = KeyLoginLimiter::default();
+        let now = Instant::now();
+        for last in 0..MAX_TRACKED_ADDRESSES {
+            let ip = std::net::Ipv6Addr::new(2001, 0xdb8, 0, 0, 0, 0, 0, last as u16).into();
+            limiter.record_failure(ip, now);
+        }
+        let newcomer = address(9);
+        limiter.record_failure(newcomer, now);
+        assert!(!limiter.is_blocked(newcomer, 1, now));
+    }
+}

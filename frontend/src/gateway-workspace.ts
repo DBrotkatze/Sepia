@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, type ApiSharedTheme } from './api'
 import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
+import { KEY_PANEL_PATH, clearStoredKey, keyPanelRequest, readStoredKey, storeKey, type KeyPanelData } from './key-login'
 import { defaultSettings, pickInterfacePreferences, readBrowserSettings, showingSharedTheme, type SharedTheme } from './settings'
 import type { SiteRole } from './site'
 import { applyTheme } from './theme'
@@ -37,6 +38,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [initialization, setInitialization] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [session, setSession] = useState<ConsoleSession | null>(null)
+  const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
   const [data, setData] = useState<WorkspaceData>(() => ({
     providers: [],
     routes: [],
@@ -146,6 +148,27 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           dataRef.current = next
           return next
         })
+        // A key this tab signed in with outlives a reload: its panel is what
+        // the tab shows.
+        const key = readStoredKey()
+        if (key) {
+          try {
+            const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
+            if (current !== sequence.current) return result
+            setSession(null)
+            setKeySession(panel)
+            setStatus('ready')
+            void readCache.clear()
+            return result
+          } catch (cause) {
+            if (current !== sequence.current) return result
+            // A key that no longer signs in is forgotten. Any other failure
+            // (a blocked address, an unreachable gateway) keeps it for the
+            // next check.
+            if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) clearStoredKey()
+          }
+        }
+        setKeySession(null)
         setStatus('login')
         // No session: nothing from a previous session may be shown to the next one.
         void readCache.clear()
@@ -199,6 +222,29 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setStatus('login')
     // Cached answers belong to the session that read them.
     void readCache.clear()
+  }, [])
+  // A client key signs in with the key itself: no console session is made.
+  const signInWithKey = useCallback(async (key: string) => {
+    const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
+    ++sequence.current
+    storeKey(key)
+    setSession(null)
+    setInitialization(true)
+    setKeySession(panel)
+    setStatus('ready')
+    setError('')
+    // Nothing read for a console session may be shown in this one.
+    void readCache.clear()
+  }, [])
+  const signOutKey = useCallback(async () => {
+    clearStoredKey()
+    setKeySession(null)
+    await checkGateway()
+  }, [checkGateway])
+  const refreshKeySession = useCallback(async () => {
+    const key = readStoredKey()
+    if (!key) return
+    setKeySession(await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key)))
   }, [])
 
   // Subscribe to gateway change hints once a session exists; EventSource
@@ -293,6 +339,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     initialization,
     error,
     session,
+    keySession,
     ...data,
     providersRevision,
     setSettings,
@@ -303,6 +350,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     login,
     loginWithPasskey,
     logout,
+    signInWithKey,
+    signOutKey,
+    refreshKeySession,
   }
 }
 
@@ -311,6 +361,8 @@ export interface GatewayWorkspace extends WorkspaceData {
   initialization: boolean | null
   error: string
   session: ConsoleSession | null
+  /** The panel of the client key this tab signed in with; null in a console session and when signed out. */
+  keySession: KeyPanelData | null
   providersRevision: number
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
@@ -320,4 +372,8 @@ export interface GatewayWorkspace extends WorkspaceData {
   login: (username: string, password: string) => Promise<void>
   loginWithPasskey: (credential: Record<string, unknown>, challenge: string) => Promise<void>
   logout: () => Promise<void>
+  signInWithKey: (key: string) => Promise<void>
+  signOutKey: () => Promise<void>
+  /** Reads the signed-in key's panel again; rejects when it cannot be read. */
+  refreshKeySession: () => Promise<void>
 }

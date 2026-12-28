@@ -1,0 +1,82 @@
+/** The key-login panel of one client key (`GET /api/v1/auth/key`): that key's own limits, its all-time usage and the quota counters its limits are checked against. */
+export type KeyPanelData = {
+  key: {
+    id: number
+    name: string
+    expires_at: string | null
+    models: string[]
+    token_limit: number
+    max_amount_micros: number
+    rpm: number
+    tpm: number
+  }
+  usage: {
+    requests: number
+    successful: number
+    input_tokens: number
+    output_tokens: number
+    cost_micros: number
+    avg_first_byte_ms: number | null
+    last_active: string | null
+  }
+  quota: { token_limit_used: number; amount_used_today_micros: number; rpm_used: number; tpm_used: number }
+}
+
+export const KEY_PANEL_PATH = '/api/v1/auth/key'
+
+/** Where the tab keeps the client key it signed in with: session storage, so the key leaves when the tab closes. */
+const STORAGE_KEY = 'sepia.key-login.v1'
+
+type KeyStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
+
+function sessionStore(): KeyStorage | undefined {
+  try {
+    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage
+  } catch {
+    return undefined
+  }
+}
+
+export function readStoredKey(storage: KeyStorage | undefined = sessionStore()): string {
+  try {
+    return storage?.getItem(STORAGE_KEY) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function storeKey(key: string, storage: KeyStorage | undefined = sessionStore()): void {
+  try {
+    storage?.setItem(STORAGE_KEY, key)
+  } catch {}
+}
+
+export function clearStoredKey(storage: KeyStorage | undefined = sessionStore()): void {
+  try {
+    storage?.removeItem(STORAGE_KEY)
+  } catch {}
+}
+
+/** The request that reads the panel of `key`: the key itself is the credential, as in an inference call. */
+export function keyPanelRequest(key: string): RequestInit {
+  return { headers: { authorization: `Bearer ${key.trim()}` } }
+}
+
+export type KeyExpiry = { at: Date | null; daysLeft: number | null; expired: boolean }
+
+/** When a key expires, counted in whole days from `now`; a key without an expiry has neither a date nor days left. */
+export function keyExpiry(expiresAt: string | null, now: number): KeyExpiry {
+  const at = expiresAt ? new Date(expiresAt) : null
+  if (!at || Number.isNaN(at.getTime())) return { at: null, daysLeft: null, expired: false }
+  return {
+    at,
+    expired: at.getTime() <= now,
+    daysLeft: Math.ceil((at.getTime() - now) / 86_400_000),
+  }
+}
+
+/** Share of a limit that is used, 0–100; `null` while the limit is off (0). */
+export function limitProgress(used: number, limit: number): number | null {
+  if (!(limit > 0)) return null
+  return Math.min(100, Math.max(0, (used / limit) * 100))
+}

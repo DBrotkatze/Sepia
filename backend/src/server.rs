@@ -36,6 +36,9 @@ pub struct AppState {
     /// Shared service limits across simultaneous AI route-generation requests.
     pub ai_concurrency: std::sync::Arc<crate::ai::PoolConcurrency>,
     pub password_login_limiter: std::sync::Arc<crate::admin::PasswordLoginLimiter>,
+    /// Failed sign-in attempts with a client key, per client address
+    /// (`key_login.rs`).
+    pub key_login_limiter: std::sync::Arc<crate::key_login::KeyLoginLimiter>,
     pub key_health: std::sync::Arc<tokio::sync::Mutex<KeyHealth>>,
     pub secure_cookie: bool,
     /// Deployment sits behind a trusted reverse proxy/port mapping, so
@@ -131,6 +134,7 @@ impl AppState {
             snapshots: std::sync::Arc::new(crate::snapshot::Snapshots::load(&store).await.unwrap()),
             ai_concurrency: Default::default(),
             password_login_limiter: Default::default(),
+            key_login_limiter: Default::default(),
             key_health: Default::default(),
             secure_cookie: false,
             trusted_proxy: false,

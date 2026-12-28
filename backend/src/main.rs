@@ -270,6 +270,7 @@ async fn start_gateway(
         snapshots,
         ai_concurrency: Default::default(),
         password_login_limiter: Default::default(),
+        key_login_limiter: Default::default(),
         key_health: Default::default(),
         secure_cookie,
         trusted_proxy,

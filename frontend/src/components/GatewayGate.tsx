@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, Box, Check, ChevronDown, Eye, EyeOff, Fingerprint, LoaderCircle, LockKeyhole, Network, RefreshCw, Route, ShieldCheck, TriangleAlert } from 'lucide-react'
+import { ArrowRight, Box, Check, ChevronDown, Eye, EyeOff, Fingerprint, KeyRound, LoaderCircle, LockKeyhole, Network, RefreshCw, Route, ShieldCheck, TriangleAlert } from 'lucide-react'
 import { api, ApiError } from '../api'
 import type { Language } from '../i18n'
 import { useWorkspace, useTranslation } from '../workspace'
 import { authenticationRequest, authenticationResponse, passkeySupported } from '../passkey'
 import { BackupRestoreDialog } from './BackupRestoreDialog'
+import { KeyPanel } from './KeyPanel'
 
 const languages: Language[] = ['English', '简体中文', '日本語']
 
-function LanguagePicker() {
+export function LanguagePicker() {
   const t = useTranslation()
   const { settings, setSettings } = useWorkspace()
   return <label className="gateway-setup-language"><span className="sr-only">{t('language')}</span><select aria-label={t('language')} value={settings.language} onChange={(event) => setSettings({ ...settings, language: event.target.value as Language })}>{languages.map((language) => <option key={language} value={language}>{language}</option>)}</select><ChevronDown size={15} aria-hidden="true" /></label>
@@ -175,21 +176,33 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
   </>
 }
 
+type LoginMode = 'account' | 'key'
+
 function LoginScreen({ headingRef }: { headingRef: React.RefObject<HTMLHeadingElement> }) {
-  const { login, loginWithPasskey } = useWorkspace()
+  const { login, loginWithPasskey, signInWithKey } = useWorkspace()
   const t = useTranslation()
+  const [mode, setMode] = useState<LoginMode>('account')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [passwordVisible, setPasswordVisible] = useState(false)
+  const [clientKey, setClientKey] = useState('')
+  const [keyVisible, setKeyVisible] = useState(false)
   const [busy, setBusy] = useState(false)
   const [passkeyBusy, setPasskeyBusy] = useState(false)
   const [message, setMessage] = useState('')
 
+  const switchMode = (next: LoginMode) => {
+    setMode(next)
+    setMessage('')
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     setBusy(true)
     setMessage('')
-    try { await login(username, password) } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)) }
+    try {
+      if (mode === 'key') await signInWithKey(clientKey.trim())
+      else await login(username, password)
+    } catch (cause) { setMessage(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
   const signInWithPasskey = async () => {
@@ -206,30 +219,42 @@ function LoginScreen({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
     } finally { setPasskeyBusy(false) }
   }
 
+  // A client key signs in with the key itself; no console account is involved.
+  const byKey = mode === 'key'
   return <section className="gateway-login-card glass-panel" aria-busy={busy || passkeyBusy}>
-    <span className="gateway-login-icon"><LockKeyhole size={23} /></span>
+    <span className="gateway-login-icon">{byKey ? <KeyRound size={23} /> : <LockKeyhole size={23} />}</span>
     <h1 ref={headingRef} tabIndex={-1}>{t('gatewayLoginTitle')}</h1>
-    <p className="gateway-login-description">{t('gatewayLoginHint')}</p>
+    <p className="gateway-login-description">{t(byKey ? 'gatewayKeyHint' : 'gatewayLoginHint')}</p>
+    <div className="segmented gateway-login-mode" role="group" aria-label={t('gatewayLoginTitle')}>
+      <button type="button" className={byKey ? '' : 'active'} aria-pressed={!byKey} onClick={() => switchMode('account')} disabled={busy}>{t('gatewayLoginModeUser')}</button>
+      <button type="button" className={byKey ? 'active' : ''} aria-pressed={byKey} onClick={() => switchMode('key')} disabled={busy}>{t('gatewayLoginModeKey')}</button>
+    </div>
     <form onSubmit={submit}>
-      <div className="gateway-setup-field"><label htmlFor="gateway-username">{t('gatewayUsername')}</label><input id="gateway-username" className="field" required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" disabled={busy || passkeyBusy} /></div>
-      <PasswordField id="gateway-password" label={t('gatewayPassword')} value={password} onChange={setPassword} autoComplete="current-password" disabled={busy || passkeyBusy} visible={passwordVisible} onToggle={() => setPasswordVisible((value) => !value)} />
+      {byKey
+        ? <PasswordField id="gateway-client-key" label={t('gatewayKeyLabel')} value={clientKey} onChange={setClientKey} autoComplete="off" disabled={busy} visible={keyVisible} onToggle={() => setKeyVisible((value) => !value)} />
+        : <>
+          <div className="gateway-setup-field"><label htmlFor="gateway-username">{t('gatewayUsername')}</label><input id="gateway-username" className="field" required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" disabled={busy || passkeyBusy} /></div>
+          <PasswordField id="gateway-password" label={t('gatewayPassword')} value={password} onChange={setPassword} autoComplete="current-password" disabled={busy || passkeyBusy} visible={passwordVisible} onToggle={() => setPasswordVisible((value) => !value)} />
+        </>}
       {message && <p className="gateway-setup-error" role="alert">{message}</p>}
-      <button type="submit" className="button primary gateway-setup-submit" disabled={busy || passkeyBusy}>{busy ? <LoaderCircle className="gateway-setup-spinner" size={17} /> : <LockKeyhole size={17} />}{busy ? t('gatewayAuthenticating') : t('gatewaySignIn')}</button>
+      <button type="submit" className="button primary gateway-setup-submit" disabled={busy || passkeyBusy}>{busy ? <LoaderCircle className="gateway-setup-spinner" size={17} /> : (byKey ? <KeyRound size={17} /> : <LockKeyhole size={17} />)}{busy ? t('gatewayAuthenticating') : t(byKey ? 'gatewayKeySignIn' : 'gatewaySignIn')}</button>
       <span className="sr-only" aria-live="polite">{busy ? t('gatewayAuthenticating') : ''}</span>
-      {passkeySupported() && <button type="button" className="button secondary gateway-setup-submit" onClick={() => void signInWithPasskey()} disabled={busy || passkeyBusy}>{passkeyBusy ? <LoaderCircle className="gateway-setup-spinner" size={17} /> : <Fingerprint size={17} />}{passkeyBusy ? t('passkeyWaiting') : t('passkeySignIn')}</button>}
+      {!byKey && passkeySupported() && <button type="button" className="button secondary gateway-setup-submit" onClick={() => void signInWithPasskey()} disabled={busy || passkeyBusy}>{passkeyBusy ? <LoaderCircle className="gateway-setup-spinner" size={17} /> : <Fingerprint size={17} />}{passkeyBusy ? t('passkeyWaiting') : t('passkeySignIn')}</button>}
     </form>
-    <p className="gateway-login-note"><ShieldCheck size={15} /><span>{t(window.location.protocol === 'https:' ? 'gatewaySessionSecurityHint' : 'gatewaySessionSecurityHttpHint')}</span></p>
+    {!byKey && <p className="gateway-login-note"><ShieldCheck size={15} /><span>{t(window.location.protocol === 'https:' ? 'gatewaySessionSecurityHint' : 'gatewaySessionSecurityHttpHint')}</span></p>}
   </section>
 }
 
 export function GatewayGate({ children }: { children: React.ReactNode }) {
-  const { status, initialization } = useWorkspace()
+  const { status, initialization, keySession } = useWorkspace()
   const headingRef = useRef<HTMLHeadingElement>(null)
   const screen = `${status}-${initialization === false ? 'setup' : initialization === true ? 'login' : 'probing'}`
 
   useEffect(() => { headingRef.current?.focus() }, [screen])
 
-  if (status === 'ready') return children
+  // A tab that signed in with a client key sees that key's panel instead of
+  // the console.
+  if (status === 'ready') return keySession ? <KeyPanel /> : children
 
   const probing = status === 'loading' || status === 'error' || initialization === null
   const setup = !probing && initialization === false

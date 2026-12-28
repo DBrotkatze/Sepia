@@ -11,7 +11,12 @@ const NUMERIC_SETTINGS: &[(&str, u64)] = &[
     ("first_byte_timeout_seconds", 600),
     ("stream_idle_timeout_seconds", 600),
     ("retry_after_cap_seconds", 60),
+    ("key_login_max_failed", KEY_LOGIN_MAX_FAILED_MAX),
 ];
+/// Failed key-login attempts (`key_login.rs`) one client address may make
+/// inside the limiter's window. An absent setting means the default.
+pub const KEY_LOGIN_MAX_FAILED_DEFAULT: u64 = 5;
+pub const KEY_LOGIN_MAX_FAILED_MAX: u64 = 100;
 /// Analytics/usage periods share one window contract: `[from, to)` UTC
 /// boundaries in the SAME `CUTOFF_FORMAT` shape `requests.created_at` uses, so
 /// the SQL predicates are plain lexicographic comparisons against bound
@@ -532,6 +537,7 @@ impl Store {
             "stream_idle_timeout_seconds",
             "max_attempts",
             "retry_after_cap_seconds",
+            "key_login_max_failed",
             "provider_monitor_interval_seconds",
             "provider_monitor_timeout_seconds",
             "provider_monitor_failure_threshold",
@@ -758,6 +764,18 @@ impl Store {
             .get("require_totp_for_key_copy")
             .and_then(Value::as_bool)
             .unwrap_or(true))
+    }
+    /// How many failed key-login attempts one client address may make inside
+    /// the limiter's window (`key_login.rs`). An absent or unusable setting
+    /// means the default, so the limit can never fall open.
+    pub async fn key_login_max_failed(&self) -> Result<u64, String> {
+        Ok(self
+            .settings()
+            .await?
+            .get("key_login_max_failed")
+            .and_then(Value::as_u64)
+            .filter(|value| *value >= 1)
+            .unwrap_or(KEY_LOGIN_MAX_FAILED_DEFAULT))
     }
     /// Window aggregates for the console dashboard. `key_id` scopes every
     /// aggregate to one client key (cancelled requests stay counted, exactly
@@ -1497,37 +1515,12 @@ impl Store {
                     .map(|id| (id, row))
             })
             .collect();
-        let token_limit_sql = format!(
-            "SELECT {} FROM quota_usage WHERE client_key_id = ?",
-            int_sum(kind, "tokens")
-        );
-        let amount_sql = format!(
-            "SELECT {} FROM quota_usage WHERE client_key_id = ? AND period = ?",
-            int_sum(kind, "amount_micros")
-        );
         let mut keys = Vec::new();
         for id in ids {
             // A key without a row in the window reports zeros.
             let row = usage.get(&id).copied();
-            let token_limit_used: i64 = sqlx::query_scalar(&token_limit_sql)
-                .bind(id)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            let amount_used_today_micros: i64 = sqlx::query_scalar(&amount_sql)
-                .bind(id)
-                .bind(&day)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            let minute = sqlx::query(
-                "SELECT COALESCE(requests, 0) requests, COALESCE(tokens, 0) tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
-            )
-            .bind(id)
-            .bind(&minute_period)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+            let (token_limit_used, amount_used_today_micros, rpm_used, tpm_used) =
+                self.key_quota_counters(id, &day, &minute_period).await?;
             keys.push(serde_json::json!({
                 "key_id": id,
                 "requests": row.map(|row| row.get::<i64, _>("requests")).unwrap_or(0),
@@ -1536,11 +1529,104 @@ impl Store {
                 "cost_micros": row.map(|row| row.get::<i64, _>("cost_micros")).unwrap_or(0),
                 "token_limit_used": token_limit_used,
                 "amount_used_today_micros": amount_used_today_micros,
-                "rpm_used": minute.as_ref().map(|row| row.get::<i64, _>("requests")).unwrap_or(0),
-                "tpm_used": minute.as_ref().map(|row| row.get::<i64, _>("tokens")).unwrap_or(0),
+                "rpm_used": rpm_used,
+                "tpm_used": tpm_used,
             }));
         }
         Ok(keys)
+    }
+
+    /// The quota counters a client key's limits are checked against: all-time
+    /// tokens (`token_limit`), today's UTC spend (`max_amount_micros`) and the
+    /// current UTC minute's requests and tokens (`rpm`, `tpm`). `day` and
+    /// `minute_period` are the quota bucket keys of one clock reading.
+    async fn key_quota_counters(
+        &self,
+        id: i64,
+        day: &str,
+        minute_period: &str,
+    ) -> Result<(i64, i64, i64, i64), String> {
+        let kind = self.pool.kind();
+        let token_limit_sql = format!(
+            "SELECT {} FROM quota_usage WHERE client_key_id = ?",
+            int_sum(kind, "tokens")
+        );
+        let amount_sql = format!(
+            "SELECT {} FROM quota_usage WHERE client_key_id = ? AND period = ?",
+            int_sum(kind, "amount_micros")
+        );
+        let token_limit_used: i64 = sqlx::query_scalar(&token_limit_sql)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let amount_used_today_micros: i64 = sqlx::query_scalar(&amount_sql)
+            .bind(id)
+            .bind(day)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let minute = sqlx::query(
+            "SELECT COALESCE(requests, 0) requests, COALESCE(tokens, 0) tokens FROM quota_usage WHERE client_key_id = ? AND period = ?",
+        )
+        .bind(id)
+        .bind(minute_period)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok((
+            token_limit_used,
+            amount_used_today_micros,
+            minute
+                .as_ref()
+                .map(|row| row.get::<i64, _>("requests"))
+                .unwrap_or(0),
+            minute
+                .as_ref()
+                .map(|row| row.get::<i64, _>("tokens"))
+                .unwrap_or(0),
+        ))
+    }
+
+    /// The quota counters of one client key under the names the key-login
+    /// panel reads (`key_login.rs`).
+    pub async fn key_panel_quota(&self, id: i64) -> Result<serde_json::Value, String> {
+        let now = Utc::now();
+        let day = now.format("%Y%m%d").to_string();
+        let minute_period = now.format("%Y%m%d%H%M").to_string();
+        let (token_limit_used, amount_used_today_micros, rpm_used, tpm_used) =
+            self.key_quota_counters(id, &day, &minute_period).await?;
+        Ok(serde_json::json!({
+            "token_limit_used": token_limit_used,
+            "amount_used_today_micros": amount_used_today_micros,
+            "rpm_used": rpm_used,
+            "tpm_used": tpm_used,
+        }))
+    }
+
+    /// One client key's all-time request measures for the key-login panel:
+    /// the hourly rollup's rows of that key (hours outside the rollup's
+    /// coverage are read raw there), so the panel never scans the request
+    /// table. A key without traffic answers zeros.
+    pub async fn key_panel_usage(&self, key_id: i64) -> Result<serde_json::Value, String> {
+        let dimension = rollup::dimension("key").expect("key is a rollup dimension");
+        let rows = self
+            .rollup_window(&[dimension], None, None, rollup::Bucket::None)
+            .await?;
+        let group = key_id.to_string();
+        let mut total = rollup::RollupRow::default();
+        for row in rows.iter().filter(|row| row.group == group) {
+            total.add(row);
+        }
+        Ok(serde_json::json!({
+            "requests": total.requests,
+            "successful": total.successful,
+            "input_tokens": total.input_tokens,
+            "output_tokens": total.output_tokens,
+            "cost_micros": total.cost_micros,
+            "avg_first_byte_ms": total.avg_first_byte_ms(),
+            "last_active": total.last_active,
+        }))
     }
 
     /// The hourly rollup's rows of one dimension over a window, summed over

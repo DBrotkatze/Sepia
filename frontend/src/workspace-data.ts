@@ -80,6 +80,7 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
     mcpServerEnabled: server.mcp_server_enabled ?? defaultSettings.mcpServerEnabled,
     proxyPoolEnabled: server.proxy_pool_enabled ?? defaultSettings.proxyPoolEnabled,
     requireTotpForKeyCopy: server.require_totp_for_key_copy ?? defaultSettings.requireTotpForKeyCopy,
+    keyLoginMaxFailed: String(server.key_login_max_failed ?? defaultSettings.keyLoginMaxFailed),
     singBoxPath: server.sing_box_path ?? defaultSettings.singBoxPath,
     workspace: server.workspace_name ?? defaultSettings.workspace,
     deployment: server.gateway_deployment ?? defaultSettings.deployment,

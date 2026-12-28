@@ -864,7 +864,7 @@ async fn site_pairing_delete(
     }
 }
 /// An error whose reason the console can translate by `code`.
-fn coded_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+pub(crate) fn coded_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     (
         status,
         Json(json!({"error":{"message":message.into(),"code":code}})),
@@ -4554,6 +4554,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/backups/restore/{id}", get(backup_restore_status))
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
+        .route("/auth/key", get(crate::key_login::key_panel))
         .route("/version", get(crate::self_update::version))
         .route(
             "/auth/passkey/login/options",
