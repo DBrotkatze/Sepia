@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Dialog } from '@headlessui/react'
-import { AlertCircle, AlertTriangle, Ban, CheckCircle2, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, Zap, type LucideIcon } from 'lucide-react'
+import { AlertCircle, AlertTriangle, Ban, CheckCircle2, ChevronDown, Flag, HelpCircle, Loader2, Lock, RouteOff, X, XCircle, Zap, type LucideIcon } from 'lucide-react'
 import { useWorkspace, useTranslation } from '../workspace'
 import { ProviderMark } from './Provider'
 import { statusMeta, type StatusIcon } from '../status'
@@ -227,6 +227,30 @@ export function StatusBadge({ status }: { status: string }) {
       />
       {meta.icon === 'unknown' ? status : t(meta.labelKey)}
     </span>
+  )
+}
+
+/**
+ * The count on a collapsed run of consecutive unsuccessful requests (Requests
+ * page). Clicking it lists the older requests below the summary card/row.
+ */
+export function RequestRunToggle({ count, open, onToggle }: { count: number; open: boolean; onToggle: () => void }) {
+  const t = useTranslation()
+  return (
+    <button
+      type="button"
+      className="request-run-toggle"
+      aria-expanded={open}
+      title={open ? t('requestErrorRunCollapse') : t('requestErrorRunExpand', { count: count - 1 })}
+      onClick={(event) => {
+        event.stopPropagation()
+        onToggle()
+      }}
+    >
+      <AlertTriangle size={13} aria-hidden="true" />
+      {t('requestErrorRun', { count })}
+      <ChevronDown size={14} className={`request-run-chevron ${open ? 'open' : ''}`} aria-hidden="true" />
+    </button>
   )
 }
 

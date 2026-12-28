@@ -25,7 +25,8 @@ import {
   liveCharsPerSecond,
   type LiveRequestProgress,
 } from '../request-live'
-import { OriginSiteBadge, StatusBadge, ThinkingBadge } from './UI'
+import { OriginSiteBadge, RequestRunToggle, StatusBadge, ThinkingBadge } from './UI'
+import { requestEntries, type RequestGroup } from '../request-groups'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
 
 // Octopus-style log card: brand avatar + requested model → endpoint → channel
@@ -63,13 +64,18 @@ function formatCount(value: number, locale: string): string {
 }
 
 export function RequestLogCards({
-  rows,
+  groups,
+  expandedGroups,
+  onToggleGroup,
   onSelect,
   isDark,
   live,
   nowMs,
 }: {
-  rows: RequestRecord[]
+  groups: RequestGroup[]
+  /** Runs whose older requests are listed below their summary card. */
+  expandedGroups: ReadonlySet<string>
+  onToggleGroup: (key: string) => void
   onSelect: (row: RequestRecord) => void
   isDark: boolean
   live?: Map<string, LiveRequestProgress>
@@ -79,13 +85,13 @@ export function RequestLogCards({
   const locale = useLocale()
   const number = (value: number) => formatCount(value, locale)
 
-  if (!rows.length) {
+  if (!groups.length) {
     return <div className="log-cards-empty">{t('noRequestMatch')}</div>
   }
 
   return (
     <div className="log-cards">
-      {rows.map((row) => {
+      {requestEntries(groups, expandedGroups).map(({ row, run, nested }) => {
         const brand = getModelBrand(row.requestedModel)
         const brandColor = resolveBrandColor(brand.color, isDark)
         const endpoint = endpointMeta[row.protocol] || endpointMeta.openai
@@ -137,10 +143,11 @@ export function RequestLogCards({
         return (
           <article
             key={row.id}
-            className={`log-card ${failed ? 'log-card-error' : ''} ${active ? 'log-card-live' : ''}`}
+            className={`log-card ${failed ? 'log-card-error' : ''} ${active ? 'log-card-live' : ''} ${nested ? 'log-card-nested' : ''}`}
             onClick={() => onSelect(row)}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
+              // Keys pressed on the count toggle inside the card stay with it.
+              if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
                 event.preventDefault()
                 onSelect(row)
               }
@@ -170,7 +177,15 @@ export function RequestLogCards({
                 {row.model !== row.requestedModel && row.model !== 'unknown' && (
                   <span className="log-card-resolved mono" title={row.model}>{row.model}</span>
                 )}
-                {row.status !== 'success' && <StatusBadge status={row.status} />}
+                {run ? (
+                  <RequestRunToggle
+                    count={run.count}
+                    open={expandedGroups.has(run.key)}
+                    onToggle={() => onToggleGroup(run.key)}
+                  />
+                ) : (
+                  row.status !== 'success' && <StatusBadge status={row.status} />
+                )}
                 <ChevronRight size={15} className="log-card-open" aria-hidden="true" />
               </div>
             </div>

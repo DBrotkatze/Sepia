@@ -293,6 +293,15 @@
 .log-metric-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .log-metric-rose .log-metric-text { color: #f43f5e; font-weight: 500; }
 .log-metric-emerald .log-metric-text { color: #10b981; font-weight: 500; }
+/* Collapsed runs of unsuccessful requests (Requests page, card and table views):
+   the newest request keeps its card/row behind a count toggle; while the run is
+   open, the older requests follow as nested cards/rows. */
+.request-run-toggle { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent); border-radius: 6px; background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; transition: background .15s var(--ease-out); }
+.request-run-toggle:hover { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+.request-run-chevron { flex-shrink: 0; transition: transform .15s var(--ease-out); }
+.request-run-chevron.open { transform: rotate(180deg); }
+.log-card-nested { margin-left: 16px; padding: 10px 14px; box-shadow: inset 3px 0 0 color-mix(in srgb, var(--danger) 40%, transparent); }
+.requests-table tr.request-run-item > td:first-child { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--danger) 40%, transparent); padding-left: 12px; }
 @media (max-width: 1100px) {
   .log-card-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
@@ -1125,6 +1134,8 @@ kbd { font-family: var(--font-mono); }
   .requests-full thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .requests-full .clickable-row { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; padding: 16px 0; }
   .requests-full .clickable-row + .clickable-row { border-top: 1px solid var(--border); }
+  .requests-full .requests-table tr.request-run-item { padding-left: 12px; box-shadow: inset 3px 0 0 color-mix(in srgb, var(--danger) 40%, transparent); }
+  .requests-full .requests-table tr.request-run-item > td:first-child { box-shadow: none; }
   .requests-full .requests-table tr > td { padding: 0; min-width: 0; border: 0; text-align: left; overflow-wrap: anywhere; }
   .requests-full .requests-table .request-model { grid-area: 1 / 1 / 2 / -1; padding-right: 40px; }
   .requests-full .model-name { font-size: 14px; font-weight: 600; }

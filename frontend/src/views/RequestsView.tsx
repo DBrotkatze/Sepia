@@ -8,7 +8,7 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useTranslation, useLocale, type RequestRecord } from '../workspace'
-import { OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from '../components/UI'
+import { OriginSiteBadge, ProviderCell, RequestRunToggle, StatusBadge, ThinkingBadge } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { api, mapRequest, type ApiLiveRequests, type ApiRequestPage } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -23,16 +23,22 @@ import {
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
+import { groupUnsuccessfulRequests, requestEntries, type RequestGroup } from '../request-groups'
 
 export function RequestsTable({
   compact = false,
-  rows,
+  groups,
+  expandedGroups,
+  onToggleGroup,
   onSelect,
   live,
   nowMs,
 }: {
   compact?: boolean
-  rows: RequestRecord[]
+  groups: RequestGroup[]
+  /** Runs whose older requests are listed below their summary row. */
+  expandedGroups: ReadonlySet<string>
+  onToggleGroup: (key: string) => void
   onSelect: (row: RequestRecord) => void
   live?: Map<string, LiveRequestProgress>
   nowMs?: number
@@ -58,12 +64,16 @@ export function RequestsTable({
           </tr>
         </thead>
         <tbody>
-          {rows.map((row) => {
+          {requestEntries(groups, expandedGroups).map(({ row, run, nested }) => {
             const active = isActiveStatus(row.status)
             const progress = active ? live?.get(row.id) : undefined
             const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
             return (
-              <tr key={row.id} onClick={() => onSelect(row)} className="clickable-row">
+              <tr
+                key={row.id}
+                onClick={() => onSelect(row)}
+                className={`clickable-row ${nested ? 'request-run-item' : ''}`}
+              >
                 <td className="request-time muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
                 <td className="request-model">
                   <span className="model-name mono">
@@ -91,7 +101,15 @@ export function RequestsTable({
                   {active ? (elapsed === null ? '—' : formatElapsedSeconds(elapsed)) : row.latency}
                 </td>
                 <td className="request-status">
-                  <StatusBadge status={row.status} />
+                  {run ? (
+                    <RequestRunToggle
+                      count={run.count}
+                      open={expandedGroups.has(run.key)}
+                      onToggle={() => onToggleGroup(run.key)}
+                    />
+                  ) : (
+                    <StatusBadge status={row.status} />
+                  )}
                 </td>
                 <td className="request-open">
                   <button
@@ -111,7 +129,7 @@ export function RequestsTable({
           })}
         </tbody>
       </table>
-      {rows.length === 0 && <div className="empty-state">{t('noRequestMatch')}</div>}
+      {groups.length === 0 && <div className="empty-state">{t('noRequestMatch')}</div>}
     </div>
   )
 }
@@ -127,6 +145,21 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   )
   const rows = useMemo(() => result?.items.map(mapRequest) ?? [], [result])
   const logCards = settings.logStyle === 'octopus'
+  // Consecutive requests that did not succeed collapse into one entry that
+  // shows their count. A status filter is a deliberate look at one status,
+  // request by request, so it keeps every row separate.
+  const groups = useMemo<RequestGroup[]>(
+    () => (status ? rows.map((row): RequestGroup => ({ kind: 'row', row })) : groupUnsuccessfulRequests(rows)),
+    [rows, status],
+  )
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set())
+  const toggleGroup = (key: string) => {
+    setExpandedGroups((previous) => {
+      const next = new Set(previous)
+      if (!next.delete(key)) next.add(key)
+      return next
+    })
+  }
 
   // Live log stream (Issue #10): while any row is in flight, one 1 s clock
   // drives the elapsed counters AND the progress poll — the gateway keeps
@@ -266,7 +299,9 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       {!result && loading && <div className="empty-state">{t('loading')}</div>}
       {result && (logCards ? (
         <RequestLogCards
-          rows={rows}
+          groups={groups}
+          expandedGroups={expandedGroups}
+          onToggleGroup={toggleGroup}
           onSelect={onSelect}
           isDark={resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'dark'}
           live={live}
@@ -274,7 +309,9 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
         />
       ) : (
         <RequestsTable
-          rows={rows}
+          groups={groups}
+          expandedGroups={expandedGroups}
+          onToggleGroup={toggleGroup}
           onSelect={onSelect}
           live={live}
           nowMs={nowMs}
