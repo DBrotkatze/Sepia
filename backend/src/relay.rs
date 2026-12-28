@@ -263,6 +263,10 @@ pub struct RelayError {
     pub proxy_fault: bool,
     /// A session is offline or busy. A reconnect can restore it immediately.
     pub session_unavailable: bool,
+    /// The upstream did not start answering within the first-byte budget.
+    /// That describes this request's upstream latency, not the key: a caller
+    /// must never cool the key down for it.
+    pub timed_out: bool,
 }
 impl std::fmt::Display for RelayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -275,6 +279,17 @@ impl RelayError {
             message: message.into(),
             proxy_fault: false,
             session_unavailable: false,
+            timed_out: false,
+        }
+    }
+    /// A streaming leg whose response headers did not arrive within the
+    /// first-byte budget.
+    pub fn timeout() -> Self {
+        Self {
+            message: "upstream timed out".into(),
+            proxy_fault: false,
+            session_unavailable: false,
+            timed_out: true,
         }
     }
     pub fn transport(error: &reqwest::Error) -> Self {
@@ -286,6 +301,7 @@ impl RelayError {
             },
             proxy_fault: error.is_connect(),
             session_unavailable: false,
+            timed_out: error.is_timeout(),
         }
     }
 }
@@ -320,7 +336,7 @@ pub async fn call_with_overrides(
             outgoing.send(),
         )
         .await
-        .map_err(|_| RelayError::upstream("upstream timed out"))?
+        .map_err(|_| RelayError::timeout())?
     } else {
         outgoing
             .timeout(std::time::Duration::from_secs(timeouts.first_byte_seconds))

@@ -3057,6 +3057,7 @@ pub async fn provider_fetch(
         message,
         proxy_fault: connect_fault.load(std::sync::atomic::Ordering::SeqCst),
         session_unavailable: false,
+        timed_out: false,
     };
     let plugin_id = provider
         .plugin_id

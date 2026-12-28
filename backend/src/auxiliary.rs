@@ -1172,8 +1172,12 @@ async fn forward(
                                 );
                             }
                             // Same gate as inference: a connect failure via a
-                            // selected proxy entry must not cool the key.
-                            if !(selection.entry_id.is_some() && error.is_connect()) {
+                            // selected proxy entry must not cool the key, and a
+                            // timeout means the upstream was slow, not that the
+                            // key is bad.
+                            if !(error.is_timeout()
+                                || selection.entry_id.is_some() && error.is_connect())
+                            {
                                 state.key_health.lock().await.cooldowns.insert(
                                     key_id,
                                     chrono::Utc::now() + chrono::Duration::seconds(60),
@@ -1187,7 +1191,11 @@ async fn forward(
                                     provider_key_id: Some(key_id),
                                     model,
                                     status: "retry",
-                                    error: Some("upstream unavailable"),
+                                    error: Some(if error.is_timeout() {
+                                        "upstream timed out"
+                                    } else {
+                                        "upstream unavailable"
+                                    }),
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,

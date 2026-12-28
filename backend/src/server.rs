@@ -1235,12 +1235,21 @@ pub async fn relay(
                                     false,
                                     attempt_started.elapsed().as_millis() as i64,
                                 );
+                                // A first-byte timeout describes this request's
+                                // upstream latency, not the key: cooling the key
+                                // would lock a single-key channel out of every
+                                // later request for 60 s ("no eligible provider
+                                // key"). The other legs of the same address share
+                                // the host and would wait out the same budget, so
+                                // the walk moves on to the next address/candidate.
+                                let timed_out = error.timed_out;
                                 // A connection failure through a selected proxy
                                 // entry says nothing about the key: cooling it
                                 // would strand single-key providers for 60 s and
                                 // defeat proxy rotation. Direct connect failures
                                 // keep the existing cooldown semantics.
-                                if !(error.session_unavailable
+                                if !(timed_out
+                                    || error.session_unavailable
                                     || selection.entry_id.is_some() && error.proxy_fault)
                                 {
                                     state.key_health.lock().await.cooldowns.insert(
@@ -1263,6 +1272,9 @@ pub async fn relay(
                                     },
                                 )
                                 .await;
+                                if timed_out {
+                                    continue 'addresses;
+                                }
                                 if !last_leg {
                                     continue 'legs;
                                 }

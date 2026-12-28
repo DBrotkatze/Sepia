@@ -580,7 +580,8 @@ async fn configured_first_byte_timeout_fails_over_to_the_next_candidate() {
         .set_setting("first_byte_timeout_seconds", &json!(1))
         .await
         .unwrap();
-    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
     let response = reqwest::Client::new()
         .post(format!("http://{address}/v1/chat/completions"))
         .bearer_auth(&key)
@@ -595,31 +596,110 @@ async fn configured_first_byte_timeout_fails_over_to_the_next_candidate() {
     );
     let requests = store.requests().await.unwrap();
     let attempts = store.attempts(&requests[0].id).await.unwrap();
-    // The timed-out key enters the 60s cooldown, so the slow provider's second
-    // leg has no eligible key: the skip is now logged with its reason, then
-    // the healthy candidate succeeds.
-    assert_eq!(attempts.len(), 3);
+    // A first-byte timeout describes the slow upstream, not the key: the key is
+    // not cooled, and the slow provider's remaining leg on the same address is
+    // skipped for this request instead of waiting out the budget again. The
+    // healthy candidate serves the next attempt.
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
     assert_eq!(attempts[0].status, "retry");
-    assert!(
-        attempts[1]
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .contains("no eligible provider key"),
-        "{:?}",
-        attempts[1].error
-    );
     assert!(
         attempts[0]
             .error
             .as_deref()
-            .unwrap()
+            .unwrap_or("")
             .contains("upstream timed out"),
         "{:?}",
         attempts[0].error
     );
     assert!(attempts[0].latency_ms < 5_000);
-    assert_eq!(attempts[2].status, "success");
+    assert_eq!(attempts[1].status, "success");
+    let healthy_id = store
+        .providers()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|provider| provider.name == "healthy")
+        .unwrap()
+        .id;
+    assert_eq!(attempts[1].provider_id, Some(healthy_id));
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+}
+
+/// A first-byte timeout describes one slow upstream request, not the key.
+/// Cooling the key on it used to lock a single-key channel out for 60 s, so
+/// every later request — even a quick one — failed with
+/// "no eligible provider key" without contacting the upstream.
+#[tokio::test]
+async fn first_byte_timeout_does_not_lock_the_key_out_of_later_requests() {
+    // The first upstream request (a stream whose headers never arrive within
+    // the budget) hangs; every request after it answers at once.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let flaky = serve(Router::new().fallback(post(move || {
+        let seen = seen.clone();
+        async move {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+            axum::Json(chat_reply()).into_response()
+        }
+    })))
+    .await;
+    let (store, key, _directory, _) =
+        store_with_http_candidates("timeout-lockout.db", &[("only", flaky)]).await;
+    store
+        .set_setting("first_byte_timeout_seconds", &json!(1))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/v1/chat/completions");
+
+    let first = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}],"stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 503);
+    let requests = store.requests().await.unwrap();
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    // One timed-out leg: the same address's other leg is not waited on, and
+    // the key is not cooled.
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0].status, "retry");
+    assert!(
+        attempts[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("upstream timed out"),
+        "{:?}",
+        attempts[0].error
+    );
+    assert!(state.key_health.lock().await.cooldowns.is_empty());
+
+    // The very next request still reaches the upstream on the same key.
+    let second = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(
+        second.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].status, "success");
+    assert_eq!(requests[1].status, "failed");
 }
 
 #[tokio::test]
