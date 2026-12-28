@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ApiError, api } from './api'
+import { ApiError, api, type ApiSharedTheme } from './api'
 import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
-import { defaultSettings, pickInterfacePreferences, readBrowserSettings } from './settings'
+import { defaultSettings, pickInterfacePreferences, readBrowserSettings, showingSharedTheme, type SharedTheme } from './settings'
 import type { SiteRole } from './site'
 import { applyTheme } from './theme'
 import type { Settings } from './workspace'
@@ -117,7 +117,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           if (cause instanceof ApiError && cause.status === 401) return null
           throw cause
         }),
-        api<{ initialized: boolean }>('/api/v1/auth/status'),
+        api<{ initialized: boolean; theme: ApiSharedTheme | null }>('/api/v1/auth/status'),
       ])
       const result = { session: sessionInfo !== null, initialized: gatewayStatus.initialized }
       if (current !== sequence.current) return result
@@ -125,6 +125,27 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       setInitialization(result.initialized)
       if (result.session) await refresh()
       else {
+        // Without a session the public status is the only gateway state there
+        // is. It carries the theme the gateway shares, which the sign-in page
+        // shows; with none this browser shows its own theme.
+        const theme = gatewayStatus.theme
+        setData((current) => {
+          const shared: SharedTheme | null = theme
+            ? {
+                skin: theme.skin,
+                mode: theme.mode,
+                accent: theme.accent,
+                logStyle: theme.log_style,
+                navLayout: theme.nav_layout,
+                sidebarWidth: theme.sidebar_width,
+              }
+            : null
+          const settings = showingSharedTheme(current.settings, shared)
+          if (settings === current.settings) return current
+          const next = { ...current, settings }
+          dataRef.current = next
+          return next
+        })
         setStatus('login')
         // No session: nothing from a previous session may be shown to the next one.
         void readCache.clear()
@@ -252,9 +273,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     try {
       // Only interface preferences belong to this browser; gateway settings are
       // persisted by the gateway and must never be restored across databases.
+      // A shared theme's parts are kept from what this browser already stored.
+      const key = 'sepia.workspace.v1'
       localStorage.setItem(
-        'sepia.workspace.v1',
-        JSON.stringify({ settings: pickInterfacePreferences(data.settings) }),
+        key,
+        JSON.stringify({
+          settings: pickInterfacePreferences(data.settings, readBrowserSettings(localStorage.getItem(key))),
+        }),
       )
     } catch {}
   }, [data.settings])

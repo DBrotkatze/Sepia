@@ -114,6 +114,44 @@ test('server settings merge over browser preferences without replacing local cho
   assert.equal(merged.theme, 'Light')
 })
 
+test('a shared gateway theme replaces the browser theme until the gateway stops sharing one', () => {
+  const own = { ...defaultSettings, themeSkin: 'octopus', themeMode: 'light' }
+  const shared = mergeServerSettings(own, {
+    shared_theme_enabled: true,
+    shared_theme_skin: 'sepia',
+    shared_theme_mode: 'system',
+    shared_theme_accent: 'Lavender',
+    shared_theme_log_style: 'octopus',
+    shared_theme_nav_layout: 'octopus',
+    shared_theme_sidebar_width: 320,
+  })
+  assert.deepEqual(
+    [
+      shared.sharedThemeEnabled,
+      shared.themeSkin,
+      shared.themeMode,
+      shared.accent,
+      shared.logStyle,
+      shared.navLayout,
+      shared.sidebarWidth,
+    ],
+    [true, 'sepia', 'system', 'Lavender', 'octopus', 'octopus', 320],
+  )
+  // The switch alone still shows a whole theme: missing parts take the
+  // gateway's defaults.
+  const flagAlone = mergeServerSettings(own, { shared_theme_enabled: true })
+  assert.deepEqual(
+    [flagAlone.themeSkin, flagAlone.themeMode, flagAlone.accent, flagAlone.sidebarWidth],
+    ['sepia', 'dark', 'Sage', 216],
+  )
+  // No shared theme: this browser's own stays and the switch reads as off.
+  const unshared = mergeServerSettings(own, {})
+  assert.deepEqual(
+    [unshared.sharedThemeEnabled, unshared.themeSkin, unshared.themeMode],
+    [false, 'octopus', 'light'],
+  )
+})
+
 test('absent server settings fall back to gateway defaults instead of stale browser state', () => {
   const stale = {
     ...current.settings,

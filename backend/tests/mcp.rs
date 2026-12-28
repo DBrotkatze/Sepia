@@ -2992,6 +2992,71 @@ async fn mcp_set_normalize_rules_validates_the_whole_set_before_writing() {
     );
 }
 
+/// `set_settings` manages the console theme shared by every browser of the
+/// gateway like any other workspace setting, under the store's own contract.
+#[tokio::test]
+async fn mcp_set_settings_writes_and_validates_the_shared_theme() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+
+    let applied = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            serde_json::json!({
+                "shared_theme_enabled": true,
+                "shared_theme_skin": "octopus",
+                "shared_theme_mode": "light",
+                "shared_theme_accent": "Sand",
+                "shared_theme_log_style": "octopus",
+                "shared_theme_nav_layout": "octopus",
+                "shared_theme_sidebar_width": 320,
+            }),
+        )
+        .await;
+    assert_eq!(applied["result"]["isError"], false, "{applied:?}");
+    let read = gateway
+        .call(&writer.plaintext, "get_settings", serde_json::json!({}))
+        .await;
+    let settings = tool_payload(&read)["settings"].clone();
+    assert_eq!(settings["shared_theme_skin"], "octopus");
+    assert_eq!(settings["shared_theme_sidebar_width"], 320);
+    assert_eq!(
+        Store::shared_theme_value(&gateway.store.settings().await.unwrap()),
+        Some(serde_json::json!({
+            "skin": "octopus",
+            "mode": "light",
+            "accent": "Sand",
+            "log_style": "octopus",
+            "nav_layout": "octopus",
+            "sidebar_width": 320,
+        }))
+    );
+
+    for (args, needle) in [
+        (
+            serde_json::json!({"shared_theme_skin": "neon"}),
+            "one of the listed values",
+        ),
+        (
+            serde_json::json!({"shared_theme_sidebar_width": 250}),
+            "shared_theme_sidebar_width must be one of",
+        ),
+    ] {
+        let rejected = gateway
+            .call(&writer.plaintext, "set_settings", args.clone())
+            .await;
+        assert_eq!(rejected["result"]["isError"], true, "{args:?}");
+        let error = tool_payload(&rejected)["error"].to_string();
+        assert!(error.contains(needle), "{args:?} -> {error}");
+    }
+}
+
 #[tokio::test]
 async fn http_and_mcp_route_probes_keep_unified_address_keys_together() {
     use axum::{Router, response::IntoResponse, routing::any};

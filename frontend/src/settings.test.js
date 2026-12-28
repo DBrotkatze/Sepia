@@ -8,6 +8,9 @@ import {
   readBrowserSettings,
   serverSettingKeys,
   parseProviderMonitorStatusCodes,
+  sharedThemeSettingKeys,
+  showingSharedTheme,
+  withBrowserTheme,
 } from './settings.ts'
 
 test('provider monitor status code exemptions parse, deduplicate and reject invalid values', () => {
@@ -110,12 +113,136 @@ test('browser storage restores interface preferences and ignores server settings
   assert.equal(explicit.themeSkin, 'sepia')
   assert.equal(explicit.themeMode, 'system')
   assert.equal(explicit.logStyle, 'sepia')
+  // Every gateway-owned field keeps its default: storage never supplies one.
+  // The theme parts are a gateway setting only while a theme is shared; off,
+  // they are this browser's preferences and were asserted above.
   for (const key of serverSettingKeys) {
+    if (sharedThemeSettingKeys.includes(key)) continue
     assert.deepEqual(restored[key], defaultSettings[key], key)
   }
+  assert.equal(restored.sharedThemeEnabled, false)
+  assert.equal(restored.navLayout, 'sepia')
+  assert.equal(restored.sidebarWidth, 216)
   // Malformed or missing storage never breaks startup.
   assert.deepEqual(readBrowserSettings('{not json'), defaultSettings)
   assert.deepEqual(readBrowserSettings(null), defaultSettings)
+})
+
+test('a shared theme is never written over the theme this browser keeps for itself', () => {
+  const shared = {
+    ...defaultSettings,
+    sharedThemeEnabled: true,
+    language: '简体中文',
+    themeSkin: 'octopus',
+    themeMode: 'light',
+    logStyle: 'octopus',
+    accent: 'Sky',
+  }
+  const own = { themeSkin: 'sepia', themeMode: 'dark', logStyle: 'sepia', accent: 'Sand' }
+  // What this browser stores while the gateway shares a theme: its other
+  // preferences from the settings, the theme it had before sharing.
+  assert.deepEqual(pickInterfacePreferences(shared, own), {
+    language: '简体中文',
+    themeSkin: 'sepia',
+    themeMode: 'dark',
+    logStyle: 'sepia',
+    accent: 'Sand',
+    reducedMotion: false,
+    compact: false,
+  })
+  // Off, the theme fields are this browser's own and are stored as before.
+  assert.deepEqual(pickInterfacePreferences({ ...shared, sharedThemeEnabled: false }), {
+    language: '简体中文',
+    themeSkin: 'octopus',
+    themeMode: 'light',
+    logStyle: 'octopus',
+    accent: 'Sky',
+    reducedMotion: false,
+    compact: false,
+  })
+})
+
+test('sharing a theme stores every part of it, then only the parts that change', () => {
+  const own = {
+    ...defaultSettings,
+    themeSkin: 'octopus',
+    themeMode: 'light',
+    logStyle: 'octopus',
+    accent: 'Sky',
+  }
+  // Off, this browser's theme changes never reach the gateway.
+  assert.deepEqual(changedServerSettings({ ...own, themeMode: 'dark' }, own), {})
+  const sharing = { ...own, sharedThemeEnabled: true }
+  assert.deepEqual(changedServerSettings(sharing, own), {
+    shared_theme_enabled: true,
+    shared_theme_skin: 'octopus',
+    shared_theme_mode: 'light',
+    shared_theme_log_style: 'octopus',
+    shared_theme_accent: 'Sky',
+    shared_theme_nav_layout: 'sepia',
+    shared_theme_sidebar_width: 216,
+  })
+  assert.deepEqual(
+    changedServerSettings({ ...sharing, themeMode: 'system', sidebarWidth: 288 }, sharing),
+    { shared_theme_mode: 'system', shared_theme_sidebar_width: 288 },
+  )
+  // Turning sharing off stores the switch alone: the theme fields belong to
+  // this browser again.
+  assert.deepEqual(
+    changedServerSettings({ ...sharing, sharedThemeEnabled: false, themeSkin: 'sepia' }, sharing),
+    { shared_theme_enabled: false },
+  )
+})
+
+test('the shared theme replaces the browser theme and the browser theme returns when sharing ends', () => {
+  const own = { ...defaultSettings, themeSkin: 'octopus', themeMode: 'light' }
+  const showing = showingSharedTheme(own, {
+    skin: 'sepia',
+    mode: 'dark',
+    accent: 'Sand',
+    logStyle: 'sepia',
+    navLayout: 'octopus',
+    sidebarWidth: 288,
+  })
+  assert.deepEqual(
+    [
+      showing.sharedThemeEnabled,
+      showing.themeSkin,
+      showing.themeMode,
+      showing.accent,
+      showing.logStyle,
+      showing.navLayout,
+      showing.sidebarWidth,
+    ],
+    [true, 'sepia', 'dark', 'Sand', 'sepia', 'octopus', 288],
+  )
+  // Nothing shared and nothing shown: the settings are handed back untouched.
+  assert.equal(showingSharedTheme(own, null), own)
+  // Sharing ends: the theme fields held the shared theme, so this browser's
+  // own, kept in its storage meanwhile, takes their place.
+  const storage = {
+    getItem: () => JSON.stringify({
+      settings: { themeSkin: 'octopus', themeMode: 'light', logStyle: 'octopus', accent: 'Sky' },
+    }),
+  }
+  const restored = showingSharedTheme(showing, null, storage)
+  assert.deepEqual(
+    [
+      restored.sharedThemeEnabled,
+      restored.themeSkin,
+      restored.themeMode,
+      restored.logStyle,
+      restored.accent,
+    ],
+    [false, 'octopus', 'light', 'octopus', 'Sky'],
+  )
+  // Saving with sharing turned off hands over settings that already read as
+  // unshared while their theme fields still hold the shared theme.
+  const saved = withBrowserTheme({ ...showing, sharedThemeEnabled: false }, storage)
+  assert.deepEqual(
+    [saved.sharedThemeEnabled, saved.themeSkin, saved.themeMode, saved.logStyle, saved.accent],
+    [false, 'octopus', 'light', 'octopus', 'Sky'],
+  )
 })
 
 test('settings save sends only the server fields intentionally changed', () => {

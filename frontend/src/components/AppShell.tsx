@@ -28,6 +28,7 @@ import {
 } from 'lucide-react'
 import { Dialog } from '@headlessui/react'
 import { useTranslation, useWorkspace } from '../workspace'
+import { api } from '../api'
 import { StatusDot } from './UI'
 import { gatewayDisplayHost } from '../gateway'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
@@ -154,6 +155,11 @@ export function Sidebar({
   const t = useTranslation()
   const enabledCount = providers.filter((provider) => provider.enabled).length
   const [prefs, setPrefs] = useState<NavPrefs>(() => readNavPrefs())
+  // While the gateway shares a theme its navigation style and width replace
+  // this browser's own; the pages, their order and folding stay this browser's.
+  const shown = settings.sharedThemeEnabled
+    ? { ...prefs, layout: settings.navLayout, width: settings.sidebarWidth }
+    : prefs
   const groups = useMemo(() => visibleNav(prefs), [prefs])
 
   useEffect(() => {
@@ -167,9 +173,9 @@ export function Sidebar({
   // off the layout: the Octopus navigation has no drawer, so the menu trigger
   // must not appear there.
   useLayoutEffect(() => {
-    document.documentElement.style.setProperty('--sidebar-width', `${prefs.width}px`)
-    document.documentElement.dataset.navigation = prefs.layout
-  }, [prefs.layout, prefs.width])
+    document.documentElement.style.setProperty('--sidebar-width', `${shown.width}px`)
+    document.documentElement.dataset.navigation = shown.layout
+  }, [shown.layout, shown.width])
 
   // The navigation editor lives in Settings and writes the same localStorage
   // key, so the sidebar re-reads it whenever that editor publishes a change.
@@ -185,8 +191,8 @@ export function Sidebar({
     Plugins: plugins.length,
   }
 
-  if (prefs.layout === 'octopus') {
-    return <OctopusNav page={page} prefs={prefs} onNavigate={onNavigate} />
+  if (shown.layout === 'octopus') {
+    return <OctopusNav page={page} prefs={shown} onNavigate={onNavigate} />
   }
 
   return (
@@ -295,12 +301,31 @@ export function Topbar({
   onOpenSearch: () => void
   onOpenWorkspace: () => void
 }) {
-  const { settings, setSettings, session } = useWorkspace()
+  const { settings, setSettings, session, run, notify } = useWorkspace()
   const t = useTranslation()
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
+  // A shared theme belongs to the gateway: only an administrator of a primary
+  // gateway may switch its color mode.
+  const themeEditable =
+    !settings.sharedThemeEnabled ||
+    (session?.role === 'admin' && session.can_edit && session.site_role !== 'replica')
 
-  const toggleTheme = () => {
-    setSettings({ ...settings, themeMode: isLight ? 'dark' : 'light' })
+  const toggleTheme = async () => {
+    const themeMode = isLight ? 'dark' : 'light'
+    if (settings.sharedThemeEnabled) {
+      try {
+        await run(() =>
+          api('/api/v1/settings', {
+            method: 'POST',
+            body: JSON.stringify({ shared_theme_mode: themeMode }),
+          }), ['settings'],
+        )
+      } catch (cause) {
+        notify(cause instanceof Error ? cause.message : String(cause))
+        return
+      }
+    }
+    setSettings({ ...settings, themeMode })
   }
 
   return (
@@ -338,8 +363,9 @@ export function Topbar({
           type="button"
           className="icon-button top-theme-toggle"
           onClick={toggleTheme}
+          disabled={!themeEditable}
           aria-label={isLight ? t('darkTheme') : t('lightTheme')}
-          title={isLight ? t('darkTheme') : t('lightTheme')}
+          title={themeEditable ? (isLight ? t('darkTheme') : t('lightTheme')) : t('sharedThemeReadOnly')}
         >
           {isLight ? <Moon size={16} /> : <Sun size={16} />}
         </button>

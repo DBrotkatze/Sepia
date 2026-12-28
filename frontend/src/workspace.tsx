@@ -5,6 +5,7 @@ import { translations, type TranslationKey } from './i18n'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
 import type { RequestPrivacy } from './privacy.ts'
 import type { ThemeModeChoice, ThemeSkin } from './theme.ts'
+import type { NavLayout } from './nav.ts'
 import { localeOf, translate } from './translation'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 
@@ -215,6 +216,11 @@ export type Settings = {
   proxyPoolEnabled: boolean
   requireTotpForKeyCopy: boolean
   singBoxPath: string
+  /** An administrator's choice to show one theme in every console of this gateway instead of each browser's own. */
+  sharedThemeEnabled: boolean
+  /** Navigation style and width of the shared theme; this browser keeps its own while no theme is shared. */
+  navLayout: NavLayout
+  sidebarWidth: number
 }
 export const openAIEndpointPolicies = {
   openai: 'openaiMatchClient',

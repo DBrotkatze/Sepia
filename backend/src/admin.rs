@@ -415,7 +415,19 @@ pub(crate) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
 }
 async fn status(State(state): State<AppState>) -> Response {
     match state.store.initialized().await {
-        Ok(initialized) => Json(json!({"initialized":initialized})).into_response(),
+        Ok(initialized) => {
+            // The theme shared by every console of this gateway is public:
+            // the sign-in page shows it before any session exists. A settings
+            // read that fails here only withholds the theme; a sign-in that
+            // cannot read settings fails on its own terms afterwards.
+            let theme = state
+                .store
+                .settings()
+                .await
+                .ok()
+                .and_then(|settings| crate::Store::shared_theme_value(&settings));
+            Json(json!({"initialized":initialized, "theme": theme})).into_response()
+        }
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }

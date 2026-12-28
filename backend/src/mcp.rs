@@ -896,6 +896,41 @@ const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
         SettingKind::Text,
         "Port of the gateway address shown in the console",
     ),
+    (
+        "shared_theme_enabled",
+        SettingKind::Boolean,
+        "Show one theme in every console of this gateway instead of each browser's own",
+    ),
+    (
+        "shared_theme_skin",
+        SettingKind::Enum(&["sepia", "octopus"]),
+        "Theme shown in every console while shared_theme_enabled is on",
+    ),
+    (
+        "shared_theme_mode",
+        SettingKind::Enum(&["dark", "light", "system"]),
+        "Color mode shown in every console while the shared theme is on; system follows each browser's preference",
+    ),
+    (
+        "shared_theme_accent",
+        SettingKind::Enum(&["Sage", "Sky", "Lavender", "Sand"]),
+        "Accent of the shared Sepia theme",
+    ),
+    (
+        "shared_theme_log_style",
+        SettingKind::Enum(&["sepia", "octopus"]),
+        "Request log layout shown in every console while the shared theme is on",
+    ),
+    (
+        "shared_theme_nav_layout",
+        SettingKind::Enum(&["sepia", "octopus"]),
+        "Navigation style shown in every console while the shared theme is on",
+    ),
+    (
+        "shared_theme_sidebar_width",
+        SettingKind::Integer,
+        "Sidebar or Octopus rail width shown in every console while the shared theme is on: 216, 240, 264, 288 or 320",
+    ),
 ];
 
 /// Why `set_settings` refuses a store-recognized setting, when it does.

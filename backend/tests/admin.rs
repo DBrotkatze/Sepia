@@ -2848,3 +2848,203 @@ async fn channel_groups_rename_and_delete_protect_builtin_and_references() {
             .all(|group| group["id"] != "group-custom")
     );
 }
+
+/// The administrator can make one theme the theme of the whole gateway: it is
+/// stored through `/settings`, the public status answers it so the sign-in
+/// page shows it too, and every part is validated on its own.
+#[tokio::test]
+async fn shared_theme_round_trips_is_public_and_validates_each_part() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("shared-theme.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{base}{path}");
+    let public_theme = || async {
+        client
+            .get(url("/api/v1/auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["theme"]
+            .clone()
+    };
+    // Nothing is shared until an administrator turns it on.
+    assert_eq!(public_theme().await, Value::Null);
+    let password = "shared theme password";
+    assert_eq!(
+        client
+            .post(url("/api/v1/auth/bootstrap"))
+            .json(&json!({"username":"admin","password":password,"token":"test"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":password}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // A client key has no business choosing the console theme.
+    let theme = json!({
+        "shared_theme_enabled": true,
+        "shared_theme_skin": "octopus",
+        "shared_theme_mode": "light",
+        "shared_theme_accent": "Sky",
+        "shared_theme_log_style": "sepia",
+        "shared_theme_nav_layout": "octopus",
+        "shared_theme_sidebar_width": 288,
+    });
+    assert_eq!(
+        client
+            .post(url("/api/v1/settings"))
+            .json(&theme)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let saved = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&theme)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200, "save: {}", saved.text().await.unwrap());
+    let loaded: Value = client
+        .get(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (key, value) in theme.as_object().unwrap() {
+        assert_eq!(&loaded[key], value, "setting {key} did not round-trip");
+    }
+    // The shared theme is public: the sign-in page needs it without a session.
+    assert_eq!(
+        public_theme().await,
+        json!({
+            "skin": "octopus",
+            "mode": "light",
+            "accent": "Sky",
+            "log_style": "sepia",
+            "nav_layout": "octopus",
+            "sidebar_width": 288,
+        })
+    );
+
+    // Every part is validated on its own; a rejected save stores nothing.
+    for (key, value, needle) in [
+        ("shared_theme_enabled", json!("yes"), "must be a boolean"),
+        (
+            "shared_theme_skin",
+            json!("neon"),
+            "shared_theme_skin must be one of",
+        ),
+        (
+            "shared_theme_mode",
+            json!("taupe"),
+            "shared_theme_mode must be one of",
+        ),
+        (
+            "shared_theme_accent",
+            json!("Mint"),
+            "shared_theme_accent must be one of",
+        ),
+        (
+            "shared_theme_log_style",
+            json!("cards"),
+            "shared_theme_log_style must be one of",
+        ),
+        (
+            "shared_theme_nav_layout",
+            json!("rail"),
+            "shared_theme_nav_layout must be one of",
+        ),
+        (
+            "shared_theme_sidebar_width",
+            json!(250),
+            "shared_theme_sidebar_width must be one of",
+        ),
+    ] {
+        let rejected = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({ key: value }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 400, "{key}");
+        assert!(rejected.text().await.unwrap().contains(needle), "{key}");
+    }
+    let stored = store.settings().await.unwrap();
+    assert_eq!(stored["shared_theme_sidebar_width"], 288);
+    assert_eq!(stored["shared_theme_skin"], "octopus");
+
+    // Turning the shared theme off stops the public answer; the stored parts
+    // stay, so turning it on again keeps the last choice.
+    let disabled = client
+        .post(url("/api/v1/settings"))
+        .header("cookie", &cookie)
+        .json(&json!({"shared_theme_enabled": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), 200);
+    assert_eq!(public_theme().await, Value::Null);
+    let stored = store.settings().await.unwrap();
+    assert_eq!(stored["shared_theme_skin"], "octopus");
+
+    // The flag saved on its own still answers a complete theme: the parts
+    // missing from the store take the console defaults.
+    let only_flag = tempfile::tempdir().unwrap();
+    let fresh = Store::connect(&only_flag.path().join("flag-only.db"))
+        .await
+        .unwrap();
+    fresh
+        .set_setting("shared_theme_enabled", &json!(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        Store::shared_theme_value(&fresh.settings().await.unwrap()),
+        Some(json!({
+            "skin": "sepia",
+            "mode": "dark",
+            "accent": "Sage",
+            "log_style": "sepia",
+            "nav_layout": "sepia",
+            "sidebar_width": 216,
+        }))
+    );
+}

@@ -24,7 +24,7 @@ import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } 
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { isSiteLocalSetting } from '../site'
-import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys, siteLocalServerSettingKeys } from '../settings'
+import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys, withBrowserTheme } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -183,11 +183,15 @@ export default function SettingsView() {
   // fields stay read-only here exactly like they do for a non-administrator.
   const isReplica = session?.site_role === 'replica'
   const siteLocalKeys = siteLocalServerSettingKeys()
-  const lockedServerKeys: readonly (typeof serverSettingKeys)[number][] = !isAdmin
+  // The parts of a shared theme are gateway settings only while a theme is
+  // shared; otherwise they are this browser's own preferences and stay editable.
+  const sharedThemeKeys: readonly (typeof serverSettingKeys)[number][] = sharedThemeSettingKeys
+  const lockedServerKeys: readonly (typeof serverSettingKeys)[number][] = (!isAdmin
     ? serverSettingKeys
     : isReplica
       ? serverSettingKeys.filter((key) => !siteLocalKeys.includes(key))
       : []
+  ).filter((key) => !(sharedThemeKeys.includes(key) && !settings.sharedThemeEnabled))
   const [localDraft, setDraft] = useState(settings)
   const baseline = useRef(settings)
   const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
@@ -213,6 +217,12 @@ export default function SettingsView() {
   const dirty = JSON.stringify(draft) !== JSON.stringify(settings)
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     setDraft({ ...draft, [key]: value })
+  // While a theme is shared its parts belong to the gateway: only an
+  // administrator of a primary gateway may change them, and the navigation
+  // style and width shown are the shared ones rather than this browser's.
+  const themeLocked = lockedServerKeys.includes('themeSkin')
+  const shownNavLayout = draft.sharedThemeEnabled ? draft.navLayout : navPrefs.layout
+  const shownNavWidth = draft.sharedThemeEnabled ? draft.sidebarWidth : navPrefs.width
 
   useEffect(() => {
     const previous = baseline.current
@@ -314,8 +324,12 @@ export default function SettingsView() {
           }), ['settings'],
         )
       }
-      setSettings(persisted)
-      setDraft(persisted)
+      // Turning the shared theme off leaves that theme in the draft's theme
+      // fields: this browser gets its own back instead.
+      const settled =
+        settings.sharedThemeEnabled && !persisted.sharedThemeEnabled ? withBrowserTheme(persisted) : persisted
+      setSettings(settled)
+      setDraft(settled)
       notify(t('settingsSaved'))
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
@@ -1008,6 +1022,23 @@ export default function SettingsView() {
             <>
               <section className="settings-card glass-panel">
                 <h3>{t('theme')}</h3>
+                <SettingRow title={t('sharedTheme')} description={t('sharedThemeDescription')} descriptionTip>
+                  <Toggle
+                    label={t('sharedTheme')}
+                    checked={draft.sharedThemeEnabled}
+                    disabled={!isAdmin || isReplica}
+                    onChange={() =>
+                      setDraft(
+                        draft.sharedThemeEnabled
+                          ? { ...draft, sharedThemeEnabled: false }
+                          : // Sharing starts from the theme this browser shows right now.
+                            { ...draft, sharedThemeEnabled: true, navLayout: navPrefs.layout, sidebarWidth: navPrefs.width },
+                      )
+                    }
+                  />
+                </SettingRow>
+                {themeLocked && !isAdmin && <p className="setting-note">{t('sharedThemeReadOnly')}</p>}
+                <fieldset className="settings-readonly-group" disabled={themeLocked}>
                 <div className="theme-options">
                   {themeSkins.map((skin) => (
                     <button
@@ -1077,10 +1108,12 @@ export default function SettingsView() {
                   </div>
                 </SettingRow>
                 <p className="setting-note octopus-skin-note">{t('octopusSkinNote')}</p>
+                </fieldset>
               </section>
 
               <section className="settings-card glass-panel">
                 <h3>{t('navLayout')}</h3>
+                <fieldset className="settings-readonly-group" disabled={themeLocked}>
                 <SettingRow title={t('navLayout')} description={t('navLayoutDescription')} descriptionTip>
                   <div className="segmented" role="group" aria-label={t('navLayout')}>
                     {(
@@ -1092,9 +1125,13 @@ export default function SettingsView() {
                       <button
                         key={layout}
                         type="button"
-                        className={navPrefs.layout === layout ? 'active' : ''}
-                        aria-pressed={navPrefs.layout === layout}
-                        onClick={() => persistNav(setNavLayout(navPrefs, layout))}
+                        className={shownNavLayout === layout ? 'active' : ''}
+                        aria-pressed={shownNavLayout === layout}
+                        onClick={() =>
+                          draft.sharedThemeEnabled
+                            ? update('navLayout', layout)
+                            : persistNav(setNavLayout(navPrefs, layout))
+                        }
                       >
                         {t(labelKey)}
                       </button>
@@ -1104,15 +1141,21 @@ export default function SettingsView() {
                 <SettingRow title={t('navWidth')} description={t('navWidthDescription')} descriptionTip>
                   <SelectField
                     label={t('navWidth')}
-                    value={String(navPrefs.width)}
+                    value={String(shownNavWidth)}
                     options={sidebarWidths.map((width) => String(width))}
-                    onChange={(value) => persistNav(setSidebarWidth(navPrefs, Number(value)))}
+                    onChange={(value) =>
+                      draft.sharedThemeEnabled
+                        ? update('sidebarWidth', Number(value))
+                        : persistNav(setSidebarWidth(navPrefs, Number(value)))
+                    }
                   />
                 </SettingRow>
+                </fieldset>
               </section>
 
               <section className="settings-card glass-panel">
                 <h3>{t('accentColor')}</h3>
+                <fieldset className="settings-readonly-group" disabled={themeLocked}>
                 <div className="accent-options">
                   {[
                     ['Sage', '#c4eaaa'],
@@ -1127,17 +1170,18 @@ export default function SettingsView() {
                       onClick={() => update('accent', name)}
                     >
                       <i style={{ background: color }} />
-                      {name === 'Sage'
-                        ? t('sage')
-                        : name === 'Sky'
-                          ? t('sky')
-                          : name === 'Lavender'
-                            ? t('lavender')
-                            : t('sand')}
-                      {draft.accent === name && <Check size={13} />}
-                    </button>
-                  ))}
+                        {name === 'Sage'
+                          ? t('sage')
+                          : name === 'Sky'
+                            ? t('sky')
+                            : name === 'Lavender'
+                              ? t('lavender')
+                              : t('sand')}
+                        {draft.accent === name && <Check size={13} />}
+                      </button>
+                    ))}
                 </div>
+                </fieldset>
               </section>
             </>
           )}
@@ -1155,7 +1199,7 @@ export default function SettingsView() {
                       <button
                         className="icon-button"
                         type="button"
-                        disabled={navPrefs.layout === 'octopus'}
+                        disabled={(settings.sharedThemeEnabled ? settings.navLayout : navPrefs.layout) === 'octopus'}
                         aria-expanded={!folded}
                         aria-label={folded ? t('navShow') : t('navFolded')}
                         onClick={() => persistNav(toggleGroupFolded(navPrefs, group.id))}
@@ -1307,7 +1351,11 @@ export default function SettingsView() {
           )}
 
           <div className="settings-bottom">
-            <span>{dirty ? t('unsavedChanges') : t('savedInBrowser')}</span>
+            <span>
+              {dirty
+                ? t('unsavedChanges')
+                : t(settings.sharedThemeEnabled ? 'sharedThemeSaved' : 'savedInBrowser')}
+            </span>
             <button
               type="button"
               className="button text-button"

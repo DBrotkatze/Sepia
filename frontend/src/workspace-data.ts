@@ -15,7 +15,7 @@ import {
   type ApiSettings,
 } from './api.ts'
 import type { ChannelGroup, Plugin, Provider, RequestRecord, RouteRule, Settings } from './workspace.tsx'
-import { defaultSettings } from './settings.ts'
+import { defaultSettings, showingSharedTheme, type SharedTheme } from './settings.ts'
 
 export const workspaceDomains = [
   'providers',
@@ -59,7 +59,7 @@ export const emptyAnalytics: ApiAnalytics = {
 // use the gateway's own defaults, never a browser value left over from another
 // database; browser-local interface preferences still come from `current`.
 export function mergeServerSettings(current: Settings, server: ApiSettings): Settings {
-  return {
+  const merged: Settings = {
     ...current,
     retries: String(server.max_attempts ?? defaultSettings.retries),
     connectTimeout: String(server.connect_timeout_seconds ?? defaultSettings.connectTimeout),
@@ -86,7 +86,21 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
     protocol: server.gateway_protocol ?? defaultSettings.protocol,
     host: server.gateway_host ?? defaultSettings.host,
     port: server.gateway_port ?? defaultSettings.port,
+    sharedThemeEnabled: server.shared_theme_enabled === true,
   }
+  // While the gateway shares a theme it replaces this browser's own. A part
+  // missing from the store takes the gateway's own default.
+  const shared: SharedTheme | null = server.shared_theme_enabled
+    ? {
+        skin: server.shared_theme_skin ?? 'sepia',
+        mode: server.shared_theme_mode ?? 'dark',
+        accent: server.shared_theme_accent ?? 'Sage',
+        logStyle: server.shared_theme_log_style ?? 'sepia',
+        navLayout: server.shared_theme_nav_layout ?? 'sepia',
+        sidebarWidth: server.shared_theme_sidebar_width ?? 216,
+      }
+    : null
+  return showingSharedTheme(merged, shared)
 }
 
 function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provider[] {

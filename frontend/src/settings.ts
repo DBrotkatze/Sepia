@@ -1,5 +1,6 @@
 import type { Settings } from './workspace'
-import { legacyThemePreference } from './theme.ts'
+import { legacyThemePreference, type ThemeModeChoice, type ThemeSkin } from './theme.ts'
+import type { NavLayout } from './nav.ts'
 import { isSiteLocalSetting } from './site.ts'
 
 export const defaultSettings: Settings = {
@@ -16,15 +17,30 @@ export const defaultSettings: Settings = {
   proxyPoolEnabled: false,
   requireTotpForKeyCopy: true,
   singBoxPath: '',
+  sharedThemeEnabled: false,
+  navLayout: 'sepia',
+  sidebarWidth: 216,
 }
 
 /** Browser-local interface preferences; gateway configuration is persisted by the gateway. */
 export const interfacePreferenceKeys = ['language', 'themeSkin', 'themeMode', 'logStyle', 'accent', 'reducedMotion', 'compact'] as const
 
-export function pickInterfacePreferences(settings: Partial<Settings>): Partial<Settings> {
+/**
+ * The interface preferences to keep for this browser. While the gateway
+ * shares a theme the theme fields of `settings` hold that shared theme: the
+ * browser keeps its own (last stored) underneath, so it is back when sharing
+ * ends.
+ */
+export function pickInterfacePreferences(
+  settings: Partial<Settings>,
+  stored: Partial<Settings> = settings,
+): Partial<Settings> {
   const picked: Partial<Settings> = {}
+  const shared = settings.sharedThemeEnabled === true
+  const sharedKeys: readonly string[] = sharedThemeSettingKeys
   for (const key of interfacePreferenceKeys) {
-    if (settings[key] !== undefined) Object.assign(picked, { [key]: settings[key] })
+    const value = shared && sharedKeys.includes(key) ? stored[key] : settings[key]
+    if (value !== undefined) Object.assign(picked, { [key]: value })
   }
   return picked
 }
@@ -73,6 +89,13 @@ export const serverSettingKeys = [
   'proxyPoolEnabled',
   'requireTotpForKeyCopy',
   'singBoxPath',
+  'sharedThemeEnabled',
+  'themeSkin',
+  'themeMode',
+  'logStyle',
+  'accent',
+  'navLayout',
+  'sidebarWidth',
 ] as const
 
 type ServerSettingKey = (typeof serverSettingKeys)[number]
@@ -103,6 +126,78 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   proxyPoolEnabled: 'proxy_pool_enabled',
   requireTotpForKeyCopy: 'require_totp_for_key_copy',
   singBoxPath: 'sing_box_path',
+  sharedThemeEnabled: 'shared_theme_enabled',
+  themeSkin: 'shared_theme_skin',
+  themeMode: 'shared_theme_mode',
+  logStyle: 'shared_theme_log_style',
+  accent: 'shared_theme_accent',
+  navLayout: 'shared_theme_nav_layout',
+  sidebarWidth: 'shared_theme_sidebar_width',
+}
+
+/**
+ * The theme every console of this gateway shows while an administrator
+ * shares one (`shared_theme_*` settings). Each browser's own theme stays in
+ * its local storage underneath and returns when sharing is turned off.
+ */
+export type SharedTheme = {
+  skin: ThemeSkin
+  mode: ThemeModeChoice
+  accent: string
+  logStyle: 'sepia' | 'octopus'
+  navLayout: NavLayout
+  sidebarWidth: number
+}
+
+/** Settings fields a shared theme owns while it is shared. */
+export const sharedThemeSettingKeys = ['themeSkin', 'themeMode', 'logStyle', 'accent', 'navLayout', 'sidebarWidth'] as const satisfies readonly (typeof serverSettingKeys)[number][]
+
+/**
+ * `settings` with this browser's own theme in place of a shared one it was
+ * showing. Local storage kept that own theme while the shared one was shown.
+ */
+export function withBrowserTheme(
+  settings: Settings,
+  storage?: Pick<Storage, 'getItem'>,
+): Settings {
+  // Resolved here rather than as a default argument: only this function reads
+  // the browser's storage.
+  const store = storage ?? (typeof localStorage === 'undefined' ? undefined : localStorage)
+  const own = readBrowserSettings(store?.getItem('sepia.workspace.v1') ?? null)
+  return {
+    ...settings,
+    sharedThemeEnabled: false,
+    themeSkin: own.themeSkin,
+    themeMode: own.themeMode,
+    accent: own.accent,
+    logStyle: own.logStyle,
+  }
+}
+
+/**
+ * `settings` showing `theme`, the theme the gateway shares right now
+ * (`null`: none). Settings that were showing a shared theme get this
+ * browser's own back.
+ */
+export function showingSharedTheme(
+  settings: Settings,
+  theme: SharedTheme | null,
+  storage?: Pick<Storage, 'getItem'>,
+): Settings {
+  if (theme) {
+    return {
+      ...settings,
+      sharedThemeEnabled: true,
+      themeSkin: theme.skin,
+      themeMode: theme.mode,
+      accent: theme.accent,
+      logStyle: theme.logStyle,
+      navLayout: theme.navLayout,
+      sidebarWidth: theme.sidebarWidth,
+    }
+  }
+  if (!settings.sharedThemeEnabled) return settings
+  return withBrowserTheme(settings, storage)
 }
 
 function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unknown {
@@ -155,8 +250,16 @@ export function siteLocalServerSettingKeys(): ServerSettingKey[] {
 /** Only server fields the admin intentionally changed; untouched server state stays out of the PATCH. */
 export function changedServerSettings(draft: Settings, baseline: Settings): Record<string, unknown> {
   const changed: Record<string, unknown> = {}
+  // Turning the shared theme on stores every part of it, even the parts this
+  // draft left alone: until then they were only this browser's own theme.
+  const sharingStarted = draft.sharedThemeEnabled && !baseline.sharedThemeEnabled
+  const sharedKeys: readonly (typeof serverSettingKeys)[number][] = sharedThemeSettingKeys
   for (const key of serverSettingKeys) {
-    if (JSON.stringify(draft[key]) === JSON.stringify(baseline[key])) continue
+    // With no shared theme the theme fields are this browser's own preferences.
+    if (sharedKeys.includes(key) && !draft.sharedThemeEnabled) continue
+    if (!sharedKeys.includes(key) || !sharingStarted) {
+      if (JSON.stringify(draft[key]) === JSON.stringify(baseline[key])) continue
+    }
     changed[serverSettingWireKeys[key]] = serverSettingWireValue(key, draft)
   }
   return changed

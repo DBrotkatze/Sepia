@@ -561,6 +561,13 @@ impl Store {
             "gateway_protocol",
             "gateway_host",
             "gateway_port",
+            "shared_theme_enabled",
+            "shared_theme_skin",
+            "shared_theme_mode",
+            "shared_theme_accent",
+            "shared_theme_log_style",
+            "shared_theme_nav_layout",
+            "shared_theme_sidebar_width",
         ]
         .contains(&key)
         {
@@ -648,7 +655,72 @@ impl Store {
         if key == "sing_box_path" && !value.is_string() {
             return Err("sing_box_path must be a string".into());
         }
+        // The theme every console of this gateway shows while
+        // `shared_theme_enabled` is on. Each part is checked on its own, so a
+        // value that reaches the store through MCP or a partial console save
+        // can never be one the console has no rendering for.
+        if key == "shared_theme_enabled" && !value.is_boolean() {
+            return Err("shared_theme_enabled must be a boolean".into());
+        }
+        let theme_choice = match key {
+            "shared_theme_skin" | "shared_theme_log_style" | "shared_theme_nav_layout" => {
+                Some(&["sepia", "octopus"][..])
+            }
+            "shared_theme_mode" => Some(&["dark", "light", "system"][..]),
+            "shared_theme_accent" => Some(&["Sage", "Sky", "Lavender", "Sand"][..]),
+            _ => None,
+        };
+        if let Some(choices) = theme_choice {
+            return match value.as_str() {
+                Some(choice) if choices.contains(&choice) => Ok(()),
+                _ => Err(format!("{key} must be one of {}", choices.join(", "))),
+            };
+        }
+        // The five widths the console's navigation picker offers.
+        if key == "shared_theme_sidebar_width" {
+            return match value.as_u64() {
+                Some(width) if [216, 240, 264, 288, 320].contains(&width) => Ok(()),
+                _ => {
+                    Err("shared_theme_sidebar_width must be one of 216, 240, 264, 288, 320".into())
+                }
+            };
+        }
         Ok(())
+    }
+
+    /// The theme shared by every console of this gateway, `None` while
+    /// `shared_theme_enabled` is off. A part missing from the store (the flag
+    /// saved on its own) takes the console's default.
+    pub fn shared_theme_value(
+        settings: &std::collections::HashMap<String, Value>,
+    ) -> Option<Value> {
+        if !matches!(
+            settings.get("shared_theme_enabled"),
+            Some(Value::Bool(true))
+        ) {
+            return None;
+        }
+        fn part<'a>(
+            settings: &'a std::collections::HashMap<String, Value>,
+            key: &str,
+            fallback: &'a str,
+        ) -> &'a str {
+            settings
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or(fallback)
+        }
+        Some(serde_json::json!({
+            "skin": part(settings, "shared_theme_skin", "sepia"),
+            "mode": part(settings, "shared_theme_mode", "dark"),
+            "accent": part(settings, "shared_theme_accent", "Sage"),
+            "log_style": part(settings, "shared_theme_log_style", "sepia"),
+            "nav_layout": part(settings, "shared_theme_nav_layout", "sepia"),
+            "sidebar_width": settings
+                .get("shared_theme_sidebar_width")
+                .and_then(Value::as_u64)
+                .unwrap_or(216),
+        }))
     }
     pub async fn settings(&self) -> Result<std::collections::HashMap<String, Value>, String> {
         let rows = sqlx::query("SELECT key, value FROM workspace_settings")
