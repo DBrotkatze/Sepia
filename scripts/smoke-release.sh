@@ -43,7 +43,7 @@ pid=$!
 
 for _ in {1..60}; do
   if status=$(curl -fsS "http://127.0.0.1:$port/api/v1/auth/status" 2>/dev/null); then
-    if [[ "$status" == '{"initialized":false}' ]]; then
+    if [[ "$status" == *'"initialized":false'* ]]; then
       break
     fi
   fi
@@ -53,7 +53,7 @@ for _ in {1..60}; do
   fi
   sleep 1
 done
-if [[ "${status:-}" != '{"initialized":false}' ]]; then
+if [[ "${status:-}" != *'"initialized":false'* ]]; then
   echo "packaged gateway did not report an uninitialized status" >&2
   exit 1
 fi

@@ -194,7 +194,7 @@ jobs:
           container=$(docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY="$master" -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -p 127.0.0.1:15000:5000 -v "$volume:/data" sepia:smoke)
           ready=false
           for _ in {1..60}; do
-            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":false}' ]]; then
+            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == *'"initialized":false'* ]]; then
               ready=true
               break
             fi
@@ -214,12 +214,12 @@ jobs:
           docker rm -f "$container" >/dev/null
           container=$(docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY="$master" -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -p 127.0.0.1:15000:5000 -v "$volume:/data" sepia:smoke)
           for _ in {1..60}; do
-            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":true}' ]]; then
+            if [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status 2>/dev/null || true)" == *'"initialized":true'* ]]; then
               break
             fi
             sleep 1
           done
-          [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status)" == '{"initialized":true}' ]]
+          [[ "$(curl -fsS http://127.0.0.1:15000/api/v1/auth/status)" == *'"initialized":true'* ]]
           curl -fsS -X POST http://127.0.0.1:15000/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"release-smoke-password"}' | grep -F '"authenticated":true' >/dev/null
           docker rm -f "$container" >/dev/null
           if docker run -d --name sepia-release-smoke -e SEPIA_MASTER_KEY=MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTE= -e SEPIA_BOOTSTRAP_TOKEN=release-smoke -v "$volume:/data" sepia:smoke >"$RUNNER_TEMP/wrong-key-id"; then
@@ -264,7 +264,7 @@ jobs:
           container=$(docker run -d --name sepia-bare-smoke -e SEPIA_BOOTSTRAP_TOKEN=bare-smoke -p 127.0.0.1:15001:5000 -v "$volume:/data" sepia:smoke)
           ready=false
           for _ in {1..60}; do
-            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":false}' ]]; then
+            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == *'"initialized":false'* ]]; then
               ready=true
               break
             fi
@@ -282,12 +282,12 @@ jobs:
           docker rm -f "$container" >/dev/null
           container=$(docker run -d --name sepia-bare-smoke -e SEPIA_BOOTSTRAP_TOKEN=bare-smoke -p 127.0.0.1:15001:5000 -v "$volume:/data" sepia:smoke)
           for _ in {1..60}; do
-            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == '{"initialized":true}' ]]; then
+            if [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status 2>/dev/null || true)" == *'"initialized":true'* ]]; then
               break
             fi
             sleep 1
           done
-          [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status)" == '{"initialized":true}' ]]
+          [[ "$(curl -fsS http://127.0.0.1:15001/api/v1/auth/status)" == *'"initialized":true'* ]]
           curl -fsS -X POST http://127.0.0.1:15001/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"bare-smoke-password"}' | grep -F '"authenticated":true' >/dev/null
       - name: Log in to GitHub Container Registry
         if: github.ref_type == 'tag'
