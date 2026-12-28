@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api } from './api'
+import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
 import { defaultSettings, pickInterfacePreferences, readBrowserSettings } from './settings'
 import { applyTheme } from './theme'
@@ -84,6 +85,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         if (cause instanceof ApiError && cause.status === 401) {
           setSession(null)
           setStatus('login')
+          // The session is gone: the answers cached for it must not outlive it.
+          void readCache.clear()
           throw cause
         }
         if (background) throw cause
@@ -119,7 +122,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       setSession(sessionInfo)
       setInitialization(result.initialized)
       if (result.session) await refresh()
-      else setStatus('login')
+      else {
+        setStatus('login')
+        // No session: nothing from a previous session may be shown to the next one.
+        void readCache.clear()
+      }
       return result
     } catch (cause) {
       if (current === sequence.current) {
@@ -145,6 +152,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
+    // A new session never inherits answers cached for another one.
+    void readCache.clear()
     setSession(await api<ConsoleSession>('/api/v1/auth/session'))
     setInitialization(true)
     await refresh()
@@ -155,6 +164,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       method: 'POST',
       body: JSON.stringify({ challenge, credential }),
     })
+    void readCache.clear()
     setSession(await api<ConsoleSession>('/api/v1/auth/session'))
     setInitialization(true)
     await refresh()
@@ -164,6 +174,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     ++sequence.current
     setSession(null)
     setStatus('login')
+    // Cached answers belong to the session that read them.
+    void readCache.clear()
   }, [])
 
   // Subscribe to gateway change hints once a session exists; EventSource

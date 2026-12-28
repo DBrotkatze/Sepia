@@ -1,5 +1,6 @@
 use crate::Store;
 use crate::database::DatabaseKind;
+use crate::rollup;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use sqlx::Row;
@@ -203,7 +204,7 @@ fn where_clause(predicates: &[String]) -> String {
     }
 }
 /// ` AND …` continuation appended after an existing `WHERE` condition.
-fn and_clause(predicates: &[String]) -> String {
+pub(crate) fn and_clause(predicates: &[String]) -> String {
     if predicates.is_empty() {
         String::new()
     } else {
@@ -240,7 +241,7 @@ fn bind_strings<'q>(
 /// (`%Y-%m-%dT%H:00:00Z` / `%Y-%m-%dT00:00:00Z`) without any per-driver
 /// date parsing. `||` is concatenation on SQLite and PostgreSQL; MySQL needs
 /// `CONCAT` (`||` is logical OR there unless PIPES_AS_CONCAT is set).
-fn bucket_key(kind: DatabaseKind, column: &str, bucket_seconds: i64) -> String {
+pub(crate) fn bucket_key(kind: DatabaseKind, column: &str, bucket_seconds: i64) -> String {
     let (prefix_len, suffix) = if bucket_seconds == 3600 {
         (13, ":00:00Z")
     } else {
@@ -257,7 +258,7 @@ fn bucket_key(kind: DatabaseKind, column: &str, bucket_seconds: i64) -> String {
 /// sums to DECIMAL and PostgreSQL sums a `BIGINT` column to NUMERIC; sqlx's
 /// Any driver cannot decode either binary format into `i64`, so non-SQLite
 /// dialects pin the result back to an integer. SQLite's sum stays untouched.
-fn int_sum(kind: DatabaseKind, expression: &str) -> String {
+pub(crate) fn int_sum(kind: DatabaseKind, expression: &str) -> String {
     match kind {
         DatabaseKind::Sqlite => format!("COALESCE(SUM({expression}), 0)"),
         DatabaseKind::Postgres => format!("CAST(COALESCE(SUM({expression}), 0) AS BIGINT)"),
@@ -710,6 +711,11 @@ impl Store {
         sections: &AnalyticsSections,
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
+        // An unscoped window reads the hourly rollup; a key-scoped one keeps
+        // the raw aggregate (the rollup does not carry the key per group).
+        if key_id.is_none() {
+            return self.analytics_from_rollup(&window, sections).await;
+        }
         let (time_predicates, time_binds) = window_predicates(&window, "r.created_at");
         let mut predicates = time_predicates;
         let mut binds = time_binds;
@@ -953,7 +959,7 @@ impl Store {
         // Coverage is gateway-wide (never period- or key-scoped): it answers
         // "has this gateway ever served traffic" and gives the `all` window a
         // start for RPM/TPM without a second `period=all` fetch. MIN/MAX walk
-        // the `requests_created` index; a COUNT(*) would scan the whole table.
+        // the `requests_window` index; a COUNT(*) would scan the whole table.
         if sections.coverage {
             let coverage = sqlx::query(
                 "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
@@ -994,6 +1000,9 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
+        if key_id.is_none() && rollup::dimension(group_by).is_some() {
+            return self.usage_from_rollup(&window, period, group_by).await;
+        }
         // Group by identity first and join the display label onto the grouped
         // rows, so the per-request `SERVED_PROVIDER` subquery never runs just
         // to name a group.
@@ -1138,6 +1147,11 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
+        if key_id.is_none() && rollup::dimension(group_by).is_some() {
+            return self
+                .usage_series_from_rollup(&window, period, group_by)
+                .await;
+        }
         let label_join = match group_by {
             "key" => "LEFT JOIN client_keys k ON k.id = g.group_value",
             "provider" => "LEFT JOIN providers p ON p.id = g.group_value",
@@ -1217,24 +1231,26 @@ impl Store {
             previous: None,
             bucket_seconds: 86400,
         };
-        let (predicates, binds) = window_predicates(&window, "r.created_at");
-        let kind = self.pool.kind();
-        let tokens = int_sum(kind, "r.input_tokens + r.output_tokens");
-        let sql = format!(
-            "SELECT {} time, COUNT(*) requests, {tokens} tokens FROM requests r{} GROUP BY time ORDER BY time",
-            bucket_key(kind, "r.created_at", 86400),
-            where_clause(&predicates),
-        );
-        let series = bind_strings(sqlx::query(&sql), &binds)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
+        let rows = self
+            .rollup_window(
+                &[rollup::TOTAL],
+                window.from.as_deref(),
+                window.to.as_deref(),
+                rollup::Bucket::Day,
+            )
+            .await?;
+        let mut days: Vec<(String, &crate::rollup::RollupRow)> = rows
+            .iter()
+            .filter_map(|row| row.time.as_ref().map(|time| (time.clone(), row)))
+            .collect();
+        days.sort_by(|a, b| a.0.cmp(&b.0));
+        let series = days
             .into_iter()
-            .map(|row| {
+            .map(|(time, row)| {
                 serde_json::json!({
-                    "time": row.get::<String, _>("time"),
-                    "requests": row.get::<i64, _>("requests"),
-                    "tokens": row.get::<i64, _>("tokens"),
+                    "time": time,
+                    "requests": row.requests,
+                    "tokens": row.input_tokens + row.output_tokens,
                 })
             })
             .collect::<Vec<_>>();
@@ -1310,14 +1326,21 @@ impl Store {
             }
             DatabaseKind::MySql => "TIMESTAMPDIFF(SECOND, '1970-01-01 00:00:00', STR_TO_DATE(SUBSTR(r.created_at, 1, 19), '%Y-%m-%dT%H:%i:%s')) * 1000 + r.latency_ms >= ?".to_string(),
         };
+        // A request that ended inside the window started at most a day
+        // earlier, so the end-time test only scans the last day instead of
+        // the whole request table.
         let sql = format!(
-            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status, r.user_agent FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND {ends_inside_window} ORDER BY r.created_at DESC"
+            "SELECT r.id, r.created_at, r.latency_ms, r.client_key_id, COALESCE(k.name, '(deleted key)') key_name, r.route, COALESCE(NULLIF(r.model, ''), {SERVED_MODEL}, '') model, r.status, r.user_agent FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE r.status != 'cancelled' AND {NOT_IN_FLIGHT} AND r.created_at >= ? AND {ends_inside_window} ORDER BY r.created_at DESC"
         );
         let query = sqlx::query(&sql);
         let query = if kind == DatabaseKind::Sqlite {
-            query.bind(cutoff)
+            query
+                .bind(cutoff_floor(cutoff_at - Duration::hours(24)))
+                .bind(cutoff)
         } else {
-            query.bind(cutoff_at.timestamp_millis())
+            query
+                .bind(cutoff_floor(cutoff_at - Duration::hours(24)))
+                .bind(cutoff_at.timestamp_millis())
         };
         let rows = query
             .fetch_all(&self.pool)
@@ -1382,6 +1405,26 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        // One grouped scan of the window for every key: a per-key query each
+        // scanned the window once more and took a minute per key on a large
+        // gateway.
+        let usage_sql = format!(
+            "SELECT client_key_id, COUNT(*) requests, {successful} successful, {tokens} tokens, {cost_micros} cost_micros FROM requests WHERE status NOT IN ('pending', 'routing'){filters} GROUP BY client_key_id",
+            successful = sum("CASE WHEN status = 'success' THEN 1 ELSE 0 END"),
+            tokens = sum("input_tokens + output_tokens"),
+            cost_micros = sum("cost_micros"),
+        );
+        let usage = bind_strings(sqlx::query(&usage_sql), &binds)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let usage: std::collections::HashMap<i64, &sqlx::any::AnyRow> = usage
+            .iter()
+            .filter_map(|row| {
+                row.get::<Option<i64>, _>("client_key_id")
+                    .map(|id| (id, row))
+            })
+            .collect();
         let token_limit_sql = format!(
             "SELECT {} FROM quota_usage WHERE client_key_id = ?",
             int_sum(kind, "tokens")
@@ -1392,20 +1435,8 @@ impl Store {
         );
         let mut keys = Vec::new();
         for id in ids {
-            let usage_sql = format!(
-                "SELECT COUNT(*) requests, {successful} successful, {tokens} tokens, {cost_micros} cost_micros FROM requests WHERE status NOT IN ('pending', 'routing') AND client_key_id = ?{filters}",
-                successful = sum("CASE WHEN status = 'success' THEN 1 ELSE 0 END"),
-                tokens = sum("input_tokens + output_tokens"),
-                cost_micros = sum("cost_micros"),
-            );
-            let mut usage = sqlx::query(&usage_sql).bind(id);
-            for value in &binds {
-                usage = usage.bind(value);
-            }
-            let usage = usage
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
+            // A key without a row in the window reports zeros.
+            let row = usage.get(&id).copied();
             let token_limit_used: i64 = sqlx::query_scalar(&token_limit_sql)
                 .bind(id)
                 .fetch_one(&self.pool)
@@ -1427,10 +1458,10 @@ impl Store {
             .map_err(|e| e.to_string())?;
             keys.push(serde_json::json!({
                 "key_id": id,
-                "requests": usage.get::<i64, _>("requests"),
-                "successful": usage.get::<i64, _>("successful"),
-                "tokens": usage.get::<i64, _>("tokens"),
-                "cost_micros": usage.get::<i64, _>("cost_micros"),
+                "requests": row.map(|row| row.get::<i64, _>("requests")).unwrap_or(0),
+                "successful": row.map(|row| row.get::<i64, _>("successful")).unwrap_or(0),
+                "tokens": row.map(|row| row.get::<i64, _>("tokens")).unwrap_or(0),
+                "cost_micros": row.map(|row| row.get::<i64, _>("cost_micros")).unwrap_or(0),
                 "token_limit_used": token_limit_used,
                 "amount_used_today_micros": amount_used_today_micros,
                 "rpm_used": minute.as_ref().map(|row| row.get::<i64, _>("requests")).unwrap_or(0),
@@ -1438,5 +1469,468 @@ impl Store {
             }));
         }
         Ok(keys)
+    }
+
+    /// The hourly rollup's rows of one dimension over a window, summed over
+    /// its buckets and ordered by group — the order a SQL `GROUP BY` yields.
+    fn fold_rows(rows: &[rollup::RollupRow], dimension: &'static str) -> Vec<rollup::RollupRow> {
+        let mut folded: Vec<rollup::RollupRow> = Vec::new();
+        for row in rows.iter().filter(|row| row.dimension == dimension) {
+            match folded.iter_mut().find(|held| held.group == row.group) {
+                Some(held) => held.add(row),
+                None => {
+                    let mut held = row.clone();
+                    held.time = None;
+                    folded.push(held)
+                }
+            }
+        }
+        folded
+    }
+
+    fn totals_json(rows: Vec<rollup::RollupRow>) -> serde_json::Value {
+        let mut total = rollup::RollupRow::default();
+        for row in rows {
+            total.add(&row);
+        }
+        serde_json::json!({
+            "requests": total.requests,
+            "input_tokens": total.input_tokens,
+            "output_tokens": total.output_tokens,
+            "cost_micros": total.cost_micros,
+            "successful": total.successful,
+            "failed": total.failed,
+            "cancelled": total.cancelled,
+            "in_flight": total.in_flight,
+            "latency_ms": total.latency_ms(),
+            "successful_latency_ms": total.successful_latency_ms(),
+            "priced_requests": total.priced,
+            "unpriced_requests": total.unpriced,
+        })
+    }
+
+    /// `analytics_for_sections` over the hourly rollup (`rollup.rs`). Every
+    /// section is the sum of the rollup's exact addends, so the response is
+    /// the one the raw aggregate returns.
+    async fn analytics_from_rollup(
+        &self,
+        window: &PeriodWindow,
+        sections: &AnalyticsSections,
+    ) -> Result<serde_json::Value, String> {
+        let mut dimensions: Vec<&'static str> = Vec::new();
+        if sections.totals || sections.series {
+            dimensions.push(rollup::TOTAL);
+        }
+        if sections.by_model {
+            dimensions.push(rollup::MODEL);
+        }
+        if sections.by_provider || sections.by_provider_series {
+            dimensions.push(rollup::PROVIDER);
+        }
+        if sections.by_route {
+            dimensions.push(rollup::ROUTE);
+        }
+        let bucket = if sections.series || sections.by_provider_series {
+            rollup::Bucket::of(window.bucket_seconds)
+        } else {
+            rollup::Bucket::None
+        };
+        let rows = if dimensions.is_empty() {
+            Vec::new()
+        } else {
+            self.rollup_window(
+                &dimensions,
+                window.from.as_deref(),
+                window.to.as_deref(),
+                bucket,
+            )
+            .await?
+        };
+        let mut response = serde_json::Map::new();
+        if sections.totals {
+            let totals = Self::totals_json(Self::fold_rows(&rows, rollup::TOTAL));
+            response.extend(totals.as_object().cloned().unwrap_or_default());
+        }
+        if sections.previous_totals {
+            let previous = match &window.previous {
+                Some((from, to)) => {
+                    let rows = self
+                        .rollup_window(&[rollup::TOTAL], Some(from), Some(to), rollup::Bucket::None)
+                        .await?;
+                    Self::totals_json(rows)
+                }
+                None => serde_json::Value::Null,
+            };
+            response.insert("previous_totals".to_string(), previous);
+        }
+        if sections.series {
+            let mut points: Vec<&rollup::RollupRow> = rows
+                .iter()
+                .filter(|row| row.dimension == rollup::TOTAL && row.time.is_some())
+                .collect();
+            points.sort_by(|a, b| a.time.cmp(&b.time));
+            let series = points
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "time": row.time,
+                        "requests": row.requests,
+                        "successful": row.successful,
+                        "cost_micros": row.cost_micros,
+                        "tokens": row.input_tokens + row.output_tokens,
+                        "latency_ms": row.latency_ms(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            response.insert("series".to_string(), serde_json::json!(series));
+        }
+        if sections.by_model {
+            let mut models = Self::fold_rows(&rows, rollup::MODEL);
+            models.sort_by_key(|row| std::cmp::Reverse(row.requests));
+            let by_model = models
+                .iter()
+                .map(|row| serde_json::json!({"model": row.group, "requests": row.requests}))
+                .collect::<Vec<_>>();
+            response.insert("by_model".to_string(), serde_json::json!(by_model));
+        }
+        if sections.by_provider {
+            let by_provider = Self::fold_rows(&rows, rollup::PROVIDER)
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "provider_id": row.group.parse::<i64>().ok(),
+                        "attempts": row.attempts,
+                        "requests": row.attempt_requests,
+                        "successful_requests": row.attempt_success_requests,
+                        "successful_attempts": row.successful_attempts,
+                        "latency_ms": if row.attempts > 0 {
+                            row.attempt_latency_sum as f64 / row.attempts as f64
+                        } else {
+                            0.0
+                        },
+                    })
+                })
+                .collect::<Vec<_>>();
+            response.insert("by_provider".to_string(), serde_json::json!(by_provider));
+        }
+        if sections.by_provider_series {
+            let mut points: Vec<&rollup::RollupRow> = rows
+                .iter()
+                .filter(|row| row.dimension == rollup::PROVIDER && row.time.is_some())
+                .collect();
+            points.sort_by(|a, b| a.time.cmp(&b.time).then_with(|| a.group.cmp(&b.group)));
+            let by_provider_series = points
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "time": row.time,
+                        "provider_id": row.group.parse::<i64>().ok(),
+                        "attempts": row.attempts,
+                        "successful_attempts": row.successful_attempts,
+                    })
+                })
+                .collect::<Vec<_>>();
+            response.insert(
+                "by_provider_series".to_string(),
+                serde_json::json!(by_provider_series),
+            );
+        }
+        if sections.by_route {
+            let mut routes = Self::fold_rows(&rows, rollup::ROUTE);
+            routes.sort_by_key(|row| std::cmp::Reverse(row.requests));
+            let by_route = routes
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "route": row.group,
+                        "requests": row.requests,
+                        "successful": row.successful,
+                        "tokens": row.input_tokens + row.output_tokens,
+                        "latency_ms": row.latency_ms(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            response.insert("by_route".to_string(), serde_json::json!(by_route));
+        }
+        if sections.coverage {
+            let coverage = sqlx::query(
+                "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
+            )
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let first_request_at = coverage.get::<Option<String>, _>("first_request_at");
+            response.insert(
+                "coverage".to_string(),
+                serde_json::json!({
+                    "has_usage": first_request_at.is_some(),
+                    "first_request_at": first_request_at,
+                    "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
+                }),
+            );
+        }
+        response.insert("window".to_string(), window_json(window));
+        Ok(serde_json::Value::Object(response))
+    }
+
+    /// Display names of the ids a dimension groups by.
+    async fn group_labels(&self, table: &str) -> std::collections::HashMap<i64, String> {
+        let rows = sqlx::query(&format!("SELECT id, name FROM {table}"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+            .unwrap_or_default();
+        rows.iter()
+            .filter_map(|row| {
+                row.get::<Option<i64>, _>("id")
+                    .map(|id| (id, row.get::<String, _>("name")))
+            })
+            .collect()
+    }
+
+    /// `usage_for` over the hourly rollup (`rollup.rs`) for the dimensions it
+    /// carries; the client (User-Agent) dimension and key-scoped reads keep
+    /// the raw aggregate.
+    async fn usage_from_rollup(
+        &self,
+        window: &PeriodWindow,
+        period: &str,
+        group_by: &str,
+    ) -> Result<serde_json::Value, String> {
+        let dimension = rollup::dimension(group_by).expect("checked by the caller");
+        let rows = self
+            .rollup_window(
+                &[dimension],
+                window.from.as_deref(),
+                window.to.as_deref(),
+                rollup::Bucket::None,
+            )
+            .await?;
+        let (label, deleted, labels) = match group_by {
+            "key" => (
+                "key",
+                "(deleted key)",
+                self.group_labels("client_keys").await,
+            ),
+            "provider" => (
+                "provider",
+                "(deleted provider)",
+                self.group_labels("providers").await,
+            ),
+            _ => (group_by, "", std::collections::HashMap::new()),
+        };
+        let mut groups: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| {
+                let id: Option<i64> = row.group.parse().ok();
+                let mut entry = serde_json::json!({
+                    "requests": row.requests,
+                    "successful": row.successful,
+                    "input_tokens": row.input_tokens,
+                    "output_tokens": row.output_tokens,
+                    "cached_tokens": row.cached_tokens,
+                    "reasoning_tokens": row.reasoning_tokens,
+                    "cost_micros": row.cost_micros,
+                    "avg_first_byte_ms": row.avg_first_byte_ms(),
+                    "last_active": row.last_active,
+                });
+                match group_by {
+                    "key" | "provider" => {
+                        entry[label] = serde_json::json!(
+                            id.and_then(|id| labels.get(&id).map(String::as_str))
+                                .unwrap_or(deleted)
+                        )
+                    }
+                    _ => entry[label] = serde_json::json!(row.group),
+                }
+                match group_by {
+                    "key" => entry["client_key_id"] = serde_json::json!(id),
+                    "provider" => entry["provider_id"] = serde_json::json!(id),
+                    _ => {}
+                }
+                entry
+            })
+            .collect();
+        if group_by == "key" {
+            // Billing cross-detail: each key row carries its called-model
+            // breakdown (the client-requested name, same convention as
+            // `group_by=model`), so the receipt needs one request, not two
+            // flat lists. Cancelled requests stay excluded, like the row.
+            // Rows that store their requested model (every row since
+            // `set_request_model`) group by it directly from the covering
+            // index; only legacy rows with an empty model resolve the serving
+            // attempt, so that per-row lookup never runs over a whole window.
+            let kind = self.pool.kind();
+            let (mut predicates, binds) = window_predicates(window, "r.created_at");
+            predicates.insert(0, "r.status != 'cancelled'".to_string());
+            predicates.insert(1, NOT_IN_FLIGHT.to_string());
+            let measures = format!(
+                "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros",
+                input_tokens = int_sum(kind, "r.input_tokens"),
+                output_tokens = int_sum(kind, "r.output_tokens"),
+                cost_micros = int_sum(kind, "r.cost_micros"),
+            );
+            let stored_models = format!(
+                "SELECT r.client_key_id, r.model AS resolved_model, {measures} FROM requests r WHERE {} AND r.model != '' GROUP BY r.client_key_id, r.model",
+                predicates.join(" AND ")
+            );
+            predicates.insert(2, "r.model = ''".to_string());
+            predicates.push(format!("COALESCE({SERVED_MODEL}, '') != ''"));
+            let legacy_models = format!(
+                "SELECT r.client_key_id, COALESCE({SERVED_MODEL}, '') AS resolved_model, {measures} FROM requests r WHERE {} GROUP BY r.client_key_id, resolved_model",
+                predicates.join(" AND ")
+            );
+            let mut nested = bind_strings(sqlx::query(&stored_models), &binds)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            nested.extend(
+                bind_strings(sqlx::query(&legacy_models), &binds)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
+            let mut by_key: std::collections::HashMap<Option<i64>, Vec<serde_json::Value>> =
+                std::collections::HashMap::new();
+            for row in &nested {
+                by_key
+                    .entry(row.get::<Option<i64>, _>("client_key_id"))
+                    .or_default()
+                    .push(serde_json::json!({
+                        "model": row.get::<String, _>("resolved_model"),
+                        "requests": row.get::<i64, _>("requests"),
+                        "input_tokens": row.get::<i64, _>("input_tokens"),
+                        "output_tokens": row.get::<i64, _>("output_tokens"),
+                        "cost_micros": row.get::<i64, _>("cost_micros"),
+                    }));
+            }
+            // `ORDER BY requests DESC, resolved_model`, as the raw aggregate lists them.
+            for models in by_key.values_mut() {
+                models.sort_by(|a, b| {
+                    b["requests"]
+                        .as_i64()
+                        .cmp(&a["requests"].as_i64())
+                        .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+                });
+            }
+            for entry in &mut groups {
+                let id = entry["client_key_id"].as_i64();
+                entry["models"] = serde_json::json!(by_key.remove(&id).unwrap_or_default());
+            }
+        }
+        groups.sort_by(|a, b| {
+            b["requests"]
+                .as_i64()
+                .cmp(&a["requests"].as_i64())
+                .then_with(|| {
+                    a[label]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(b[label].as_str().unwrap_or_default())
+                })
+        });
+        let mut total = rollup::RollupRow::default();
+        for row in &rows {
+            total.add(row);
+        }
+        Ok(serde_json::json!({
+            "period": period,
+            "group_by": group_by,
+            "window": window_json(window),
+            "totals": {
+                "requests": total.requests,
+                "successful": total.successful,
+                "input_tokens": total.input_tokens,
+                "output_tokens": total.output_tokens,
+                "cached_tokens": total.cached_tokens,
+                "reasoning_tokens": total.reasoning_tokens,
+                "cost_micros": total.cost_micros,
+                "avg_first_byte_ms": total.avg_first_byte_ms(),
+                "last_active": total.last_active,
+            },
+            "groups": groups,
+        }))
+    }
+
+    /// `usage_series` over the hourly rollup (`rollup.rs`); same dispatch as
+    /// `usage_from_rollup`.
+    async fn usage_series_from_rollup(
+        &self,
+        window: &PeriodWindow,
+        period: &str,
+        group_by: &str,
+    ) -> Result<serde_json::Value, String> {
+        let dimension = rollup::dimension(group_by).expect("checked by the caller");
+        let rows = self
+            .rollup_window(
+                &[dimension],
+                window.from.as_deref(),
+                window.to.as_deref(),
+                rollup::Bucket::of(window.bucket_seconds),
+            )
+            .await?;
+        let (label, deleted, labels) = match group_by {
+            "key" => (
+                "key",
+                "(deleted key)",
+                self.group_labels("client_keys").await,
+            ),
+            "provider" => (
+                "provider",
+                "(deleted provider)",
+                self.group_labels("providers").await,
+            ),
+            _ => (group_by, "", std::collections::HashMap::new()),
+        };
+        let mut series: Vec<serde_json::Value> = rows
+            .iter()
+            .filter_map(|row| {
+                let time = row.time.clone()?;
+                let id: Option<i64> = row.group.parse().ok();
+                let mut entry = serde_json::json!({
+                    "time": time,
+                    "requests": row.requests,
+                    "input_tokens": row.input_tokens,
+                    "output_tokens": row.output_tokens,
+                    "cached_tokens": row.cached_tokens,
+                    "reasoning_tokens": row.reasoning_tokens,
+                    "cost_micros": row.cost_micros,
+                });
+                match group_by {
+                    "key" | "provider" => {
+                        entry[label] = serde_json::json!(
+                            id.and_then(|id| labels.get(&id).map(String::as_str))
+                                .unwrap_or(deleted)
+                        )
+                    }
+                    _ => entry[label] = serde_json::json!(row.group),
+                }
+                match group_by {
+                    "key" => entry["client_key_id"] = serde_json::json!(id),
+                    "provider" => entry["provider_id"] = serde_json::json!(id),
+                    _ => {}
+                }
+                Some(entry)
+            })
+            .collect();
+        series.sort_by(|a, b| {
+            a["time"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["time"].as_str().unwrap_or_default())
+                .then_with(|| b["requests"].as_i64().cmp(&a["requests"].as_i64()))
+                .then_with(|| {
+                    a[label]
+                        .as_str()
+                        .unwrap_or_default()
+                        .cmp(b[label].as_str().unwrap_or_default())
+                })
+        });
+        Ok(serde_json::json!({
+            "period": period,
+            "group_by": group_by,
+            "window": window_json(window),
+            "series": series,
+        }))
     }
 }

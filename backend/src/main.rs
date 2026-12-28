@@ -369,6 +369,10 @@ fn start_background(state: &AppState) {
             tokio::time::sleep(Duration::from_secs(3600)).await;
         }
     });
+    // Aggregates the usage rollup's history and the hours the reads do not
+    // maintain themselves, in short background writes.
+    let store = state.store.clone();
+    tokio::spawn(async move { store.maintain_usage_rollup().await });
     let state = state.clone();
     sepia_gateway::tunnel::spawn_sweep(
         state.tunnels.clone(),

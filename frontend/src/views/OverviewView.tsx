@@ -9,6 +9,7 @@ import { useLiveRead } from '../use-live-read'
 import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { api, type ApiActivityResponse, type ApiOverviewAnalytics } from '../api'
+import { readCache } from '../read-cache.ts'
 import { CopyButton } from '../components/Provider'
 import { SectionHeading, StatusDot } from '../components/UI'
 import { Dropdown, type DropdownOption } from '../components/Dropdown'
@@ -152,6 +153,8 @@ export function OverviewView({
   const [reloadTick, setReloadTick] = useState(0)
   const sequence = useRef(0)
   const readWindow = useRef<string | null>(null)
+  // The batch whose network answers were applied last; a cached answer of the same batch arrives too late to replace them.
+  const fresh = useRef(0)
   // The reload tick and lens the previous effect run saw: a run that changed
   // neither was triggered by a workspace event, not by the operator.
   const lastDirect = useRef({ reloadTick: -1, dimension: '' })
@@ -202,37 +205,34 @@ export function OverviewView({
       const scope = keyFilter === null ? '' : `&key_id=${keyFilter}`
       const query = `${periodQuery(period, range)}${scope}`
       const readActivity = Date.now() - activityAt.current > ACTIVITY_TTL_MS
-      void Promise.allSettled([
-        api<ApiOverviewAnalytics>(`/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`),
-        api<UsageResponse>(`/api/v1/usage?${query}&group_by=key`),
-        api<UsageSeriesResponse>(`/api/v1/usage/series?${query}&group_by=key`),
-        api<UsageResponse>(`/api/v1/usage?${query}&group_by=model`),
-        api<UsageSeriesResponse>(`/api/v1/usage/series?${query}&group_by=${dimension}`),
+      const urls = [
+        `/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`,
+        `/api/v1/usage?${query}&group_by=key`,
+        `/api/v1/usage/series?${query}&group_by=key`,
+        `/api/v1/usage?${query}&group_by=model`,
+        `/api/v1/usage/series?${query}&group_by=${dimension}`,
         // The active lens's ranking; the call-model ranking above always loads for the receipt.
-        dimension === 'model' ? Promise.resolve(null) : api<UsageResponse>(`/api/v1/usage?${query}&group_by=${dimension}`),
+        dimension === 'model' ? null : `/api/v1/usage?${query}&group_by=${dimension}`,
         // The activity grid is a gateway-wide year calendar, never key- or period-scoped.
-        readActivity ? api<ApiActivityResponse>('/api/v1/analytics/activity') : Promise.resolve(null),
-      ] as const).then((results) => {
-        inFlight.current = Math.max(0, inFlight.current - 1)
-        if (rerun.current && inFlight.current === 0) {
-          rerun.current = false
-          window.clearTimeout(trailingTimer.current)
-          trailingTimer.current = window.setTimeout(
-            () => reload(),
-            Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
-          )
-        }
+        readActivity ? '/api/v1/analytics/activity' : null,
+      ]
+      // Answers served earlier (in this tab, or persisted for the aggregate
+      // reads) fill the board at once; the network answers then replace them.
+      // A cached answer never lands after the fresh answer of the same batch.
+      const apply = (results: PromiseSettledResult<unknown>[], fromCache: boolean) => {
         // A read for a window that was left, or superseded by a newer read, is dropped.
         if (current !== sequence.current || readWindow.current !== windowKey) return
-        const value = <Value,>(result: PromiseSettledResult<Value>): Value | null =>
-          result.status === 'fulfilled' ? result.value : null
-        const statsRead = value(results[0])
-        const usageRead = value(results[1])
-        const keySeriesRead = value(results[2])
-        const modelRanking = value(results[3])
-        const lensTrend = value(results[4])
-        const lensRanking = dimension === 'model' ? modelRanking : value(results[5])
-        const activityRead = value(results[6])
+        if (fromCache && fresh.current === current) return
+        if (!fromCache) fresh.current = current
+        const value = <Value,>(result: PromiseSettledResult<unknown>): Value | null =>
+          result.status === 'fulfilled' ? (result.value as Value) : null
+        const statsRead = value<ApiOverviewAnalytics>(results[0])
+        const usageRead = value<UsageResponse>(results[1])
+        const keySeriesRead = value<UsageSeriesResponse>(results[2])
+        const modelRanking = value<UsageResponse>(results[3])
+        const lensTrend = value<UsageSeriesResponse>(results[4])
+        const lensRanking = dimension === 'model' ? modelRanking : value<UsageResponse>(results[5])
+        const activityRead = value<ApiActivityResponse>(results[6])
         // A failed refresh keeps the last good figures on screen; only a first read that fails has nothing to show.
         if (statsRead) setStats(statsRead)
         if (usageRead) setUsage(usageRead)
@@ -243,18 +243,43 @@ export function OverviewView({
         if (readActivity) {
           if (activityRead) {
             setActivity(activityRead.series.map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
-            activityAt.current = Date.now()
+            // Only a fresh answer keeps the grid from being re-read for a while.
+            if (!fromCache) activityAt.current = Date.now()
             setActivityFailed(false)
-          } else {
+          } else if (!fromCache) {
             setActivityFailed(true)
           }
         }
-        setFailures({
-          stats: !statsRead,
-          usage: !usageRead || !keySeriesRead,
-          ranking: !lensRanking || !lensTrend,
-          dimension,
+        if (!fromCache) {
+          setFailures({
+            stats: !statsRead,
+            usage: !usageRead || !keySeriesRead,
+            ranking: !lensRanking || !lensTrend,
+            dimension,
+          })
+        }
+      }
+      void Promise.all(urls.map((url) => (url ? readCache.get(url) : Promise.resolve(undefined)))).then((cached) => {
+        apply(
+          cached.map((entry) => (entry ? { status: 'fulfilled', value: entry.value } : { status: 'rejected', reason: new Error('not cached') })),
+          true,
+        )
+      })
+      void Promise.allSettled(urls.map((url) => (url ? api(url) : Promise.resolve(null)))).then((results) => {
+        inFlight.current = Math.max(0, inFlight.current - 1)
+        if (rerun.current && inFlight.current === 0) {
+          rerun.current = false
+          window.clearTimeout(trailingTimer.current)
+          trailingTimer.current = window.setTimeout(
+            () => reload(),
+            Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
+          )
+        }
+        urls.forEach((url, index) => {
+          const result = results[index]
+          if (url && result.status === 'fulfilled') readCache.remember(url, result.value, true)
         })
+        apply(results, false)
       })
     }, delay)
     return () => window.clearTimeout(timer)

@@ -321,6 +321,9 @@ pub struct PluginRecord {
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: crate::database::DatabasePool,
+    /// Serializes usage-rollup maintenance (`rollup.rs`); shared by every
+    /// clone so one pass runs at a time.
+    pub(crate) rollup_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 impl Store {
     pub async fn acquire_instance_lock(
@@ -404,7 +407,10 @@ impl Store {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            rollup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
     pub async fn verify_keystore(&self, keys: &KeyStore) -> Result<(), String> {
         let marker = sqlx::query("SELECT nonce, ciphertext FROM keystore_metadata WHERE id = 1")

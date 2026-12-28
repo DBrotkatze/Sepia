@@ -411,10 +411,12 @@ impl Store {
                     .map_err(|e| e.to_string())?
                     .rows_affected();
             if affected < 100 {
-                return Ok(());
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+        // The usage rollup was built from the rows that are gone.
+        self.reset_usage_rollup().await
     }
 }
 

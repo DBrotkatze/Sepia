@@ -504,6 +504,9 @@ pub async fn replace_from_snapshot(
             .execute(&mut transaction)
             .await
             .map_err(|error| format!("cannot write the keystore marker: {error}"))?;
+        // The usage rollup was built from the rows the restore replaced; the
+        // next reads rebuild it from the restored requests.
+        crate::rollup::clear_usage_rollup(&mut transaction).await?;
         if kind == DatabaseKind::Postgres {
             reset_identity_sequences(&mut transaction).await?;
         }

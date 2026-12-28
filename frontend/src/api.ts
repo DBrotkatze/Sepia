@@ -1,4 +1,5 @@
 import { splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from './key-policy.ts'
+import { readCache } from './read-cache.ts'
 import { requestPrivacy } from './privacy.ts'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
 import type { AttemptRecord, Plugin, ProtocolType, Provider, ProviderModelSyncStatus, RequestRecord, RouteRule } from './workspace'
@@ -85,6 +86,18 @@ export function apiClient(fetcher: typeof fetch = fetch) {
   }
 }
 export const api = apiClient()
+
+/**
+ * A GET through the read cache: the answer served before (if any) reaches
+ * `onCached` at once, then the fresh answer is returned and remembered.
+ */
+export async function cachedApi<Value>(url: string, onCached?: (value: Value) => void): Promise<Value> {
+  const cached = await readCache.get<Value>(url)
+  if (cached) onCached?.(cached.value)
+  const fresh = await api<Value>(url)
+  readCache.remember(url, fresh, true)
+  return fresh
+}
 const color = ['#dcf1d2', '#e8cdb7', '#c5d9ef', '#c8c5ee']
 // The gateway derives this shape from the status sentence it stores; an absent
 // or unrecognized one leaves that sentence to be shown as-is.

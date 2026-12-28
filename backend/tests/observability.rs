@@ -115,7 +115,7 @@ async fn store_uses_wal_and_observability_indexes() {
         .get(0);
     assert_eq!(journal, "wal");
     let indexes: Vec<String> = sqlx::query(
-        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('attempts_request', 'requests_created')",
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('attempts_request', 'requests_window')",
     )
     .fetch_all(&pool)
     .await

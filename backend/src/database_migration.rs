@@ -80,6 +80,12 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "mcp_audit",
 ];
 
+/// Tables derived from the request rows (`rollup.rs`). They are rebuilt from
+/// the imported data and are never imported, like the SQLite bookkeeping.
+pub(crate) const DERIVED_TABLES: &[&str] =
+    &["usage_hourly", "usage_hourly_dirty", "usage_rollup_meta"];
+
+/// Tables an older source database may predate. A destination always has them
 /// Tables an older source database may predate. A destination always has them
 /// after its own migrations, so a source without the table imports zero rows.
 pub(crate) const OPTIONAL_TABLES: &[&str] = &[
@@ -377,6 +383,7 @@ async fn validate_schema(
         if table.starts_with("sqlite_")
             || table == "_sqlx_migrations"
             || table == "sepia_write_lock"
+            || DERIVED_TABLES.contains(&table.as_str())
         {
             continue;
         }

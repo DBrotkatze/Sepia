@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
-import { api, keyCreateInput, keyEditDraft, keyInput } from '../api'
+import { api, cachedApi, keyCreateInput, keyEditDraft, keyInput } from '../api'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
 import { LiveRefreshCoalescer } from '../live-refresh'
@@ -38,8 +38,7 @@ export function KeysView() {
   const [quotaFailed, setQuotaFailed] = useState(false)
 
   const loadUsage = useCallback(async () => {
-    try {
-      const response = await api<UsageResponse>('/api/v1/usage?period=24%20hours&group_by=key')
+    const apply = (response: UsageResponse) => {
       const next: Record<number, KeyUsage> = {}
       for (const group of response.groups) {
         if (group.client_key_id === null || group.client_key_id === undefined) continue
@@ -51,6 +50,10 @@ export function KeysView() {
       }
       setUsage(next)
       setUsageFailed(false)
+    }
+    try {
+      // The answer served before shows at once; the fresh one replaces it.
+      apply(await cachedApi<UsageResponse>('/api/v1/usage?period=24%20hours&group_by=key', apply))
     } catch {
       // Traffic is supplementary: a failure must not hide the key list.
       setUsageFailed(true)
@@ -61,12 +64,14 @@ export function KeysView() {
   // the current UTC minute), so this load is separate from the 24h traffic one;
   // a failure only blanks the quota columns.
   const loadQuota = useCallback(async () => {
-    try {
-      const response = await api<KeyUsageResponse>('/api/v1/keys/usage?period=30%20days')
+    const apply = (response: KeyUsageResponse) => {
       const next: Record<number, KeyUsageRow> = {}
       for (const row of response.keys) next[row.key_id] = row
       setQuota(next)
       setQuotaFailed(false)
+    }
+    try {
+      apply(await cachedApi<KeyUsageResponse>('/api/v1/keys/usage?period=30%20days', apply))
     } catch {
       // Counters are supplementary too: drop them so the columns fall back to
       // the configured limits / em dashes instead of showing stale numbers.

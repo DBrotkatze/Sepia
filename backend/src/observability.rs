@@ -529,7 +529,8 @@ impl Store {
         if days == 0 {
             return Ok(0);
         }
-        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+        let cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
+        let cutoff = cutoff_time.to_rfc3339();
         let mut deleted = 0;
         loop {
             let affected = sqlx::query(
@@ -542,10 +543,14 @@ impl Store {
             .rows_affected();
             deleted += affected;
             if affected < 100 {
-                return Ok(deleted);
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
+        // The usage rollup forgets the hours whose rows are gone and
+        // re-aggregates the hour the cutoff falls in.
+        self.prune_usage_rollup(cutoff_time).await?;
+        Ok(deleted)
     }
     pub async fn record_mcp_call(&self, call: McpCall<'_>) -> Result<(), String> {
         sqlx::query("INSERT INTO mcp_audit (client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")

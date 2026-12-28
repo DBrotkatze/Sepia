@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpDown, Calendar, Layers, RefreshCw } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
-import { api } from '../api'
+import { cachedApi } from '../api'
 import { analyticsPeriodLabelKey, analyticsPeriods } from '../analytics'
 import type { TranslationKey } from '../i18n'
 import {
@@ -62,8 +62,13 @@ export function RankingView() {
     const current = ++sequence.current
     setState('loading')
     try {
-      const result = await api<UsageResponse>(
+      const result = await cachedApi<UsageResponse>(
         `/api/v1/usage?period=${encodeURIComponent(period)}&group_by=${dimension}`,
+        (cached) => {
+          if (current !== sequence.current) return
+          setData(cached)
+          setState('ready')
+        },
       )
       if (current !== sequence.current) return
       setData(result)

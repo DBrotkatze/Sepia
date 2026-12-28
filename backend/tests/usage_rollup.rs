@@ -1,0 +1,715 @@
+//! The hourly usage rollup (`backend/src/rollup.rs`): windowed aggregates are
+//! read from the rollup, a closed hour that still held an in-flight request is
+//! re-aggregated once that request finishes, and retention or a cleared
+//! history is reflected by the next read.
+use sepia_gateway::{
+    KeyStore, NewProvider, ProviderProtocol, Store, UpsertClientKey,
+    server::{AppState, app},
+};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+/// The SQLite file behind the gateway, opened with a second pool so the test
+/// can write request rows the gateway's own API never writes (backdated,
+/// still in flight inside an already closed hour).
+async fn sqlite_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+    let url = format!("sqlite://{}", path.display().to_string().replace('\\', "/"));
+    sqlx::SqlitePool::connect(&url).await.unwrap()
+}
+
+fn key_input(name: &str) -> UpsertClientKey {
+    UpsertClientKey {
+        name: name.into(),
+        models: vec!["*".into()],
+        token_limit: 0,
+        max_amount_micros: 0,
+        rpm: 0,
+        tpm: 0,
+        expires_at: None,
+        secret: None,
+    }
+}
+
+async fn harness() -> (
+    String,
+    reqwest::Client,
+    Store,
+    std::path::PathBuf,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    AppState,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("usage-rollup.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = AppState {
+        store: store.clone(),
+        all_time_cache: sepia_gateway::analytics_cache::AllTimeCache::disabled(),
+        keys: KeyStore::testing(),
+        http: std::sync::Arc::new(std::sync::Mutex::new((10, reqwest::Client::new()))),
+        bootstrap_token: "test".into(),
+        data_directory: directory.path().to_path_buf(),
+        frontend_directory: "frontend/dist".into(),
+        snapshots: std::sync::Arc::new(
+            sepia_gateway::snapshot::Snapshots::load(&store)
+                .await
+                .unwrap(),
+        ),
+        ai_concurrency: Default::default(),
+        key_health: Default::default(),
+        routing_stats: sepia_gateway::strategy::RoutingStats::shared(),
+        proxies: sepia_gateway::proxy::ProxyRuntime::shared(),
+        tunnels: sepia_gateway::tunnel::shared(),
+        events: Default::default(),
+        live: Default::default(),
+        response_tasks: Default::default(),
+        secure_cookie: false,
+        trusted_proxy: false,
+        metadata_source: sepia_gateway::metadata::DEFAULT_SOURCE.into(),
+        litellm_source: String::new(),
+        openrouter_source: String::new(),
+        plugins: sepia_gateway::plugin::shared(
+            sepia_gateway::plugin::PluginRuntime::new().unwrap(),
+        ),
+        ..AppState::for_testing(store.clone()).await
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = state.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app(served).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    (
+        format!("http://{address}"),
+        reqwest::Client::new(),
+        store,
+        path,
+        server,
+        state,
+    )
+}
+
+async fn bootstrap_and_login(client: &reqwest::Client, base: &str) -> String {
+    let response = client
+        .post(format!("{base}/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"admin-password","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = client
+        .post(format!("{base}/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"admin-password"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// A request row written directly with an arbitrary `created_at`, so the
+/// test can place rows in hours that are already closed.
+async fn backdated(
+    pool: &sqlx::SqlitePool,
+    id: &str,
+    key: i64,
+    status: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, created_at, route, priced) VALUES (?, ?, 'openai', 'm', ?, 10, 5, 7, 30, ?, 'm', 1)",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(status)
+    .bind(created_at.to_rfc3339())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The serving attempt's upstream model, as `SERVED_MODEL` resolves it.
+async fn served_model(pool: &sqlx::SqlitePool, id: &str) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT model FROM attempts WHERE request_id = ? AND status IN ('success', 'streaming') ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+async fn analytics(client: &reqwest::Client, base: &str, cookie: &str) -> Value {
+    client
+        .get(format!("{base}/api/v1/analytics?period=all"))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn closed_hours_follow_the_requests_that_were_still_in_flight_inside_them() {
+    let (base, client, store, path, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let key = store.create_client_key(key_input("rollup")).await.unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "rollup-provider".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".into(),
+                models: vec!["m".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    // A finished request two hours back (a closed hour) and one that is still
+    // in flight there.
+    let pool = sqlite_pool(&path).await;
+    let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
+    backdated(&pool, "finished", key.id, "success", two_hours_ago).await;
+    sqlx::query("INSERT INTO attempts (request_id, provider_id, model, status, latency_ms, created_at) VALUES ('finished', ?, 'm', 'success', 30, ?)")
+        .bind(provider.id)
+        .bind(two_hours_ago.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    backdated(&pool, "inflight", key.id, "pending", two_hours_ago).await;
+    // The background pass rolls the closed hours the read left to it; the
+    // one holding the in-flight request is remembered for re-aggregation.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+
+    let first = analytics(&client, &base, &cookie).await;
+    assert_eq!(first["requests"], 2, "{first}");
+    assert_eq!(first["in_flight"], 1);
+    assert_eq!(first["successful"], 1);
+    assert_eq!(first["series"][0]["requests"], 2);
+    assert_eq!(first["by_provider"][0]["attempts"], 1);
+
+    // The in-flight request finishes an hour later: the closed hour it lives
+    // in is re-aggregated by the next read.
+    sqlx::query("UPDATE requests SET status = 'success' WHERE id = 'inflight'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let dirty: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly_dirty")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dirty, 1,
+        "the hour with the in-flight request is remembered"
+    );
+    let second = analytics(&client, &base, &cookie).await;
+    assert_eq!(second["in_flight"], 0, "{second}");
+    assert_eq!(second["successful"], 2);
+    assert_eq!(second["requests"], 2);
+    let usage = client
+        .get(format!(
+            "{base}/api/v1/usage?period=24%20hours&group_by=key"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], 2, "{usage}");
+    assert_eq!(usage["groups"][0]["successful"], 2);
+}
+
+#[tokio::test]
+async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
+    use sqlx::Row;
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    let (base, client, store, path, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let mut keys = Vec::new();
+    for name in ["k-one", "k-two", "k-three"] {
+        keys.push(store.create_client_key(key_input(name)).await.unwrap().id);
+    }
+    let mut providers = Vec::new();
+    for name in ["p-one", "p-two"] {
+        providers.push(
+            store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: "http://127.0.0.1:9/v1".into(),
+                        models: vec!["m0".into(), "m1".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "upstream-secret",
+                    &[],
+                    &KeyStore::testing(),
+                )
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let pool = sqlite_pool(&path).await;
+    let yesterday = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        - chrono::Duration::days(2);
+    let from = (yesterday - chrono::Duration::hours(3))
+        .format("%Y-%m-%dT%H:%M:%S+00:00")
+        .to_string();
+    // Ends inside the current day: the window has partial hours/days at both
+    // ends and whole days in the middle.
+    let to_time = chrono::Utc::now() - chrono::Duration::hours(1);
+    let to = to_time.format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+    // Rows across three days, including legacy empty-model rows resolved by
+    // their serving attempt, failovers, cancelled rows and an in-flight row.
+    let statuses = [
+        "success",
+        "success",
+        "failed",
+        "cancelled",
+        "pending",
+        "success",
+    ];
+    let mut seq = 0usize;
+    for day in 0..3i64 {
+        for hour in [0i64, 3, 7, 12, 15, 19, 23] {
+            for _variant in 0..2usize {
+                seq += 1;
+                let created =
+                    yesterday + chrono::Duration::days(day) + chrono::Duration::hours(hour);
+                let status = statuses[seq % statuses.len()];
+                let key = keys[seq % keys.len()];
+                let legacy = seq.is_multiple_of(7);
+                let model = ["m0", "m1", "m2"][seq % 3];
+                let id = format!("r-{seq}");
+                sqlx::query(
+                    "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, created_at, route, priced, first_byte_ms) VALUES (?, ?, 'openai', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(key)
+                .bind(if legacy { "" } else { model })
+                .bind(status)
+                .bind(100 + seq as i64)
+                .bind(10 + seq as i64)
+                .bind(500 + (seq as i64 * 13))
+                .bind(50 + seq as i64)
+                .bind(created.to_rfc3339())
+                .bind(if seq.is_multiple_of(4) { "r2" } else { "r1" })
+                .bind(if seq.is_multiple_of(5) { 0i64 } else { 1i64 })
+                .bind(if status == "success" { Some(20 + seq as i64) } else { None })
+                .execute(&pool)
+                .await
+                .unwrap();
+                if status == "no_route" {
+                    continue;
+                }
+                let provider = providers[seq % providers.len()];
+                let attempt_status = if status == "success" {
+                    if seq.is_multiple_of(3) {
+                        "retry"
+                    } else {
+                        "success"
+                    }
+                } else {
+                    "failed"
+                };
+                sqlx::query(
+                    "INSERT INTO attempts (request_id, provider_id, model, status, error, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, 15, ?)",
+                )
+                .bind(&id)
+                .bind(provider)
+                .bind(model)
+                .bind(attempt_status)
+                .bind(if attempt_status == "success" { None } else { Some("upstream HTTP 500 (chat)") })
+                .bind(created.to_rfc3339())
+                .execute(&pool)
+                .await
+                .unwrap();
+                if status == "success" && attempt_status != "success" {
+                    // A failover leg on the other provider succeeds.
+                    sqlx::query(
+                        "INSERT INTO attempts (request_id, provider_id, model, status, latency_ms, created_at) VALUES (?, ?, ?, 'success', 25, ?)",
+                    )
+                    .bind(&id)
+                    .bind(providers[(seq + 1) % providers.len()])
+                    .bind(model)
+                    .bind((created + chrono::Duration::seconds(1)).to_rfc3339())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    }
+    // Roll every closed hour the way the background task does.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(rolled_rows > 0);
+
+    // Expected values, folded in Rust from the raw rows.
+    struct Raw {
+        id: String,
+        status: String,
+        model: String,
+        key: Option<i64>,
+        route: Option<String>,
+        input: i64,
+        output: i64,
+        cost: i64,
+        latency: i64,
+        priced: bool,
+        created: String,
+    }
+    let rows: Vec<Raw> = sqlx::query(
+        "SELECT id, status, model, client_key_id, route, input_tokens, output_tokens, cost_micros, latency_ms, priced, created_at FROM requests WHERE created_at >= ? AND created_at < ?",
+    )
+    .bind(&from)
+    .bind(&to)
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| Raw {
+        id: row.get("id"),
+        status: row.get("status"),
+        model: row.get("model"),
+        key: row.get("client_key_id"),
+        route: row.get("route"),
+        input: row.get("input_tokens"),
+        output: row.get("output_tokens"),
+        cost: row.get("cost_micros"),
+        latency: row.get("latency_ms"),
+        priced: row.get::<Option<i64>, _>("priced").unwrap_or(0) == 1,
+        created: row.get("created_at"),
+    })
+        .collect();
+
+    let window = format!(
+        "period=custom&from={}&to={}",
+        from.replace(':', "%3A").replace('+', "%2B"),
+        to.replace(':', "%3A").replace('+', "%2B")
+    );
+    let read = |path: String, cookie: String| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            client
+                .get(format!("{base}{path}"))
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let analytics = read(format!("/api/v1/analytics?{window}"), cookie.clone()).await;
+    assert_eq!(
+        analytics["requests"].as_i64().unwrap() as usize,
+        rows.len(),
+        "{analytics}"
+    );
+    assert_eq!(
+        analytics["successful"].as_i64().unwrap() as usize,
+        rows.iter().filter(|row| row.status == "success").count()
+    );
+    assert_eq!(
+        analytics["in_flight"].as_i64().unwrap() as usize,
+        rows.iter().filter(|row| row.status == "pending").count()
+    );
+    assert_eq!(
+        analytics["input_tokens"].as_i64().unwrap(),
+        rows.iter().map(|row| row.input).sum::<i64>()
+    );
+    assert_eq!(
+        analytics["output_tokens"].as_i64().unwrap(),
+        rows.iter().map(|row| row.output).sum::<i64>()
+    );
+    // Route section: every non-empty route, all statuses.
+    let mut routes: BTreeMap<String, i64> = BTreeMap::new();
+    for row in &rows {
+        if let Some(route) = &row.route {
+            *routes.entry(route.clone()).or_default() += 1;
+        }
+    }
+    let wire_routes: BTreeMap<String, i64> = analytics["by_route"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["route"].as_str().unwrap().to_string(),
+                entry["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(wire_routes, routes, "route counts match");
+    // Mean terminal latency: sums and counts over terminal rows.
+    let terminal: Vec<&Raw> = rows
+        .iter()
+        .filter(|row| row.status != "pending" && row.status != "routing")
+        .collect();
+    let mean_latency =
+        terminal.iter().map(|row| row.latency).sum::<i64>() as f64 / terminal.len() as f64;
+    assert!(
+        (analytics["latency_ms"].as_f64().unwrap() - mean_latency).abs() < 1e-9,
+        "latency mean {mean_latency} vs {analytics}"
+    );
+    assert_eq!(
+        analytics["cost_micros"].as_i64().unwrap(),
+        rows.iter().map(|row| row.cost).sum::<i64>()
+    );
+    assert_eq!(
+        analytics["priced_requests"].as_i64().unwrap() as usize,
+        rows.iter()
+            .filter(|row| row.status == "success" && row.priced)
+            .count()
+    );
+    // Daily series bucket counts.
+    let mut series: BTreeMap<String, i64> = BTreeMap::new();
+    for row in &rows {
+        let day = format!("{}T00:00:00Z", &row.created[..10]);
+        *series.entry(day).or_default() += 1;
+    }
+    let wire_series: Vec<(String, i64)> = analytics["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            (
+                point["time"].as_str().unwrap().to_string(),
+                point["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wire_series,
+        series.into_iter().collect::<Vec<_>>(),
+        "daily series buckets match"
+    );
+    // Model dimension (serving attempt resolves legacy rows).
+    let models = read(
+        format!("/api/v1/usage?{window}&group_by=model"),
+        cookie.clone(),
+    )
+    .await;
+    let mut expected_models: BTreeMap<String, i64> = BTreeMap::new();
+    for row in &rows {
+        if row.status != "success" {
+            continue;
+        }
+        let name = if row.model.is_empty() {
+            match served_model(&pool, &row.id).await {
+                Some(name) => name,
+                None => continue,
+            }
+        } else {
+            row.model.clone()
+        };
+        *expected_models.entry(name).or_default() += 1;
+    }
+    let mut wire_models: BTreeMap<String, i64> = BTreeMap::new();
+    for group in models["groups"].as_array().unwrap() {
+        wire_models.insert(
+            group["model"].as_str().unwrap().to_string(),
+            group["requests"].as_i64().unwrap(),
+        );
+    }
+    assert_eq!(wire_models, expected_models, "model groups match");
+    assert_eq!(
+        models["totals"]["requests"].as_i64().unwrap() as usize,
+        expected_models.values().sum::<i64>() as usize
+    );
+    let series_models = read(
+        format!("/api/v1/usage/series?{window}&group_by=model"),
+        cookie.clone(),
+    )
+    .await;
+    let mut expected_series_models: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for row in &rows {
+        if row.status != "success" {
+            continue;
+        }
+        let name = if row.model.is_empty() {
+            match served_model(&pool, &row.id).await {
+                Some(name) => name,
+                None => continue,
+            }
+        } else {
+            row.model.clone()
+        };
+        let day = format!("{}T00:00:00Z", &row.created[..10]);
+        *expected_series_models.entry((day, name)).or_default() += 1;
+    }
+    let wire_series_models: BTreeMap<(String, String), i64> = series_models["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            (
+                (
+                    point["time"].as_str().unwrap().to_string(),
+                    point["model"].as_str().unwrap().to_string(),
+                ),
+                point["requests"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wire_series_models, expected_series_models,
+        "model series match"
+    );
+
+    // Key dimension.
+    let keys_usage = read(
+        format!("/api/v1/usage?{window}&group_by=key"),
+        cookie.clone(),
+    )
+    .await;
+    let mut expected_keys: HashMap<i64, i64> = HashMap::new();
+    for row in &rows {
+        if row.status != "cancelled" && row.status != "pending" {
+            *expected_keys.entry(row.key.unwrap()).or_default() += 1;
+        }
+    }
+    for group in keys_usage["groups"].as_array().unwrap() {
+        let id = group["client_key_id"].as_i64().unwrap();
+        assert_eq!(
+            group["requests"].as_i64().unwrap(),
+            expected_keys.get(&id).copied().unwrap_or(0),
+            "key {id} requests"
+        );
+    }
+
+    // Provider attempt counts (distinct requests per provider).
+    let attempts = sqlx::query(
+        "SELECT a.provider_id, a.request_id, a.status FROM attempts a JOIN requests r ON r.id = a.request_id WHERE r.created_at >= ? AND r.created_at < ? AND r.status NOT IN ('cancelled', 'pending', 'routing')",
+    )
+    .bind(&from)
+    .bind(&to)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let mut by_provider: BTreeMap<i64, (i64, BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    for attempt in &attempts {
+        let provider: i64 = attempt.get("provider_id");
+        let entry = by_provider.entry(provider).or_default();
+        entry.0 += 1;
+        let id: String = attempt.get("request_id");
+        entry.1.insert(id.clone());
+        if attempt.get::<String, _>("status") == "success" {
+            entry.2.insert(id);
+        }
+    }
+    let by_provider_wire = analytics["by_provider"].as_array().unwrap();
+    assert_eq!(
+        by_provider_wire.len(),
+        by_provider.len(),
+        "{by_provider_wire:?}"
+    );
+    for row in by_provider_wire {
+        let provider = row["provider_id"].as_i64().unwrap();
+        let expected = &by_provider[&provider];
+        assert_eq!(row["attempts"].as_i64().unwrap(), expected.0);
+        assert_eq!(row["requests"].as_i64().unwrap(), expected.1.len() as i64);
+        assert_eq!(
+            row["successful_requests"].as_i64().unwrap(),
+            expected.2.len() as i64
+        );
+    }
+}
+
+#[tokio::test]
+async fn retention_and_a_cleared_history_reach_the_rollup() {
+    let (base, client, store, path, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let key = store
+        .create_client_key(key_input("retention"))
+        .await
+        .unwrap();
+    let pool = sqlite_pool(&path).await;
+    let three_days_ago = chrono::Utc::now() - chrono::Duration::days(3);
+    backdated(&pool, "old", key.id, "success", three_days_ago).await;
+    // The earliest row always sits in a window's leading part hour, which is
+    // read raw; a second row two hours later lands in a rolled-up hour.
+    backdated(
+        &pool,
+        "older",
+        key.id,
+        "success",
+        three_days_ago + chrono::Duration::hours(2),
+    )
+    .await;
+    // A first read answers from the raw rows; the background pass rolls the
+    // old hours up.
+    let first = analytics(&client, &base, &cookie).await;
+    assert_eq!(first["requests"], 2);
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(rolled > 0);
+
+    // Retention removes the old requests: the rollup forgets their hours.
+    assert_eq!(store.prune_requests(1).await.unwrap(), 2);
+    let after_prune = analytics(&client, &base, &cookie).await;
+    assert_eq!(after_prune["requests"], 0, "{after_prune}");
+    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rolled, 0, "pruned hours stay in the rollup");
+
+    // A cleared history empties the rollup with the requests.
+    backdated(&pool, "fresh", key.id, "success", chrono::Utc::now()).await;
+    assert_eq!(analytics(&client, &base, &cookie).await["requests"], 1);
+    store.clear_requests().await.unwrap();
+    let cleared = analytics(&client, &base, &cookie).await;
+    assert_eq!(cleared["requests"], 0, "{cleared}");
+    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rolled, 0);
+    let meta: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_rollup_meta")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(meta, 0);
+}
