@@ -35,6 +35,7 @@ pub mod proxy_feed;
 pub mod quota;
 pub mod realtime;
 pub mod relay;
+pub mod replication;
 pub mod response_api;
 pub mod response_store;
 pub mod responses;

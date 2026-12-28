@@ -3,6 +3,7 @@ import { ApiError, api } from './api'
 import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
 import { defaultSettings, pickInterfacePreferences, readBrowserSettings } from './settings'
+import type { SiteRole } from './site'
 import { applyTheme } from './theme'
 import type { Settings } from './workspace'
 import { useWorkspaceToast } from './components/WorkspaceToast'
@@ -19,7 +20,8 @@ import {
 export type ConnectionState = 'loading' | 'ready' | 'login' | 'error'
 export type GatewayStatus = { session: boolean; initialized: boolean }
 export type UserRole = 'admin' | 'editor' | 'viewer'
-export type ConsoleSession = { username: string; role: UserRole; can_edit: boolean }
+/** `site_role` is the gateway's primary/replica role (`replication.rs`). */
+export type ConsoleSession = { username: string; role: UserRole; can_edit: boolean; site_role: SiteRole }
 
 export function readSettings(): Settings {
   try {

@@ -173,6 +173,9 @@ pub struct Bootstrap {
     username: String,
     password: String,
     token: String,
+    /// `primary` (default) or `replica`; see `replication.rs`.
+    #[serde(default)]
+    site_role: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct ProviderInput {
@@ -417,13 +420,28 @@ async fn status(State(state): State<AppState>) -> Response {
     }
 }
 async fn bootstrap(State(state): State<AppState>, Json(input): Json<Bootstrap>) -> Response {
+    let site_role = match input
+        .site_role
+        .as_deref()
+        .map(crate::replication::SiteRole::parse)
+    {
+        None => None,
+        Some(Some(role)) => Some(role),
+        Some(None) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "site_role must be primary or replica",
+            );
+        }
+    };
     match state
         .store
-        .bootstrap(
+        .bootstrap_with_role(
             &input.username,
             &input.password,
             &input.token,
             &state.bootstrap_token,
+            site_role,
         )
         .await
     {
@@ -520,9 +538,10 @@ async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response 
     match session_cookie(&headers) {
         Some(token) => match state.store.session(token).await {
             Ok(Some(session)) => Json(json!({
-                "username":session.username,
-                "role":session.role,
-                "can_edit":session.role.can_edit()
+            "username":session.username,
+            "role":session.role,
+            "can_edit":session.role.can_edit(),
+            "site_role":state.store.site_role().await.as_str()
             }))
             .into_response(),
             _ => error(StatusCode::UNAUTHORIZED, "invalid session"),
@@ -565,6 +584,15 @@ async fn auth(
                 // from the URI seen here; accept both forms defensively.
                 let raw = request.uri().path();
                 let path = raw.strip_prefix("/api/v1").unwrap_or(raw);
+                // A replica mirrors its primary's configuration: every
+                // management write outside the site-local paths is refused
+                // (`replication::replica_allows`); read-only roles below
+                // still see their own message.
+                if !crate::replication::replica_allows(request.method(), path)
+                    && state.store.site_role().await == crate::replication::SiteRole::Replica
+                {
+                    return crate::replication::replica_readonly_response();
+                }
                 let admin_only = path.starts_with("/backups")
                     || path.starts_with("/users")
                     || path.starts_with("/settings")
@@ -630,6 +658,198 @@ struct BackupRemoteHostKeyInput {
 fn admin_only(session: &AdminSession) -> Option<Response> {
     (session.role != UserRole::Admin)
         .then(|| error(StatusCode::FORBIDDEN, "administrator role required"))
+}
+/// Shared internal-error answer of the site-role endpoints.
+pub(crate) fn site_internal_error(message: impl Into<String>) -> Response {
+    error(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+// --- Primary / replica site roles (`replication.rs`) ---
+
+async fn site_value(state: &AppState, session: &AdminSession) -> Result<Value, String> {
+    let link = state
+        .store
+        .replica_link(&state.keys)
+        .await?
+        .map(|(link, _)| link);
+    let (providers, routes, keys) = state.store.comparison_counts().await?;
+    let mut value = json!({
+        "role": state.store.site_role().await.as_str(),
+        "config_version": state.store.config_version().await?,
+        "link": link,
+        "local": {"providers": providers, "routes": routes, "keys": keys},
+        "sync_interval_seconds": crate::replication::SYNC_INTERVAL.as_secs(),
+    });
+    if session.role == UserRole::Admin {
+        value["pairings"] = json!(state.store.pairings().await?);
+    }
+    Ok(value)
+}
+
+/// `GET /api/v1/site`: this gateway's role, its link to a primary (a replica)
+/// and, for administrators, the pairings it issued (a primary).
+async fn site_status(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    match site_value(&state, &session).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => site_internal_error(message),
+    }
+}
+
+#[derive(Deserialize)]
+struct SitePairInput {
+    primary_url: String,
+    token: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// `POST /api/v1/site/pair`: turns this gateway into a replica of the given
+/// primary. An existing primary whose channels far outnumber the primary's is
+/// only converted after the console re-posts with `confirm`.
+async fn site_pair(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<SitePairInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match crate::replication::pair_with_primary(
+        &state,
+        &input.primary_url,
+        &input.token,
+        input.confirm,
+    )
+    .await
+    {
+        Ok(outcome) => Json(json!({
+            "status": outcome.status,
+            "comparison": outcome.comparison,
+            "link": outcome.link,
+            "sync_error": outcome.sync_error,
+        }))
+        .into_response(),
+        Err(crate::replication::PairError::InvalidUrl) => coded_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_primary_url",
+            "primary address must be an http(s) origin without credentials, query or fragment",
+        ),
+        Err(crate::replication::PairError::InvalidToken) => coded_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_pairing_token",
+            "pairing token must be a non-empty token without whitespace",
+        ),
+        Err(crate::replication::PairError::Primary(failure)) => coded_error(
+            StatusCode::BAD_GATEWAY,
+            &failure.code(),
+            "the primary refused or could not answer the pairing request",
+        ),
+        Err(crate::replication::PairError::Storage(message)) => site_internal_error(message),
+    }
+}
+
+/// `PUT /api/v1/site/promote`: a replica stops mirroring and becomes a primary.
+async fn site_promote(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match state.store.promote_to_primary().await {
+        Ok(()) => Json(json!({"role": "primary", "link": null})).into_response(),
+        Err(message) => site_internal_error(message),
+    }
+}
+
+/// `POST /api/v1/site/sync`: a replica mirrors its primary now, whatever the
+/// announced version.
+async fn site_sync(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    if state.store.site_role().await != crate::replication::SiteRole::Replica {
+        return coded_error(
+            StatusCode::CONFLICT,
+            "not_a_replica",
+            "only a replica can sync with a primary",
+        );
+    }
+    let ok = match crate::replication::sync_once(&state, true).await {
+        Ok(_) => true,
+        Err(failure) => {
+            crate::replication::record_failure(&state, failure).await;
+            false
+        }
+    };
+    match site_value(&state, &session).await {
+        Ok(mut value) => {
+            value["ok"] = json!(ok);
+            Json(value).into_response()
+        }
+        Err(message) => site_internal_error(message),
+    }
+}
+
+#[derive(Deserialize)]
+struct PairingInput {
+    name: String,
+}
+
+/// `POST /api/v1/site/pairings`: issues a pairing token; the token is
+/// returned once and only its hash is stored.
+async fn site_pairing_create(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Json(input): Json<PairingInput>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    if state.store.site_role().await != crate::replication::SiteRole::Primary {
+        return coded_error(
+            StatusCode::CONFLICT,
+            "not_a_primary",
+            "only a primary issues pairings",
+        );
+    }
+    let name = match crate::replication::validate_pairing_name(&input.name) {
+        Ok(name) => name,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+    };
+    let token = crate::crypto::random_token("sepia_replica_");
+    let hash = crate::crypto::token_hash(&token);
+    match state.store.create_pairing(&name, &hash).await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(json!({"id": id, "name": name, "token": token})),
+        )
+            .into_response(),
+        Err(message) => site_internal_error(message),
+    }
+}
+
+/// `DELETE /api/v1/site/pairings/{id}`: revokes a pairing; the replica keeps
+/// its last configuration and stops receiving updates.
+async fn site_pairing_delete(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match state.store.delete_pairing(id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "pairing not found"),
+        Err(message) => site_internal_error(message),
+    }
 }
 /// An error whose reason the console can translate by `code`.
 fn coded_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -3177,6 +3397,16 @@ async fn update_settings(
     State(state): State<AppState>,
     Json(input): Json<std::collections::HashMap<String, serde_json::Value>>,
 ) -> Response {
+    // A replica mirrors every setting that is not site-local; a request may
+    // still carry them (an older console), so only the local keys are written.
+    let input = if state.store.site_role().await == crate::replication::SiteRole::Replica {
+        input
+            .into_iter()
+            .filter(|(key, _)| crate::replication::LOCAL_SETTINGS.contains(&key.as_str()))
+            .collect::<std::collections::HashMap<_, _>>()
+    } else {
+        input
+    };
     // The console posts all three normalize keys in ONE request: validate the
     // whole merged candidate set BEFORE the first write, so a rejected set can
     // never leave half-applied rules (per-key validation alone depends on the
@@ -4053,6 +4283,10 @@ async fn publish_mutation(
         && response.status().is_success()
         && let Some(domains) = mutation_domains(path, &method)
     {
+        // The write committed: announce a newer configuration to replicas.
+        if let Err(error) = state.store.bump_config_version().await {
+            eprintln!("config version bump failed: {error}");
+        }
         state.events.publish(domains);
     }
     response
@@ -4202,6 +4436,14 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/settings", get(settings).post(update_settings))
         .route("/privacy/dry-run", post(privacy_dry_run))
+        .route("/site", get(site_status).put(site_promote))
+        .route("/site/pair", post(site_pair))
+        .route("/site/sync", post(site_sync))
+        .route("/site/pairings", post(site_pairing_create))
+        .route(
+            "/site/pairings/{id}",
+            axum::routing::delete(site_pairing_delete),
+        )
         .route("/analytics", get(analytics))
         .route("/analytics/activity", get(analytics_activity))
         .route("/usage", get(usage))
@@ -4273,6 +4515,14 @@ pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/auth/status", get(status))
         .route("/auth/bootstrap", post(bootstrap))
+        .route(
+            "/replica/manifest",
+            get(crate::replication::replica_manifest_handler),
+        )
+        .route(
+            "/replica/snapshot",
+            get(crate::replication::replica_snapshot_handler),
+        )
         .route("/auth/login", post(login))
         .route(
             "/database-transition/{id}",

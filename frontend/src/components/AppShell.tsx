@@ -324,6 +324,9 @@ export function Topbar({
       </div>
 
       <div className="topbar-actions">
+        {session?.site_role === 'replica' && (
+          <span className="site-replica-chip" title={t('siteBadgeReplicaTitle')}>{t('siteRoleReplica')}</span>
+        )}
         <button type="button" className="top-search" onClick={onOpenSearch} aria-label={t('searchAnything')}>
           <Search size={15} />
           <span>{t('searchAnything')}</span>

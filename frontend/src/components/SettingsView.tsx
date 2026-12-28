@@ -18,16 +18,19 @@ import {
   SlidersHorizontal,
   Sun,
   Trash2,
+  Waypoints,
 } from 'lucide-react'
 import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } from '../workspace'
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
-import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys } from '../settings'
+import { isSiteLocalSetting } from '../site'
+import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys, siteLocalServerSettingKeys } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
 import { Dropdown } from './Dropdown'
 import ModelNormalizeEditor from './ModelNormalizeEditor'
+import { SiteSection } from './SiteSection'
 import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
 import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setNavLayout, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavLayout, type NavPrefs } from '../nav'
@@ -59,6 +62,7 @@ type SettingsTab =
   | 'Navigation'
   | 'Privacy'
   | 'Database'
+  | 'Site'
 
 const tabs = [
   { name: 'General', icon: Settings2, key: 'general', description: 'generalDescription' },
@@ -77,6 +81,7 @@ const tabs = [
   { name: 'Navigation', icon: PanelLeft, key: 'navCustomize', description: 'navCustomizeDescription' },
   // The ninth destination is the approved admin-only database exception.
   { name: 'Database', icon: Database, key: 'database', description: 'databaseDescription' },
+  { name: 'Site', icon: Waypoints, key: 'siteTab', description: 'siteTabDescription' },
 ] as const
 
 
@@ -174,6 +179,15 @@ export default function SettingsView() {
   const locale = useLocale()
   const [tab, setTab] = useState<SettingsTab>('General')
   const isAdmin = session?.role === 'admin' && session.can_edit
+  // A replica mirrors every server setting that is not site-local; those
+  // fields stay read-only here exactly like they do for a non-administrator.
+  const isReplica = session?.site_role === 'replica'
+  const siteLocalKeys = siteLocalServerSettingKeys()
+  const lockedServerKeys: readonly (typeof serverSettingKeys)[number][] = !isAdmin
+    ? serverSettingKeys
+    : isReplica
+      ? serverSettingKeys.filter((key) => !siteLocalKeys.includes(key))
+      : []
   const [localDraft, setDraft] = useState(settings)
   const baseline = useRef(settings)
   const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
@@ -279,13 +293,17 @@ export default function SettingsView() {
     }
 
     const normalized = { ...nextSettings, workspace: nextSettings.workspace.trim(), host: nextSettings.host.trim(), port: nextSettings.port.trim() }
-    const serverPatch = changedServerSettings(normalized, settings)
-    const persisted: Settings = isAdmin
-      ? normalized
-      : serverSettingKeys.reduce<Settings>(
+    const serverPatch = Object.fromEntries(
+      Object.entries(changedServerSettings(normalized, settings)).filter(
+        ([key]) => !isReplica || isSiteLocalSetting(key),
+      ),
+    )
+    const persisted: Settings = lockedServerKeys.length
+      ? lockedServerKeys.reduce<Settings>(
           (merged, key) => ({ ...merged, [key]: settings[key] }),
           normalized,
         )
+      : normalized
 
     try {
       if (isAdmin && Object.keys(serverPatch).length) {
@@ -590,7 +608,7 @@ export default function SettingsView() {
 
               <section className="settings-card glass-panel">
                 <h3>{t('loggingSection')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica}>
                   <SettingRow
                     title={t('logBodies')}
                     description={t('logBodiesDescription')}
@@ -617,6 +635,7 @@ export default function SettingsView() {
                   </SettingRow>
                 </fieldset>
                 {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
+                {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
                 <p className="setting-note">{t('logBodiesRetentionNote')}</p>
               </section>
 
@@ -823,7 +842,7 @@ export default function SettingsView() {
 
           {tab === 'Routing' && (
             <>
-              <fieldset className="settings-readonly-group" disabled={!isAdmin}>
+              <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica}>
                 <section className="settings-card glass-panel">
                   <h3>{t('reliability')}</h3>
                   <div className="settings-fields">
@@ -926,7 +945,7 @@ export default function SettingsView() {
             <>
               <section className="settings-card glass-panel">
                 <h3>{t('aiPoolTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || aiPoolBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || aiPoolBusy}>
                   <SettingRow
                     title={t('aiPoolEnable')}
                     description={t('aiPoolEnableDescription')}
@@ -939,8 +958,9 @@ export default function SettingsView() {
                   </SettingRow>
                 </fieldset>
                 <p className="setting-note">{t('aiPoolDispatchNote')}</p>
+                {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
               </section>
-              {isAdmin && <AiPoolSection />}
+              {isAdmin && !isReplica && <AiPoolSection />}
               {!isAdmin && <p className="setting-note">{t('aiPoolAdminOnly')}</p>}
             </>
           )}
@@ -949,7 +969,7 @@ export default function SettingsView() {
             <>
               <section className="settings-card glass-panel">
                 <h3>{t('proxyPoolTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || proxyBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || proxyBusy}>
                   <SettingRow
                     title={t('proxyPoolEnable')}
                     description={t('proxyPoolEnableDescription')}
@@ -962,6 +982,7 @@ export default function SettingsView() {
                   </SettingRow>
                 </fieldset>
                 <p className="setting-note">{t('proxyPoolScopeNote')}</p>
+                {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
               </section>
               <section className="settings-card glass-panel">
                 <h3>{t('tunnelTitle')}</h3>
@@ -977,7 +998,7 @@ export default function SettingsView() {
                   />
                 </fieldset>
               </section>
-              {isAdmin && <ProxyPoolSection />}
+              {isAdmin && !isReplica && <ProxyPoolSection />}
               {!isAdmin && <p className="setting-note">{t('proxyPoolAdminOnly')}</p>}
             </>
           )}
@@ -1203,16 +1224,17 @@ export default function SettingsView() {
               : <p className="setting-note">{t('settingsAdminOnly')}</p>
           )}
 
-          {tab === 'Privacy' && <PrivacySection isAdmin={isAdmin} />}
+          {tab === 'Privacy' && <PrivacySection isAdmin={isAdmin && !isReplica} />}
+          {tab === 'Site' && <SiteSection isAdmin={isAdmin} />}
 
           {tab === 'Security' && (
             <>
-              {isAdmin && <TotpSection />}
+              {isAdmin && !isReplica && <TotpSection />}
               {isAdmin && <UserManagementSection />}
               <PasskeySection />
               <section className="settings-card glass-panel">
                 <h3>{t('mcpServerTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || mcpBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || mcpBusy}>
                   <SettingRow title={t('mcpServerEnable')} description={t('mcpServerEnableDescription')}>
                     <Toggle
                       checked={draft.mcpServerEnabled}
@@ -1234,6 +1256,7 @@ export default function SettingsView() {
                 </button>
                 <p className="setting-note">{t('mcpServerNote')}</p>
                 {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
+                {isAdmin && isReplica && <p className="setting-note">{t('settingsReplicaOnly')}</p>}
               </section>
               <section className="settings-card glass-panel">
                 <h3>{t('privacy')}</h3>

@@ -123,6 +123,8 @@ pub async fn sync_provider(
         return Err("models were saved but the runtime snapshot could not be refreshed".into());
     }
     state.events.publish(&["providers", "routes"]);
+    // The model lists changed: replicas learn about it through the version.
+    let _ = state.store.bump_config_version().await;
     Ok(result)
 }
 

@@ -69,6 +69,9 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
   const [confirmation, setConfirmation] = useState('')
   const [passwordVisible, setPasswordVisible] = useState(false)
   const [confirmationVisible, setConfirmationVisible] = useState(false)
+  // Chosen once, at creation: a primary owns its configuration, a replica
+  // mirrors a primary it is paired with afterwards (Settings → Site role).
+  const [siteRole, setSiteRole] = useState<'primary' | 'replica'>('primary')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [recovering, setRecovering] = useState(false)
@@ -86,7 +89,10 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
     setBusy(true)
     let bootstrapCompleted = false
     try {
-      await api('/api/v1/auth/bootstrap', { method: 'POST', body: JSON.stringify({ username, password, token }) })
+      await api('/api/v1/auth/bootstrap', {
+        method: 'POST',
+        body: JSON.stringify({ username, password, token, site_role: siteRole }),
+      })
       bootstrapCompleted = true
       await login(username, password)
     } catch (cause) {
@@ -132,6 +138,27 @@ function SetupWizard({ headingRef }: { headingRef: React.RefObject<HTMLHeadingEl
         <p className="gateway-setup-description">{t('gatewayInitializeHint')}</p>
         <div className="gateway-setup-origin"><span>{t('gatewayManagementApi')}</span><code>{window.location.origin}</code><small>{t('gatewaySameOrigin')}</small></div>
         <form onSubmit={submit}>
+          <fieldset className="gateway-site-role" disabled={busy}>
+            <legend>{t('gatewaySiteRole')}</legend>
+            <div className="gateway-site-role-options">
+              {([
+                { value: 'primary', label: t('gatewaySiteRolePrimary'), hint: t('gatewaySiteRolePrimaryHint') },
+                { value: 'replica', label: t('gatewaySiteRoleReplica'), hint: t('gatewaySiteRoleReplicaHint') },
+              ] as const).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={siteRole === option.value}
+                  className={`gateway-site-role-option${siteRole === option.value ? ' selected' : ''}`}
+                  onClick={() => setSiteRole(option.value)}
+                >
+                  <strong>{option.label}</strong>
+                  <small>{option.hint}</small>
+                </button>
+              ))}
+            </div>
+          </fieldset>
           <div className="gateway-setup-field"><label htmlFor="gateway-username">{t('gatewayUsername')}</label><input id="gateway-username" className="field" required value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" disabled={busy} /></div>
           <div className="gateway-setup-field"><label htmlFor="gateway-token">{t('gatewayBootstrapToken')}</label><input id="gateway-token" className="field" required value={token} onChange={(event) => setToken(event.target.value)} autoComplete="off" disabled={busy} /><small>{t('gatewayBootstrapTokenHint')}</small></div>
           <PasswordField id="gateway-password" label={t('gatewayNewPassword')} value={password} onChange={(value) => { setPassword(value); confirmationRef.current?.setCustomValidity('') }} autoComplete="new-password" disabled={busy} visible={passwordVisible} onToggle={() => setPasswordVisible((value) => !value)} />

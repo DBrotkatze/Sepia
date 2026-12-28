@@ -355,6 +355,17 @@ impl McpServer {
             Some(entry) if entry.write && !caller.key.mcp_write => Err(
                 "this API key is read-only for MCP; enable the MCP write grant to change configuration".to_string(),
             ),
+            // A replica mirrors its primary: management writes belong there.
+            Some(entry)
+                if entry.write
+                    && self.state.store.site_role().await
+                        == crate::replication::SiteRole::Replica =>
+            {
+                Err(
+                    "this gateway is a replica; its configuration is managed by the primary"
+                        .to_string(),
+                )
+            }
             Some(entry) => {
                 (entry.handler)(self.state.clone(), Args(arguments), caller.clone()).await
             }

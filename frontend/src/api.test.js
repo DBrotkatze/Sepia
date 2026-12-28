@@ -211,6 +211,23 @@ test('loads workspace only through real API and surfaces failures', async () => 
   })
 })
 
+test('a replica read-only refusal keeps its code so the console can name it', async () => {
+  await assert.rejects(
+    apiClient(async () => Response.json(
+      { error: { message: 'this gateway is a replica; its configuration is managed by the primary', code: 'replica_readonly' } },
+      { status: 409 },
+    ))('/api/v1/providers', { method: 'POST', body: '{}' }),
+    (error) => {
+      assert.ok(error instanceof ApiError)
+      assert.equal(error.status, 409)
+      assert.equal(error.code, 'replica_readonly')
+      // Without browser storage (this test) the gateway's own words are kept.
+      assert.equal(error.message, 'this gateway is a replica; its configuration is managed by the primary')
+      return true
+    },
+  )
+})
+
 test('malformed JSON responses fail instead of becoming empty successful records', async () => {
   const client = apiClient(async () => new Response('<html>Bad Gateway</html>', {
     status: 200,

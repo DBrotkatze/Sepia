@@ -36,6 +36,8 @@ pub const IMPORT_TABLE_ORDER: &[&str] = &[
     "sessions",
     "keystore_metadata",
     "workspace_settings",
+    "site_replication",
+    "replica_pairings",
     "catalog_meta",
     "channel_groups",
     "model_metadata",
@@ -89,6 +91,8 @@ pub(crate) const DERIVED_TABLES: &[&str] =
 /// Tables an older source database may predate. A destination always has them
 /// after its own migrations, so a source without the table imports zero rows.
 pub(crate) const OPTIONAL_TABLES: &[&str] = &[
+    "site_replication",
+    "replica_pairings",
     "admin_totp",
     "model_source_metadata",
     "provider_model_sync",
@@ -150,6 +154,7 @@ pub(crate) const IDENTITY_TABLES: &[&str] = &[
     "proxy_subscriptions",
     "provider_monitor_checks",
     "model_fingerprint_runs",
+    "replica_pairings",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

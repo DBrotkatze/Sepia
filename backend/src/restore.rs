@@ -34,6 +34,10 @@ use crate::{
 /// backup time valid again, so every restored gateway starts signed out.
 const RESTORE_DROPPED_TABLES: &[&str] = &["sessions"];
 
+/// Tables a restore neither clears nor repopulates: the site's own role and
+/// its pairings describe THIS installation, not the backed-up one.
+const RESTORE_KEPT_TABLES: &[&str] = &["site_replication", "replica_pairings"];
+
 /// One source value in the representation of the SQLite column it lands in.
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -470,6 +474,9 @@ pub async fn replace_from_snapshot(
     let result = async {
         // Children before parents so foreign keys never see dangling rows.
         for table in IMPORT_TABLE_ORDER.iter().rev() {
+            if RESTORE_KEPT_TABLES.contains(table) {
+                continue;
+            }
             sqlx::query(&format!("DELETE FROM {}", quote(kind, table)))
                 .execute(&mut transaction)
                 .await
@@ -479,7 +486,7 @@ pub async fn replace_from_snapshot(
         let mut total_rows = 0u64;
         for (index, table) in IMPORT_TABLE_ORDER.iter().enumerate() {
             let rows = match (schema.get(*table), RESTORE_DROPPED_TABLES.contains(table)) {
-                (Some(columns), false) => {
+                (Some(columns), false) if !RESTORE_KEPT_TABLES.contains(table) => {
                     copy_table(&mut read, &mut transaction, table, columns, kind).await?
                 }
                 _ => 0,

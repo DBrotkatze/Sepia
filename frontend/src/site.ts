@@ -1,0 +1,133 @@
+import type { TranslationKey } from './i18n'
+
+export type SiteRole = 'primary' | 'replica'
+
+export type ReplicaLink = {
+  primary_url: string
+  primary_name: string | null
+  pairing_id: number
+  last_sync_at: string | null
+  last_sync_version: number
+  last_sync_error: string | null
+  sync_count: number
+}
+
+export type SitePairing = {
+  id: number
+  name: string
+  created_at: string
+  last_seen_at: string | null
+  last_ip: string | null
+}
+
+export type SiteComparison = {
+  local_providers: number
+  primary_providers: number
+  local_routes: number
+  primary_routes: number
+  local_keys: number
+  primary_keys: number
+}
+
+export type SiteState = {
+  role: SiteRole
+  config_version: number
+  link: ReplicaLink | null
+  local: { providers: number; routes: number; keys: number }
+  pairings?: SitePairing[]
+  ok?: boolean
+}
+
+export type PairResult = {
+  status: 'confirm' | 'paired'
+  comparison: SiteComparison
+  link: ReplicaLink | null
+  sync_error: string | null
+}
+
+export function siteRoleOf(value: unknown): SiteRole {
+  return value === 'replica' ? 'replica' : 'primary'
+}
+
+/** Codes `replication.rs` stores and answers for a failed sync or pairing. */
+const syncErrorKeys: Record<string, TranslationKey> = {
+  token_rejected: 'replicaErrorTokenRejected',
+  not_a_primary: 'replicaErrorNotAPrimary',
+  unreachable: 'replicaErrorUnreachable',
+  timed_out: 'replicaErrorTimedOut',
+  invalid_response: 'replicaErrorInvalidResponse',
+  apply_failed: 'replicaErrorApplyFailed',
+  invalid_primary_url: 'replicaErrorInvalidUrl',
+  invalid_pairing_token: 'replicaErrorInvalidToken',
+}
+
+/** The HTTP status an `http_status:NNN` code carries, '' for any other code. */
+export function siteHttpStatus(code: string): string {
+  return /^http_status:(\d{3})$/.exec(code)?.[1] ?? ''
+}
+
+/** The translation key of a gateway error code, or null when unknown. */
+export function siteErrorKey(code: string | null | undefined): TranslationKey | null {
+  if (!code) return null
+  if (code in syncErrorKeys) return syncErrorKeys[code] ?? null
+  const status = /^http_status:(\d{3})$/.exec(code)
+  return status ? 'replicaErrorHttpStatus' : null
+}
+
+/** The primary address the gateway accepts: an http(s) origin, nothing else. */
+export function normalizePrimaryUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048) return null
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+  if (!url.host || url.username || url.password || url.search || url.hash) return null
+  return url.origin
+}
+
+export function normalizePairingToken(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512 || /\s/.test(trimmed)) return null
+  return trimmed
+}
+
+/** The pairing name the gateway accepts (1–64 characters). */
+export function normalizePairingName(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || [...trimmed].length > 64) return null
+  return trimmed
+}
+
+/**
+ * Workspace settings that describe THIS site and stay editable on a replica.
+ * Mirrors `LOCAL_SETTINGS` in `backend/src/replication.rs`; every other key
+ * is mirrored from the primary.
+ */
+export const siteLocalSettingKeys: readonly string[] = [
+  'workspace_name',
+  'gateway_deployment',
+  'gateway_protocol',
+  'gateway_host',
+  'gateway_port',
+  'sing_box_path',
+]
+
+/** Whether a gateway settings key can be saved on a replica. */
+export function isSiteLocalSetting(key: string): boolean {
+  return siteLocalSettingKeys.includes(key)
+}
+
+/**
+ * The rows of the comparison table shown before a primary becomes a replica.
+ */
+export function comparisonRows(comparison: SiteComparison): { key: TranslationKey; local: number; primary: number }[] {
+  return [
+    { key: 'siteCountProviders', local: comparison.local_providers, primary: comparison.primary_providers },
+    { key: 'siteCountRoutes', local: comparison.local_routes, primary: comparison.primary_routes },
+    { key: 'siteCountKeys', local: comparison.local_keys, primary: comparison.primary_keys },
+  ]
+}

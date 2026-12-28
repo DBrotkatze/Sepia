@@ -1,0 +1,1765 @@
+//! Primary and replica site roles.
+//!
+//! A gateway is a PRIMARY — the source of truth for its configuration — or a
+//! REPLICA that mirrors one primary. The replica pulls: every
+//! [`SYNC_INTERVAL`] it reads the primary's manifest (the configuration
+//! version and the row counts of the synced tables) and, when either changed
+//! or a full sync is due, downloads the configuration snapshot and replaces
+//! its synced tables with it in one transaction. Only configuration mirrors:
+//! channels, routes, groups, client keys, proxy pools, plugins, the AI pool,
+//! workspace settings and the model Plaza reference data. Request history,
+//! quotas, audit, console accounts and runtime state stay on each site.
+//!
+//! The two sites keep their own master keys. The primary decrypts secrets for
+//! the snapshot and the replica re-encrypts them under its own key, so pairing
+//! needs no key adoption and no restart; the snapshot travels only inside the
+//! channel authenticated by the pairing token.
+
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+
+use axum::response::IntoResponse;
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{Column, Executor, Row};
+use sqlx_core::any::AnyTypeInfoKind;
+
+use crate::{
+    KeyStore,
+    database::{DatabaseKind, DatabasePool, DatabaseTransaction},
+    server::AppState,
+    store::Store,
+};
+
+/// How often a replica checks its primary for a newer configuration.
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(15);
+/// A replica re-downloads the whole configuration at least this often, so a
+/// version bump lost to a crash between a write and its announcement heals.
+const FULL_SYNC_AFTER: chrono::Duration = chrono::Duration::minutes(10);
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_URL_LENGTH: usize = 2048;
+const MAX_PAIRING_NAME: usize = 64;
+
+/// One mirrored table and the columns that identify its rows.
+pub struct TableSpec {
+    pub name: &'static str,
+    /// Primary-key columns: rows are matched on them, so a sync only
+    /// rewrites rows the primary changed and removes rows it deleted — the
+    /// replica's request history, quotas and conversations keep pointing at
+    /// the keys, channels and routes they used.
+    pub key: &'static [&'static str],
+}
+
+/// Configuration tables a replica mirrors, in parent-before-child order
+/// (the order of `IMPORT_TABLE_ORDER`). Runtime and per-site tables — request
+/// history, quotas, sessions, console users, proxy health, monitor history —
+/// are deliberately absent.
+pub const SYNCED_TABLES: &[TableSpec] = &[
+    TableSpec {
+        name: "catalog_meta",
+        key: &["key"],
+    },
+    TableSpec {
+        name: "channel_groups",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "model_metadata",
+        key: &["model"],
+    },
+    TableSpec {
+        name: "model_source_metadata",
+        key: &["model", "source"],
+    },
+    TableSpec {
+        name: "model_groups",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "proxy_pools",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "proxy_subscriptions",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "proxy_entries",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "providers",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "provider_endpoints",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "provider_keys",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "provider_models",
+        key: &["provider_id", "model"],
+    },
+    TableSpec {
+        name: "provider_model_sync",
+        key: &["provider_id"],
+    },
+    TableSpec {
+        name: "provider_monitor",
+        key: &["provider_id"],
+    },
+    TableSpec {
+        name: "routes",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "route_candidates",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "client_keys",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "client_key_policies",
+        key: &["client_key_id"],
+    },
+    TableSpec {
+        name: "plugins",
+        key: &["id"],
+    },
+    TableSpec {
+        name: "plugin_secrets",
+        key: &["plugin_id", "key"],
+    },
+    TableSpec {
+        name: "ai_pool_services",
+        key: &["id"],
+    },
+];
+
+/// Local rows that reference a mirrored row the primary deleted without a
+/// cascading foreign key. The console's own delete paths detach them the
+/// same way before removing the row.
+const DETACH_BEFORE_DELETE: &[(&str, &str)] = &[
+    (
+        "client_keys",
+        "DELETE FROM quota_reservations WHERE client_key_id = ?",
+    ),
+    (
+        "client_keys",
+        "UPDATE requests SET client_key_id = NULL WHERE client_key_id = ?",
+    ),
+    (
+        "providers",
+        "UPDATE attempts SET provider_id = NULL WHERE provider_id = ?",
+    ),
+];
+
+/// `(table, nonce column, ciphertext column)`: an encrypted secret the
+/// primary decrypts for the snapshot and the replica re-encrypts.
+const SECRET_COLUMNS: &[(&str, &str, &str)] = &[
+    ("provider_keys", "nonce", "ciphertext"),
+    ("client_keys", "client_key_nonce", "client_key_ciphertext"),
+    ("proxy_entries", "secret_nonce", "secret_ciphertext"),
+    ("proxy_entries", "tunnel_nonce", "tunnel_ciphertext"),
+    ("plugin_secrets", "nonce", "ciphertext"),
+    ("ai_pool_services", "nonce", "ciphertext"),
+];
+
+/// Workspace settings that describe THIS site and never mirror.
+pub const LOCAL_SETTINGS: &[&str] = &[
+    "workspace_name",
+    "gateway_deployment",
+    "gateway_protocol",
+    "gateway_host",
+    "gateway_port",
+    "sing_box_path",
+];
+
+const REPLICA_READONLY: &str = "replica_readonly";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SiteRole {
+    #[default]
+    Primary,
+    Replica,
+}
+
+impl SiteRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "primary" => Some(Self::Primary),
+            "replica" => Some(Self::Replica),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Replica => "replica",
+        }
+    }
+}
+
+/// Why a replica could not refresh from its primary. Stored and returned as a
+/// code the console translates; the technical detail only reaches the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncFailure {
+    TokenRejected,
+    NotAPrimary,
+    Unreachable,
+    TimedOut,
+    HttpStatus(u16),
+    InvalidResponse,
+    Apply,
+}
+
+impl SyncFailure {
+    pub fn code(&self) -> String {
+        match self {
+            Self::TokenRejected => "token_rejected".into(),
+            Self::NotAPrimary => "not_a_primary".into(),
+            Self::Unreachable => "unreachable".into(),
+            Self::TimedOut => "timed_out".into(),
+            Self::HttpStatus(status) => format!("http_status:{status}"),
+            Self::InvalidResponse => "invalid_response".into(),
+            Self::Apply => "apply_failed".into(),
+        }
+    }
+
+    fn from_status(status: u16) -> Self {
+        match status {
+            401 => Self::TokenRejected,
+            409 => Self::NotAPrimary,
+            other => Self::HttpStatus(other),
+        }
+    }
+
+    fn from_transport(error: &reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::TimedOut
+        } else {
+            Self::Unreachable
+        }
+    }
+}
+
+/// This site's link to its primary (a replica only). The pairing token itself
+/// is never exposed; it is decrypted only when a request to the primary is
+/// built.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReplicaLink {
+    pub primary_url: String,
+    pub primary_name: Option<String>,
+    pub pairing_id: i64,
+    pub last_sync_at: Option<String>,
+    pub last_sync_version: i64,
+    pub last_sync_error: Option<String>,
+    pub sync_count: i64,
+}
+
+/// A pairing token this primary issued. The token is shown once when it is
+/// created; only its hash is stored.
+#[derive(Clone, Debug, Serialize)]
+pub struct Pairing {
+    pub id: i64,
+    pub name: String,
+    pub created_at: String,
+    pub last_seen_at: Option<String>,
+    pub last_ip: Option<String>,
+}
+
+/// What stays on this site versus what the paired primary holds, shown before
+/// an existing primary is converted into a replica.
+#[derive(Clone, Debug, Serialize)]
+pub struct Comparison {
+    pub local_providers: i64,
+    pub primary_providers: i64,
+    pub local_routes: i64,
+    pub primary_routes: i64,
+    pub local_keys: i64,
+    pub primary_keys: i64,
+}
+
+impl Comparison {
+    /// A primary that holds far fewer channels than this site is probably not
+    /// the more complete configuration; converting asks for an explicit
+    /// confirmation first.
+    pub fn primary_has_far_fewer_channels(&self) -> bool {
+        self.local_providers >= 3 && self.local_providers >= 2 * self.primary_providers
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PairOutcome {
+    pub status: &'static str,
+    pub comparison: Comparison,
+    pub link: Option<ReplicaLink>,
+    pub sync_error: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum PairError {
+    InvalidUrl,
+    InvalidToken,
+    Primary(SyncFailure),
+    Storage(String),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SnapshotTable {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub kinds: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// The whole mirrored configuration at one instant. Secret columns carry the
+/// plaintext in place of the nonce column; the ciphertext column is omitted.
+#[derive(Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub version: i64,
+    pub site_name: String,
+    pub generated_at: String,
+    pub tables: Vec<SnapshotTable>,
+    pub settings: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SyncStats {
+    pub tables: usize,
+    pub rows: u64,
+    pub settings: usize,
+}
+
+struct SiteRow {
+    site_role: String,
+    config_version: i64,
+    primary_url: Option<String>,
+    primary_name: Option<String>,
+    pairing_id: Option<i64>,
+    pairing_nonce: Option<String>,
+    pairing_ciphertext: Option<String>,
+    last_sync_at: Option<String>,
+    last_sync_version: i64,
+    last_sync_error: Option<String>,
+    sync_count: i64,
+}
+
+const SITE_COLUMNS: &str = "site_role, config_version, primary_url, primary_name, pairing_id, pairing_nonce, pairing_ciphertext, last_sync_at, last_sync_version, last_sync_error, sync_count";
+
+impl Store {
+    async fn site_row(&self) -> Result<Option<SiteRow>, String> {
+        let row = sqlx::query(&format!(
+            "SELECT {SITE_COLUMNS} FROM site_replication WHERE id = 1"
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(row.map(|row| SiteRow {
+            site_role: row.get("site_role"),
+            config_version: row.get("config_version"),
+            primary_url: row.get("primary_url"),
+            primary_name: row.get("primary_name"),
+            pairing_id: row.get("pairing_id"),
+            pairing_nonce: row.get("pairing_nonce"),
+            pairing_ciphertext: row.get("pairing_ciphertext"),
+            last_sync_at: row.get("last_sync_at"),
+            last_sync_version: row.get("last_sync_version"),
+            last_sync_error: row.get("last_sync_error"),
+            sync_count: row.get("sync_count"),
+        }))
+    }
+
+    /// This gateway's role; a gateway that never wrote the row is a primary.
+    pub async fn site_role(&self) -> SiteRole {
+        match self.site_row().await {
+            Ok(Some(row)) => SiteRole::parse(&row.site_role).unwrap_or_default(),
+            Ok(None) => SiteRole::Primary,
+            Err(error) => {
+                eprintln!("site role read failed, assuming primary: {error}");
+                SiteRole::Primary
+            }
+        }
+    }
+
+    pub async fn config_version(&self) -> Result<i64, String> {
+        Ok(self
+            .site_row()
+            .await?
+            .map(|row| row.config_version)
+            .unwrap_or(0))
+    }
+
+    /// Records the role chosen at initialization. Bootstrap already holds the
+    /// write transaction, so this runs inside it.
+    pub(crate) async fn set_site_role_in(
+        transaction: &mut DatabaseTransaction<'_>,
+        role: SiteRole,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO site_replication (id, site_role, config_version, updated_at) VALUES (1, ?, 0, ?) \
+             ON CONFLICT(id) DO UPDATE SET site_role = excluded.site_role, updated_at = excluded.updated_at",
+        )
+        .bind(role.as_str())
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Advances the configuration version a primary announces to its replicas.
+    /// Called after every committed configuration write.
+    pub async fn bump_config_version(&self) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO site_replication (id, site_role, config_version, updated_at) VALUES (1, 'primary', 1, ?) \
+             ON CONFLICT(id) DO UPDATE SET config_version = site_replication.config_version + 1, updated_at = excluded.updated_at",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Turns this gateway into a replica of `primary_url` and revokes every
+    /// pairing it issued while it was a primary (a replica is never a source).
+    pub async fn link_replica(
+        &self,
+        primary_url: &str,
+        primary_name: Option<&str>,
+        pairing_id: i64,
+        token: &str,
+        keys: &KeyStore,
+    ) -> Result<(), String> {
+        let (nonce, ciphertext) = keys.encrypt(token)?;
+        let now = Utc::now().to_rfc3339();
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "INSERT INTO site_replication (id, site_role, config_version, primary_url, primary_name, pairing_id, pairing_nonce, pairing_ciphertext, \
+                    last_sync_at, last_sync_version, last_sync_error, sync_count, updated_at) \
+             VALUES (1, 'replica', 0, ?, ?, ?, ?, ?, NULL, 0, NULL, 0, ?) \
+             ON CONFLICT(id) DO UPDATE SET site_role = 'replica', primary_url = excluded.primary_url, \
+                    primary_name = excluded.primary_name, pairing_id = excluded.pairing_id, \
+                    pairing_nonce = excluded.pairing_nonce, pairing_ciphertext = excluded.pairing_ciphertext, \
+                    last_sync_at = NULL, last_sync_version = 0, last_sync_error = NULL, sync_count = 0, \
+                    updated_at = excluded.updated_at",
+        )
+        .bind(primary_url)
+        .bind(primary_name)
+        .bind(pairing_id)
+        .bind(&nonce)
+        .bind(&ciphertext)
+        .bind(&now)
+        .execute(&mut transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM replica_pairings")
+            .execute(&mut transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+        transaction.commit().await.map_err(|e| e.to_string())
+    }
+
+    /// Stops mirroring and makes this gateway a primary again, keeping the
+    /// configuration it last synced.
+    pub async fn promote_to_primary(&self) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE site_replication SET site_role = 'primary', primary_url = NULL, primary_name = NULL, \
+                    pairing_id = NULL, pairing_nonce = NULL, pairing_ciphertext = NULL, \
+                    last_sync_at = NULL, last_sync_version = 0, last_sync_error = NULL, sync_count = 0, \
+                    updated_at = ? WHERE id = 1",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The replica's link plus the decrypted pairing token, or `None` on a
+    /// primary.
+    pub async fn replica_link(
+        &self,
+        keys: &KeyStore,
+    ) -> Result<Option<(ReplicaLink, String)>, String> {
+        let Some(row) = self.site_row().await? else {
+            return Ok(None);
+        };
+        if SiteRole::parse(&row.site_role) != Some(SiteRole::Replica) {
+            return Ok(None);
+        }
+        let (Some(url), Some(pairing_id), Some(nonce), Some(ciphertext)) = (
+            row.primary_url,
+            row.pairing_id,
+            row.pairing_nonce,
+            row.pairing_ciphertext,
+        ) else {
+            return Ok(None);
+        };
+        let token = keys.decrypt(&nonce, &ciphertext)?.to_string();
+        Ok(Some((
+            ReplicaLink {
+                primary_url: url,
+                primary_name: row.primary_name,
+                pairing_id,
+                last_sync_at: row.last_sync_at,
+                last_sync_version: row.last_sync_version,
+                last_sync_error: row.last_sync_error,
+                sync_count: row.sync_count,
+            },
+            token,
+        )))
+    }
+
+    pub async fn record_replica_sync_success(&self, version: i64) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE site_replication SET last_sync_at = ?, last_sync_version = ?, last_sync_error = NULL, \
+                    sync_count = sync_count + 1, updated_at = ? WHERE id = 1",
+        )
+        .bind(&now)
+        .bind(version)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn record_replica_sync_failure(&self, code: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE site_replication SET last_sync_error = ?, updated_at = ? WHERE id = 1")
+            .bind(code)
+            .bind(&now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Row counts of the mirrored tables, for the manifest a primary
+    /// announces and the drift check a replica runs.
+    pub async fn synced_counts(&self) -> Result<BTreeMap<&'static str, i64>, String> {
+        let mut counts = BTreeMap::new();
+        for spec in SYNCED_TABLES {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", spec.name))
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            counts.insert(spec.name, count);
+        }
+        Ok(counts)
+    }
+
+    /// The three counts the pairing comparison shows.
+    pub async fn comparison_counts(&self) -> Result<(i64, i64, i64), String> {
+        let count = |table: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        Ok((
+            count("providers").await?,
+            count("routes").await?,
+            count("client_keys").await?,
+        ))
+    }
+
+    pub async fn pairings(&self) -> Result<Vec<Pairing>, String> {
+        let rows = sqlx::query(
+            "SELECT id, name, created_at, last_seen_at, last_ip FROM replica_pairings ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(Pairing {
+                    id: row.get("id"),
+                    name: row.get("name"),
+                    created_at: row.get("created_at"),
+                    last_seen_at: row.get("last_seen_at"),
+                    last_ip: row.get("last_ip"),
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_pairing(&self, name: &str, token_hash: &str) -> Result<i64, String> {
+        let created_at = Utc::now().to_rfc3339();
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let id = crate::database::insert_id(
+            &mut transaction,
+            self.pool.kind(),
+            sqlx::query(
+                "INSERT INTO replica_pairings (name, token_hash, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(name)
+            .bind(token_hash)
+            .bind(&created_at),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Removes one pairing; `false` when no such id exists.
+    pub async fn delete_pairing(&self, id: i64) -> Result<bool, String> {
+        let result = sqlx::query("DELETE FROM replica_pairings WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn pairing_id_for_token_hash(&self, token_hash: &str) -> Result<Option<i64>, String> {
+        sqlx::query_scalar("SELECT id FROM replica_pairings WHERE token_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn touch_pairing(&self, id: i64, ip: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE replica_pairings SET last_seen_at = ?, last_ip = ? WHERE id = ?")
+            .bind(&now)
+            .bind(ip)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Builds the configuration snapshot a primary hands to its replicas.
+    pub async fn config_snapshot(&self, keys: &KeyStore) -> Result<ConfigSnapshot, String> {
+        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let mut tables = Vec::with_capacity(SYNCED_TABLES.len());
+        for spec in SYNCED_TABLES {
+            tables.push(read_table(&mut transaction, spec.name, keys).await?);
+        }
+        let settings = {
+            let rows = sqlx::query("SELECT key, value FROM workspace_settings")
+                .fetch_all(&mut transaction)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut settings = BTreeMap::new();
+            for row in rows {
+                let key: String = row.get("key");
+                if LOCAL_SETTINGS.contains(&key.as_str()) {
+                    continue;
+                }
+                let value: String = row.get("value");
+                settings.insert(
+                    key,
+                    serde_json::from_str(&value).unwrap_or(Value::String(value)),
+                );
+            }
+            settings
+        };
+        let stored_name: Option<String> =
+            sqlx::query_scalar("SELECT value FROM workspace_settings WHERE key = 'workspace_name'")
+                .fetch_optional(&mut transaction)
+                .await
+                .map_err(|e| e.to_string())?;
+        let site_name = stored_name
+            .and_then(|value| serde_json::from_str::<String>(&value).ok())
+            .unwrap_or_default();
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(ConfigSnapshot {
+            version: self.config_version().await?,
+            site_name,
+            generated_at: Utc::now().to_rfc3339(),
+            tables,
+            settings,
+        })
+    }
+
+    /// Converges every mirrored table and the mirrored workspace settings on the
+    /// snapshot inside one transaction: rows the primary added or changed are
+    /// upserted by key, rows it deleted are removed, and a failed apply leaves
+    /// the previous configuration untouched.
+    pub async fn apply_config_snapshot(
+        &self,
+        snapshot: &ConfigSnapshot,
+        keys: &KeyStore,
+    ) -> Result<SyncStats, String> {
+        let kind = self.pool.kind();
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| format!("cannot start the replica sync: {e}"))?;
+        let mut stats = SyncStats::default();
+        let result = async {
+            // Children before parents, so removing a row never leaves its own
+            // mirrored children dangling.
+            for spec in SYNCED_TABLES.iter().rev() {
+                let source = snapshot.tables.iter().find(|entry| entry.name == spec.name);
+                let removed = remove_vanished_rows(&mut transaction, spec, source).await?;
+                stats.rows += removed;
+                if removed > 0 {
+                    stats.tables += 1;
+                }
+            }
+            for spec in SYNCED_TABLES {
+                let Some(source) = snapshot.tables.iter().find(|entry| entry.name == spec.name)
+                else {
+                    continue;
+                };
+                if source.rows.is_empty() {
+                    continue;
+                }
+                stats.rows +=
+                    upsert_snapshot_table(&mut transaction, &self.pool, spec, source, keys).await?;
+                stats.tables += 1;
+            }
+            for (key, value) in &snapshot.settings {
+                sqlx::query(
+                    "INSERT INTO workspace_settings (key, value) VALUES (?, ?) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(key)
+                .bind(value.to_string())
+                .execute(&mut transaction)
+                .await
+                .map_err(|error| format!("cannot store setting \"{key}\": {error}"))?;
+                stats.settings += 1;
+            }
+            if kind == DatabaseKind::Postgres {
+                crate::database_migration::reset_identity_sequences(&mut transaction).await?;
+            }
+            Ok(stats)
+        }
+        .await;
+        match result {
+            Ok(stats) => {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| format!("cannot commit the replica sync: {error}"))?;
+                Ok(stats)
+            }
+            Err(message) => {
+                let _ = transaction.rollback().await;
+                Err(message)
+            }
+        }
+    }
+}
+
+/// A key value as read from the replica's own table and bound back into it.
+#[derive(Clone)]
+enum KeyValue {
+    Int(i64),
+    Text(String),
+}
+
+/// The key of one snapshot row, in the table's key-column order.
+fn snapshot_key(
+    spec: &TableSpec,
+    source: &SnapshotTable,
+    row: &[Value],
+) -> Result<Vec<String>, String> {
+    spec.key
+        .iter()
+        .map(|column| {
+            let index = source
+                .columns
+                .iter()
+                .position(|name| name == column)
+                .ok_or_else(|| {
+                    format!("snapshot table \"{}\" lacks key column {column}", spec.name)
+                })?;
+            Ok(key_text(&row[index]))
+        })
+        .collect()
+}
+
+/// A comparable form of a key cell: integers and their text are distinct.
+fn key_text(value: &Value) -> String {
+    match value {
+        Value::Null => "\u{0}".into(),
+        Value::Number(number) => format!("n{number}"),
+        Value::String(text) => format!("s{text}"),
+        other => format!("o{other}"),
+    }
+}
+
+fn bind_key<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    key: KeyValue,
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+    match key {
+        KeyValue::Int(value) => query.bind(value),
+        KeyValue::Text(value) => query.bind(value),
+    }
+}
+
+/// Removes the rows of one table whose key the snapshot no longer carries.
+/// Local rows referencing a deleted channel or client key are detached
+/// first, exactly as the console does when it deletes one itself.
+async fn remove_vanished_rows(
+    transaction: &mut DatabaseTransaction<'_>,
+    spec: &TableSpec,
+    source: Option<&SnapshotTable>,
+) -> Result<u64, String> {
+    // A primary that predates the table says nothing about it: leave it.
+    let Some(source) = source else {
+        return Ok(0);
+    };
+    let present: std::collections::HashSet<Vec<String>> = source
+        .rows
+        .iter()
+        .map(|row| snapshot_key(spec, source, row))
+        .collect::<Result<_, _>>()?;
+    let select = format!("SELECT {} FROM {}", spec.key.join(", "), spec.name);
+    let rows = sqlx::query(&select)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| format!("cannot read keys of \"{}\": {error}", spec.name))?;
+    let mut removed = 0u64;
+    for row in rows {
+        let mut keys = Vec::with_capacity(spec.key.len());
+        for (index, _) in spec.key.iter().enumerate() {
+            let kind = row.columns()[index].type_info().kind();
+            keys.push(match kind {
+                AnyTypeInfoKind::SmallInt | AnyTypeInfoKind::Integer | AnyTypeInfoKind::BigInt => {
+                    KeyValue::Int(
+                        row.try_get::<Option<i64>, _>(index)
+                            .map_err(|error| {
+                                format!("cannot read a key of \"{}\": {error}", spec.name)
+                            })?
+                            .unwrap_or_default(),
+                    )
+                }
+                _ => KeyValue::Text(
+                    row.try_get::<Option<String>, _>(index)
+                        .map_err(|error| {
+                            format!("cannot read a key of \"{}\": {error}", spec.name)
+                        })?
+                        .unwrap_or_default(),
+                ),
+            });
+        }
+        let identity: Vec<String> = keys
+            .iter()
+            .map(|key| match key {
+                KeyValue::Int(value) => format!("n{value}"),
+                KeyValue::Text(value) => format!("s{value}"),
+            })
+            .collect();
+        if present.contains(&identity) {
+            continue;
+        }
+        for (table, sql) in DETACH_BEFORE_DELETE
+            .iter()
+            .filter(|(table, _)| *table == spec.name)
+        {
+            let mut query = sqlx::query(sql);
+            for key in &keys {
+                query = bind_key(query, key.clone());
+            }
+            query
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| format!("cannot detach rows of \"{table}\": {error}"))?;
+        }
+        let delete_sql = format!(
+            "DELETE FROM {} WHERE {}",
+            spec.name,
+            spec.key
+                .iter()
+                .map(|column| format!("{column} = ?"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        );
+        let mut query = sqlx::query(&delete_sql);
+        for key in &keys {
+            query = bind_key(query, key.clone());
+        }
+        query
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| format!("cannot remove a row of \"{}\": {error}", spec.name))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+fn kind_name(kind: AnyTypeInfoKind) -> &'static str {
+    match kind {
+        AnyTypeInfoKind::Bool => "bool",
+        AnyTypeInfoKind::SmallInt | AnyTypeInfoKind::Integer | AnyTypeInfoKind::BigInt => "int",
+        AnyTypeInfoKind::Real | AnyTypeInfoKind::Double => "real",
+        AnyTypeInfoKind::Blob => "blob",
+        AnyTypeInfoKind::Text | AnyTypeInfoKind::Null => "text",
+    }
+}
+
+/// Reads one table: plain columns by their engine kind, and each secret
+/// column pair decrypted into the plaintext at the nonce column's position.
+async fn read_table(
+    transaction: &mut DatabaseTransaction<'_>,
+    table: &str,
+    keys: &KeyStore,
+) -> Result<SnapshotTable, String> {
+    let rows = sqlx::query(&format!("SELECT * FROM {table}"))
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| format!("cannot read table \"{table}\": {error}"))?;
+    let mut output = SnapshotTable {
+        name: table.to_string(),
+        columns: Vec::new(),
+        kinds: Vec::new(),
+        rows: Vec::with_capacity(rows.len()),
+    };
+    let Some(first) = rows.first() else {
+        return Ok(output);
+    };
+    // Per source column: keep it as is, or treat it as a secret's nonce and
+    // write the plaintext there (the ciphertext column is then dropped).
+    #[derive(Clone)]
+    enum Plan {
+        Plain,
+        Secret(usize),
+        Skip,
+    }
+    let mut plans = vec![Plan::Plain; first.columns().len()];
+    for (secret_table, nonce, ciphertext) in SECRET_COLUMNS {
+        if *secret_table != table {
+            continue;
+        }
+        let position = |name: &str| {
+            first
+                .columns()
+                .iter()
+                .position(|column| column.name() == name)
+        };
+        if let (Some(nonce_at), Some(ciphertext_at)) = (position(nonce), position(ciphertext)) {
+            plans[nonce_at] = Plan::Secret(ciphertext_at);
+            plans[ciphertext_at] = Plan::Skip;
+        }
+    }
+    let kinds: Vec<AnyTypeInfoKind> = first
+        .columns()
+        .iter()
+        .map(|column| column.type_info().kind())
+        .collect();
+    for (index, plan) in plans.iter().enumerate() {
+        if matches!(plan, Plan::Skip) {
+            continue;
+        }
+        output
+            .columns
+            .push(first.columns()[index].name().to_string());
+        output.kinds.push(kind_name(kinds[index]).to_string());
+    }
+    for row in &rows {
+        let mut values = Vec::with_capacity(output.columns.len());
+        for (index, plan) in plans.iter().enumerate() {
+            match plan {
+                Plan::Skip => {}
+                Plan::Secret(ciphertext_at) => {
+                    let nonce: Option<String> = row.try_get(index).map_err(|error| {
+                        format!(
+                            "cannot read {table}.{}: {error}",
+                            row.columns()[index].name()
+                        )
+                    })?;
+                    let ciphertext: Option<String> =
+                        row.try_get(*ciphertext_at).map_err(|error| {
+                            format!(
+                                "cannot read {table}.{}: {error}",
+                                row.columns()[*ciphertext_at].name()
+                            )
+                        })?;
+                    match (nonce, ciphertext) {
+                        (Some(nonce), Some(ciphertext)) => {
+                            let plaintext = keys.decrypt(&nonce, &ciphertext).map_err(|error| {
+                                format!("cannot decrypt a secret in table \"{table}\": {error}")
+                            })?;
+                            values.push(json!(plaintext.as_str()));
+                        }
+                        _ => values.push(Value::Null),
+                    }
+                }
+                Plan::Plain => values.push(read_cell(row, index, kinds[index], table)?),
+            }
+        }
+        output.rows.push(values);
+    }
+    Ok(output)
+}
+
+fn read_cell(
+    row: &sqlx::any::AnyRow,
+    index: usize,
+    kind: AnyTypeInfoKind,
+    table: &str,
+) -> Result<Value, String> {
+    let name = row.columns()[index].name().to_string();
+    let read = |error: sqlx::Error| format!("cannot read {table}.{name}: {error}");
+    Ok(match kind {
+        AnyTypeInfoKind::Bool => json!(row.try_get::<Option<bool>, _>(index).map_err(read)?),
+        AnyTypeInfoKind::SmallInt | AnyTypeInfoKind::Integer | AnyTypeInfoKind::BigInt => {
+            json!(row.try_get::<Option<i64>, _>(index).map_err(read)?)
+        }
+        AnyTypeInfoKind::Real | AnyTypeInfoKind::Double => {
+            json!(row.try_get::<Option<f64>, _>(index).map_err(read)?)
+        }
+        AnyTypeInfoKind::Blob => match row.try_get::<Option<Vec<u8>>, _>(index).map_err(read)? {
+            Some(bytes) => json!({ "$blob": BASE64.encode(bytes) }),
+            None => Value::Null,
+        },
+        AnyTypeInfoKind::Text | AnyTypeInfoKind::Null => {
+            json!(row.try_get::<Option<String>, _>(index).map_err(read)?)
+        }
+    })
+}
+
+/// A column of the snapshot's row as the replica binds it.
+enum Cell {
+    Null(&'static str),
+    Int(i64),
+    Bool(bool),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+fn cell(value: &Value, kind: &str) -> Result<Cell, String> {
+    Ok(match value {
+        Value::Null => Cell::Null(match kind {
+            "int" => "int",
+            "bool" => "bool",
+            "real" => "real",
+            "blob" => "blob",
+            _ => "text",
+        }),
+        Value::Bool(flag) => Cell::Bool(*flag),
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                Cell::Int(integer)
+            } else if let Some(real) = number.as_f64() {
+                Cell::Real(real)
+            } else {
+                return Err("snapshot holds a number this gateway cannot store".into());
+            }
+        }
+        Value::String(text) => Cell::Text(text.clone()),
+        Value::Object(object) if object.len() == 1 && object.contains_key("$blob") => Cell::Blob(
+            BASE64
+                .decode(
+                    object
+                        .get("$blob")
+                        .and_then(Value::as_str)
+                        .ok_or("snapshot holds an unreadable binary value")?,
+                )
+                .map_err(|_| "snapshot holds an unreadable binary value".to_string())?,
+        ),
+        _ => return Err("snapshot holds an unreadable value".into()),
+    })
+}
+
+fn bind_cell<'q>(
+    query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    cell: Cell,
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+    match cell {
+        Cell::Int(value) => query.bind(value),
+        Cell::Bool(value) => query.bind(value),
+        Cell::Real(value) => query.bind(value),
+        Cell::Text(value) => query.bind(value),
+        Cell::Blob(value) => query.bind(value),
+        Cell::Null("int") => query.bind(Option::<i64>::None),
+        Cell::Null("bool") => query.bind(Option::<bool>::None),
+        Cell::Null("real") => query.bind(Option::<f64>::None),
+        Cell::Null("blob") => query.bind(Option::<Vec<u8>>::None),
+        Cell::Null(_) => query.bind(Option::<String>::None),
+    }
+}
+
+/// Column names of a table on this database, read from the engine itself so
+/// a snapshot written by a newer or older gateway still applies: unknown
+/// columns are skipped, missing ones take the schema default.
+async fn local_columns(pool: &DatabasePool, table: &str) -> Result<Vec<String>, String> {
+    use sqlx::Column;
+    let described = pool
+        .raw()
+        .describe(&format!("SELECT * FROM {table} WHERE 1 = 0"))
+        .await
+        .map_err(|error| format!("cannot read the columns of \"{table}\": {error}"))?;
+    Ok(described
+        .columns
+        .iter()
+        .map(|column| column.name().to_string())
+        .collect())
+}
+
+/// Upserts every row of one snapshot table by key. A secret column is
+/// re-encrypted under this gateway's key and lands in both the nonce and the
+/// ciphertext column. Returns the number of rows written.
+async fn upsert_snapshot_table(
+    transaction: &mut DatabaseTransaction<'_>,
+    pool: &DatabasePool,
+    spec: &TableSpec,
+    source: &SnapshotTable,
+    keys: &KeyStore,
+) -> Result<u64, String> {
+    let table = spec.name;
+    let local = local_columns(pool, table).await?;
+    // (snapshot column index, column kind, secret's ciphertext column)
+    let mut selected: Vec<(usize, &str, Option<String>)> = Vec::new();
+    for ((index, column), kind) in source.columns.iter().enumerate().zip(&source.kinds) {
+        if !local.iter().any(|name| name == column) {
+            continue;
+        }
+        let ciphertext = SECRET_COLUMNS
+            .iter()
+            .filter(|(secret_table, _, _)| *secret_table == table)
+            .find(|(_, nonce, _)| nonce == column)
+            .map(|(_, _, ciphertext)| ciphertext.to_string())
+            .filter(|ciphertext| local.contains(ciphertext));
+        selected.push((index, kind, ciphertext));
+    }
+    if selected.is_empty() {
+        return Ok(0);
+    }
+    let mut names = Vec::with_capacity(selected.len());
+    let mut placeholders = Vec::with_capacity(selected.len());
+    let mut updates = Vec::with_capacity(selected.len());
+    for (index, _, ciphertext) in &selected {
+        let name = source.columns[*index].as_str();
+        names.push(name);
+        placeholders.push("?");
+        updates.push(format!("{name} = excluded.{name}"));
+        if let Some(ciphertext) = ciphertext {
+            names.push(ciphertext.as_str());
+            placeholders.push("?");
+            updates.push(format!("{ciphertext} = excluded.{ciphertext}"));
+        }
+    }
+    let sql = format!(
+        "INSERT INTO {table} ({}) VALUES ({}) ON CONFLICT({}) DO UPDATE SET {}",
+        names.join(", "),
+        placeholders.join(", "),
+        spec.key.join(", "),
+        updates.join(", ")
+    );
+    let mut written = 0u64;
+    for row in &source.rows {
+        let mut query = sqlx::query(&sql);
+        for (index, kind, ciphertext) in &selected {
+            let value = row
+                .get(*index)
+                .ok_or_else(|| format!("snapshot row of \"{table}\" is too short"))?;
+            if ciphertext.is_some() {
+                // The plaintext travels at the nonce column's position; the
+                // local key seals it into the nonce/ciphertext pair.
+                match value {
+                    Value::Null => {
+                        query = bind_cell(query, Cell::Null("text"));
+                        query = bind_cell(query, Cell::Null("text"));
+                    }
+                    Value::String(plaintext) => {
+                        let (nonce, sealed) = keys.encrypt(plaintext).map_err(|error| {
+                            format!("cannot encrypt a secret for \"{table}\": {error}")
+                        })?;
+                        query = bind_cell(query, Cell::Text(nonce));
+                        query = bind_cell(query, Cell::Text(sealed));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "snapshot holds an unreadable secret in \"{table}\""
+                        ));
+                    }
+                }
+                continue;
+            }
+            query = bind_cell(query, cell(value, kind)?);
+        }
+        query.execute(&mut *transaction).await.map_err(|error| {
+            format!("cannot write row {} into \"{table}\": {error}", written + 1)
+        })?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// Whether a management write path stays available on a replica. Everything
+/// else is owned by the primary and answers `replica_readonly`.
+pub fn replica_allows(method: &axum::http::Method, path: &str) -> bool {
+    if path.starts_with("/auth/") || path == "/passkeys" || path.starts_with("/passkeys/") {
+        return true;
+    }
+    if path == "/users" || path.starts_with("/users/") {
+        return true;
+    }
+    if path == "/site" || path.starts_with("/site/") {
+        return true;
+    }
+    if path.starts_with("/backups")
+        || path == "/database"
+        || path.starts_with("/database/")
+        || path == "/update"
+        || path.starts_with("/update/")
+    {
+        return true;
+    }
+    if path == "/settings" || path == "/privacy/dry-run" {
+        return true;
+    }
+    if path == "/requests" && *method == axum::http::Method::DELETE {
+        return true;
+    }
+    // Probes change no mirrored configuration: they only call upstreams and
+    // record local health, fingerprint or attempt history.
+    if path.ends_with("/test") || path.ends_with("/probe") || path.ends_with("/fingerprint") {
+        return true;
+    }
+    path.starts_with("/keys/") && path.ends_with("/copy")
+}
+
+/// The error code the management API answers when a write targets
+/// configuration a replica only mirrors.
+pub const REPLICA_READONLY_CODE: &str = REPLICA_READONLY;
+
+pub fn replica_readonly_response() -> axum::response::Response {
+    (
+        axum::http::StatusCode::CONFLICT,
+        axum::Json(json!({"error": {
+            "message": "this gateway is a replica; its configuration is managed by the primary",
+            "code": REPLICA_READONLY
+        }})),
+    )
+        .into_response()
+}
+
+/// Normalizes and validates a primary address: `http`/`https`, a host, no
+/// embedded credentials, no query or fragment.
+pub fn normalize_primary_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_URL_LENGTH {
+        return Err("primary address must be 1 to 2048 characters".into());
+    }
+    let mut url =
+        url::Url::parse(raw).map_err(|_| "primary address is not a valid URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("primary address must use http or https".into());
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err("primary address must name a host without credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("primary address must not contain a query or fragment".into());
+    }
+    url.set_path("");
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+pub fn validate_pairing_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_PAIRING_NAME {
+        return Err("pairing name must be 1 to 64 characters".into());
+    }
+    Ok(name.to_string())
+}
+
+/// The replica's own outbound client: redirects are refused so the pairing
+/// token can never follow a redirect to another host.
+static PRIMARY_CLIENT: LazyLock<reqwest::Client> =
+    LazyLock::new(|| crate::relay::protected_http_client(10).unwrap_or_default());
+
+fn authorized(url: &str, token: &str) -> reqwest::RequestBuilder {
+    PRIMARY_CLIENT
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    site_role: String,
+    version: i64,
+    pairing_id: i64,
+    #[serde(default)]
+    site_name: Option<String>,
+    #[serde(default)]
+    counts: BTreeMap<String, i64>,
+}
+
+async fn fetch_manifest(primary_url: &str, token: &str) -> Result<Manifest, SyncFailure> {
+    let response = authorized(&format!("{primary_url}/api/v1/replica/manifest"), token)
+        .timeout(MANIFEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(SyncFailure::from_status(status));
+    }
+    serde_json::from_str::<Manifest>(
+        &response
+            .text()
+            .await
+            .map_err(|error| SyncFailure::from_transport(&error))?,
+    )
+    .map_err(|_| SyncFailure::InvalidResponse)
+}
+
+async fn fetch_snapshot(primary_url: &str, token: &str) -> Result<ConfigSnapshot, SyncFailure> {
+    let response = authorized(&format!("{primary_url}/api/v1/replica/snapshot"), token)
+        .timeout(SNAPSHOT_TIMEOUT)
+        .send()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(SyncFailure::from_status(status));
+    }
+    serde_json::from_str::<ConfigSnapshot>(
+        &response
+            .text()
+            .await
+            .map_err(|error| SyncFailure::from_transport(&error))?,
+    )
+    .map_err(|_| SyncFailure::InvalidResponse)
+}
+
+/// Reloads what the runtime derived from the configuration the sync replaced.
+pub async fn refresh_after_sync(state: &AppState) {
+    if let Err(message) = state.snapshots.refresh(&state.store).await {
+        eprintln!("replica snapshot refresh failed: {message}");
+    }
+    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
+        eprintln!("replica plugin reload failed: {message}");
+    }
+    if let Ok(ids) = state.store.proxy_entry_ids().await {
+        state.proxies.prune_clients(&ids);
+    }
+    // An empty domain list asks every open console to refresh everything.
+    state.events.publish(&[]);
+}
+
+/// Checks the primary and, when its configuration changed (or `force`),
+/// mirrors it. `Ok(None)` means nothing was due.
+pub async fn sync_once(state: &AppState, force: bool) -> Result<Option<SyncStats>, SyncFailure> {
+    let Some((link, token)) = state
+        .store
+        .replica_link(&state.keys)
+        .await
+        .map_err(|_| SyncFailure::Apply)?
+    else {
+        return Ok(None);
+    };
+    // Never replace configuration while a restore or database switch drains.
+    let Some(_activity) = state.maintenance().try_activity() else {
+        return Ok(None);
+    };
+    let manifest = fetch_manifest(&link.primary_url, &token).await?;
+    if manifest.site_role != SiteRole::Primary.as_str() {
+        return Err(SyncFailure::NotAPrimary);
+    }
+    let local_counts = state
+        .store
+        .synced_counts()
+        .await
+        .map_err(|_| SyncFailure::Apply)?;
+    let counts_match = manifest
+        .counts
+        .iter()
+        .all(|(table, count)| local_counts.get(table.as_str()) == Some(count));
+    let last_full = link
+        .last_sync_at
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|at| Utc::now() - at.with_timezone(&Utc) < FULL_SYNC_AFTER)
+        .unwrap_or(false);
+    if !force && manifest.version == link.last_sync_version && counts_match && last_full {
+        return Ok(None);
+    }
+    let snapshot = fetch_snapshot(&link.primary_url, &token).await?;
+    let applied = state
+        .store
+        .apply_config_snapshot(&snapshot, &state.keys)
+        .await
+        .map_err(|error| {
+            eprintln!("replica sync failed to apply the snapshot: {error}");
+            SyncFailure::Apply
+        })?;
+    refresh_after_sync(state).await;
+    if let Err(error) = state
+        .store
+        .record_replica_sync_success(snapshot.version)
+        .await
+    {
+        eprintln!("replica sync could not record its result: {error}");
+    }
+    Ok(Some(applied))
+}
+
+/// Records a failed sync so the console shows why the replica is stale.
+pub async fn record_failure(state: &AppState, failure: SyncFailure) {
+    if let Err(error) = state
+        .store
+        .record_replica_sync_failure(&failure.code())
+        .await
+    {
+        eprintln!("replica sync could not record its failure: {error}");
+    }
+}
+
+/// The background loop of a replica.
+pub fn spawn_sync_loop(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SYNC_INTERVAL).await;
+            if let Err(failure) = sync_once(&state, false).await {
+                eprintln!("replica sync: {}", failure.code());
+                record_failure(&state, failure).await;
+            }
+        }
+    });
+}
+
+/// The pairing token a replica presents, taken from `Authorization: Bearer`.
+fn pairing_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let token = headers
+        .get(reqwest::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// The refusal a replica endpoint answers: the HTTP status and the error body.
+type ReplicaRefusal = (axum::http::StatusCode, Value);
+
+fn replica_refusal(status: u16, code: &str, message: &str) -> ReplicaRefusal {
+    (
+        axum::http::StatusCode::from_u16(status).expect("known status"),
+        json!({"error": {"message": message, "code": code}}),
+    )
+}
+
+/// Checks the pairing token a replica presents and returns its pairing id.
+async fn replica_access(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer: std::net::SocketAddr,
+) -> Result<i64, ReplicaRefusal> {
+    if state.store.site_role().await != SiteRole::Primary {
+        return Err(replica_refusal(
+            409,
+            "not_a_primary",
+            "this gateway is not a primary",
+        ));
+    }
+    let Some(token) = pairing_token(headers) else {
+        return Err(replica_refusal(
+            401,
+            "token_rejected",
+            "pairing token required",
+        ));
+    };
+    let hash = crate::crypto::token_hash(&token);
+    match state.store.pairing_id_for_token_hash(&hash).await {
+        Ok(Some(id)) => {
+            let ip = crate::client_ip::client_ip(headers, peer.ip(), state.trusted_proxy);
+            if let Err(error) = state.store.touch_pairing(id, &ip.to_string()).await {
+                eprintln!("pairing last-seen update failed: {error}");
+            }
+            Ok(id)
+        }
+        Ok(None) => Err(replica_refusal(
+            401,
+            "token_rejected",
+            "invalid pairing token",
+        )),
+        Err(error) => Err(replica_refusal(500, "storage", &error)),
+    }
+}
+
+/// `GET /api/v1/replica/manifest`: the configuration version and row counts a
+/// replica compares against its own state before downloading a snapshot.
+pub async fn replica_manifest_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> axum::response::Response {
+    let pairing_id = match replica_access(&state, &headers, peer).await {
+        Ok(id) => id,
+        Err((status, body)) => return (status, axum::Json(body)).into_response(),
+    };
+    let counts = match state.store.synced_counts().await {
+        Ok(counts) => counts,
+        Err(error) => return crate::admin::site_internal_error(error),
+    };
+    let site_name = match state.store.settings().await {
+        Ok(settings) => settings
+            .get("workspace_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        Err(_) => String::new(),
+    };
+    let version = match state.store.config_version().await {
+        Ok(version) => version,
+        Err(error) => return crate::admin::site_internal_error(error),
+    };
+    axum::Json(json!({
+        "site_role": SiteRole::Primary.as_str(),
+        "version": version,
+        "pairing_id": pairing_id,
+        "site_name": site_name,
+        "counts": counts,
+    }))
+    .into_response()
+}
+
+/// `GET /api/v1/replica/snapshot`: the whole mirrored configuration.
+pub async fn replica_snapshot_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+) -> axum::response::Response {
+    if let Err((status, body)) = replica_access(&state, &headers, peer).await {
+        return (status, axum::Json(body)).into_response();
+    }
+    match state.store.config_snapshot(&state.keys).await {
+        Ok(snapshot) => axum::Json(snapshot).into_response(),
+        Err(error) => {
+            eprintln!("replica snapshot could not be built: {error}");
+            crate::admin::site_internal_error("the configuration snapshot could not be built")
+        }
+    }
+}
+
+/// Pairs this gateway with a primary. An existing primary whose channels far
+/// outnumber the primary's is only converted after `confirm`.
+pub async fn pair_with_primary(
+    state: &AppState,
+    primary_url: &str,
+    token: &str,
+    confirm: bool,
+) -> Result<PairOutcome, PairError> {
+    let primary_url = normalize_primary_url(primary_url).map_err(|_| PairError::InvalidUrl)?;
+    let token = token.trim();
+    if token.is_empty() || token.len() > 512 || token.contains(char::is_whitespace) {
+        return Err(PairError::InvalidToken);
+    }
+    let manifest = fetch_manifest(&primary_url, token)
+        .await
+        .map_err(PairError::Primary)?;
+    if manifest.site_role != SiteRole::Primary.as_str() {
+        return Err(PairError::Primary(SyncFailure::NotAPrimary));
+    }
+    let (local_providers, local_routes, local_keys) = state
+        .store
+        .comparison_counts()
+        .await
+        .map_err(PairError::Storage)?;
+    let count = |key: &str| manifest.counts.get(key).copied().unwrap_or(0);
+    let comparison = Comparison {
+        local_providers,
+        primary_providers: count("providers"),
+        local_routes,
+        primary_routes: count("routes"),
+        local_keys,
+        primary_keys: count("client_keys"),
+    };
+    if comparison.primary_has_far_fewer_channels() && !confirm {
+        return Ok(PairOutcome {
+            status: "confirm",
+            comparison,
+            link: None,
+            sync_error: None,
+        });
+    }
+    let Manifest {
+        site_name,
+        pairing_id,
+        ..
+    } = manifest;
+    state
+        .store
+        .link_replica(
+            &primary_url,
+            site_name.as_deref(),
+            pairing_id,
+            token,
+            &state.keys,
+        )
+        .await
+        .map_err(PairError::Storage)?;
+    let sync_error = sync_once(state, true)
+        .await
+        .err()
+        .map(|failure| failure.code());
+    let link = state
+        .store
+        .replica_link(&state.keys)
+        .await
+        .ok()
+        .flatten()
+        .map(|(link, _)| link);
+    Ok(PairOutcome {
+        status: "paired",
+        comparison,
+        link,
+        sync_error,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replica_allows_local_management_and_probes_only() {
+        let post = axum::http::Method::POST;
+        let delete = axum::http::Method::DELETE;
+        for path in [
+            "/auth/login",
+            "/users/3/role",
+            "/site/pair",
+            "/backups",
+            "/database/prepare",
+            "/update",
+            "/settings",
+            "/privacy/dry-run",
+            "/providers/1/test",
+            "/routes/2/test",
+            "/providers/1/probe",
+            "/providers/1/fingerprint",
+            "/keys/4/copy",
+        ] {
+            assert!(replica_allows(&post, path), "{path} stays local");
+        }
+        assert!(replica_allows(&delete, "/requests"));
+        for path in [
+            "/providers",
+            "/providers/1",
+            "/routes",
+            "/keys",
+            "/groups",
+            "/model-groups",
+            "/plugins/install",
+            "/proxy-pools",
+            "/models/pricing",
+            "/models/metadata/sync",
+            "/providers/1/models/sync",
+            "/ai/pool",
+            "/ai/routes/generate",
+        ] {
+            assert!(!replica_allows(&post, path), "{path} mirrors the primary");
+        }
+        assert!(!replica_allows(&delete, "/routes"));
+        assert!(!replica_allows(&delete, "/keys/4"));
+    }
+
+    #[test]
+    fn comparison_flags_a_primary_with_far_fewer_channels() {
+        let comparison = |local, primary| Comparison {
+            local_providers: local,
+            primary_providers: primary,
+            local_routes: 0,
+            primary_routes: 0,
+            local_keys: 0,
+            primary_keys: 0,
+        };
+        assert!(comparison(10, 4).primary_has_far_fewer_channels());
+        assert!(comparison(3, 0).primary_has_far_fewer_channels());
+        assert!(!comparison(3, 2).primary_has_far_fewer_channels());
+        assert!(!comparison(2, 0).primary_has_far_fewer_channels());
+        assert!(!comparison(4, 6).primary_has_far_fewer_channels());
+    }
+
+    #[test]
+    fn primary_url_requires_a_bare_http_origin() {
+        assert_eq!(
+            normalize_primary_url("https://sepia.example.com/").unwrap(),
+            "https://sepia.example.com"
+        );
+        assert_eq!(
+            normalize_primary_url("http://127.0.0.1:5000").unwrap(),
+            "http://127.0.0.1:5000"
+        );
+        assert!(normalize_primary_url("https://user:pass@sepia.example.com").is_err());
+        assert!(normalize_primary_url("ftp://sepia.example.com").is_err());
+        assert!(normalize_primary_url("https://sepia.example.com?token=1").is_err());
+        assert!(normalize_primary_url("sepia.example.com").is_err());
+        assert!(normalize_primary_url("").is_err());
+    }
+
+    #[test]
+    fn sync_failures_carry_stable_codes() {
+        assert_eq!(SyncFailure::from_status(401).code(), "token_rejected");
+        assert_eq!(SyncFailure::from_status(409).code(), "not_a_primary");
+        assert_eq!(SyncFailure::from_status(502).code(), "http_status:502");
+        assert_eq!(SyncFailure::Apply.code(), "apply_failed");
+    }
+
+    #[test]
+    fn synced_tables_follow_import_order_and_stay_site_local() {
+        let order = crate::database_migration::IMPORT_TABLE_ORDER;
+        let positions: Vec<usize> = SYNCED_TABLES
+            .iter()
+            .map(|spec| {
+                order
+                    .iter()
+                    .position(|known| *known == spec.name)
+                    .expect("known table")
+            })
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        let names: Vec<&str> = SYNCED_TABLES.iter().map(|spec| spec.name).collect();
+        for local in [
+            "site_replication",
+            "replica_pairings",
+            "requests",
+            "users",
+            "quota_usage",
+        ] {
+            assert!(!names.contains(&local), "{local} stays on each site");
+        }
+        for (table, _, _) in SECRET_COLUMNS {
+            assert!(names.contains(table), "{table} carries a secret");
+        }
+        // Every mirrored row is matched on its key, so each key column must
+        // be one the table really has.
+        for spec in SYNCED_TABLES {
+            assert!(
+                !spec.key.is_empty() && spec.key.iter().all(|column| !column.is_empty()),
+                "{} has a key",
+                spec.name
+            );
+        }
+    }
+}

@@ -1,6 +1,9 @@
 import { splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from './key-policy.ts'
 import { readCache } from './read-cache.ts'
 import { requestPrivacy } from './privacy.ts'
+import { translations, type TranslationKey } from './i18n.ts'
+import { readBrowserSettings } from './settings.ts'
+import { translate } from './translation.ts'
 import type { HeaderRule, ParamDefaultRule, ParamReplaceRule, PromptReplaceRule } from './rewrite'
 import type { AttemptRecord, Plugin, ProtocolType, Provider, ProviderModelSyncStatus, RequestRecord, RouteRule } from './workspace'
 import { clampWeight, normalizeRouteStrategy } from './route-strategy.ts'
@@ -39,6 +42,30 @@ export type ApiProxyEntry = { id: number; pool_id: number; scheme: string; host:
 export type ApiProxyHealth = { consecutive_failures: number; cooldown_until: string | null; last_error: string; last_latency_ms: number | null }
 export type ApiProxySubscription = { id: number; pool_id: number; url_masked: string; format: string; refresh_seconds: number; enabled: boolean; last_refreshed_at: string | null; last_error: string; last_imported: number; last_skipped: number }
 export type ApiTunnelStatus = { state: string; binary_path: string; version: string; error: string; entries: number; ready: number }
+
+/**
+ * Gateway answers whose reason the console names in the operator's language
+ * (`code` → translation key). Every other message is shown as the gateway
+ * wrote it, so the mapping stays the single place that decides.
+ */
+const describedErrors: Record<string, TranslationKey> = {
+  replica_readonly: 'replicaReadonlyNotice',
+}
+
+function describeGatewayError(message: string, code?: string): string {
+  const key = code ? describedErrors[code] : undefined
+  if (!key) return message
+  try {
+    return translate(
+      translations,
+      readBrowserSettings(localStorage.getItem('sepia.workspace.v1')).language as Parameters<typeof translate>[1],
+      key,
+    )
+  } catch {
+    // No browser storage (tests, server-side renders): the gateway's own words.
+    return message
+  }
+}
 
 export class ApiError extends Error {
   readonly status: number
@@ -80,7 +107,11 @@ export function apiClient(fetcher: typeof fetch = fetch) {
       const detail = typeof body === 'object' && body !== null && 'error' in body
         ? (body.error as { message?: string; code?: string } | null)
         : null
-      throw new ApiError(detail?.message || `Request failed (${response.status})`, response.status, detail?.code)
+      throw new ApiError(
+        describeGatewayError(detail?.message || `Request failed (${response.status})`, detail?.code),
+        response.status,
+        detail?.code,
+      )
     }
     return body as T
   }

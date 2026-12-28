@@ -455,6 +455,20 @@ impl Store {
         supplied_token: &str,
         expected_token: &str,
     ) -> Result<(), String> {
+        self.bootstrap_with_role(username, password, supplied_token, expected_token, None)
+            .await
+    }
+    /// Initializes the first administrator and, when `site_role` is given,
+    /// records the primary/replica choice in the same transaction
+    /// (`replication.rs`). `None` keeps the default primary role.
+    pub async fn bootstrap_with_role(
+        &self,
+        username: &str,
+        password: &str,
+        supplied_token: &str,
+        expected_token: &str,
+        site_role: Option<crate::replication::SiteRole>,
+    ) -> Result<(), String> {
         if self.initialized().await? {
             return Ok(());
         }
@@ -494,6 +508,9 @@ impl Store {
         .execute(&mut transaction)
         .await
         .map_err(|e| e.to_string())?;
+        if let Some(role) = site_role {
+            Self::set_site_role_in(&mut transaction, role).await?;
+        }
         transaction.commit().await.map_err(|e| e.to_string())
     }
     pub async fn login(

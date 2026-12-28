@@ -388,7 +388,10 @@ fn start_background(state: &AppState) {
         };
         loop {
             if let Some(activity) = proxy_state.maintenance().try_activity() {
-                if let Ok(due) = proxy_state.store.due_proxy_subscriptions().await {
+                // A replica mirrors the entries its primary refreshes.
+                let replica = proxy_state.store.site_role().await
+                    == sepia_gateway::replication::SiteRole::Replica;
+                if !replica && let Ok(due) = proxy_state.store.due_proxy_subscriptions().await {
                     for subscription in due {
                         let before =
                             pool_entry_fingerprint(&proxy_state.store, subscription.pool_id).await;
@@ -404,6 +407,8 @@ fn start_background(state: &AppState) {
                             != pool_entry_fingerprint(&proxy_state.store, subscription.pool_id)
                                 .await
                         {
+                            // The node list changed: replicas re-read it.
+                            let _ = proxy_state.store.bump_config_version().await;
                             proxy_state.events.publish(&["providers", "routes"]);
                         }
                     }
@@ -420,6 +425,14 @@ fn start_background(state: &AppState) {
     tokio::spawn(async move {
         loop {
             if let Some(activity) = model_sync_state.maintenance().try_activity() {
+                // A replica mirrors the model lists its primary syncs.
+                if model_sync_state.store.site_role().await
+                    == sepia_gateway::replication::SiteRole::Replica
+                {
+                    drop(activity);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
                 match model_sync_state.store.due_provider_model_syncs().await {
                     Ok(provider_ids) => {
                         for provider_id in provider_ids {
@@ -452,6 +465,8 @@ fn start_background(state: &AppState) {
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
+    // A replica checks its primary for a newer configuration.
+    sepia_gateway::replication::spawn_sync_loop(state.clone());
     let backup_state = state.clone();
     tokio::spawn(async move {
         loop {

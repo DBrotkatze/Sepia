@@ -1,0 +1,581 @@
+//! Primary / replica site roles (`backend/src/replication.rs`): a replica
+//! mirrors its primary's configuration — channels with their upstream
+//! secrets, routes, client keys and workspace settings — re-encrypted under
+//! its own master key, refuses configuration writes of its own, detects
+//! changes and can be promoted back to a primary.
+
+use axum::{Router, response::IntoResponse, routing::any};
+use sepia_gateway::{
+    KeyStore,
+    server::{AppState, app},
+    store::Store,
+};
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use tokio::net::TcpListener;
+
+const PASSWORD: &str = "correct horse";
+
+async fn serve(router: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
+    address
+}
+
+/// Chat upstream that only serves `gpt-a` to the single key `gpt-key`.
+async fn chat_upstream() -> SocketAddr {
+    let handler = any(|request: axum::extract::Request| async move {
+        let path = request.uri().path().to_string();
+        let secret = request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let _ = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        if secret != "Bearer gpt-key" {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        if path.ends_with("/models") {
+            return axum::Json(json!({"data":[{"id":"gpt-a"}]})).into_response();
+        }
+        axum::Json(json!({"id":"chat_1","model":"gpt-a","choices":[{"index":0,"message":{"role":"assistant","content":"mirror pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":1}}))
+            .into_response()
+    });
+    serve(Router::new().fallback(handler)).await
+}
+
+struct Gateway {
+    address: SocketAddr,
+    store: Store,
+    state: AppState,
+    cookie: String,
+}
+
+impl Gateway {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+    async fn request(&self, method: reqwest::Method, path: &str, body: Value) -> (u16, Value) {
+        let response = reqwest::Client::new()
+            .request(method.clone(), self.url(path))
+            .header("cookie", &self.cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap_or_default();
+        let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        (status, value)
+    }
+    async fn get(&self, path: &str) -> Value {
+        self.request(reqwest::Method::GET, path, Value::Null)
+            .await
+            .1
+    }
+}
+
+/// A gateway initialized with the given role and signed in as administrator.
+async fn gateway(name: &str, role: Option<&str>, master: [u8; 32]) -> Gateway {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("site.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.keys = KeyStore::from_backup_master(master);
+    let address = serve(app(state.clone())).await;
+    let client = reqwest::Client::new();
+    let mut bootstrap =
+        json!({"username":"admin","password":PASSWORD,"token":state.bootstrap_token});
+    if let Some(role) = role {
+        bootstrap["site_role"] = json!(role);
+    }
+    let response = client
+        .post(format!("http://{address}/api/v1/auth/bootstrap"))
+        .json(&bootstrap)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "bootstrap of {name}");
+    let login = client
+        .post(format!("http://{address}/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), 200, "login of {name}");
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    Gateway {
+        address,
+        store,
+        state,
+        cookie,
+    }
+}
+
+async fn create_provider(gateway: &Gateway, name: &str, endpoint: &str) -> i64 {
+    let (status, body) = gateway
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/providers",
+            json!({"name":name,"protocol":"openai","endpoint":endpoint,"models":["gpt-a"],"secret":"gpt-key","group_id":"official","enabled":true}),
+        )
+        .await;
+    assert_eq!(status, 200, "provider {name}: {body}");
+    body["id"].as_i64().unwrap()
+}
+
+async fn issue_pairing(gateway: &Gateway, name: &str) -> (i64, String) {
+    let (status, body) = gateway
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/site/pairings",
+            json!({"name":name}),
+        )
+        .await;
+    assert_eq!(status, 201, "pairing: {body}");
+    (
+        body["id"].as_i64().unwrap(),
+        body["token"].as_str().unwrap().to_string(),
+    )
+}
+
+async fn pair(replica: &Gateway, primary: &Gateway, token: &str, confirm: bool) -> Value {
+    let (status, body) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/site/pair",
+            json!({"primary_url":format!("http://{}", primary.address),"token":token,"confirm":confirm}),
+        )
+        .await;
+    assert_eq!(status, 200, "pair: {body}");
+    body
+}
+
+#[tokio::test]
+async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [1; 32]).await;
+    let replica = gateway("replica", Some("replica"), [2; 32]).await;
+
+    // The chosen role is visible before and after pairing; the session
+    // carries it so the console can mark the site read-only.
+    assert_eq!(replica.get("/api/v1/site").await["role"], "replica");
+    assert_eq!(primary.get("/api/v1/site").await["role"], "primary");
+    let session: Value = reqwest::Client::new()
+        .get(replica.url("/api/v1/auth/session"))
+        .header("cookie", &replica.cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session["site_role"], "replica");
+
+    let provider_id = create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (status, route) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/routes",
+            json!({"slug":"mirror-route","name":"Mirror","description":"","patterns":["mirror-route"],"candidates":[[provider_id,"gpt-a"]]}),
+        )
+        .await;
+    assert_eq!(status, 200, "route: {route}");
+    let (status, key) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/keys",
+            json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":"client-mirror-secret"}),
+        )
+        .await;
+    assert_eq!(status, 200, "key: {key}");
+    let (status, _) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/settings",
+            json!({"max_attempts":5,"workspace_name":"Primary Site"}),
+        )
+        .await;
+    assert_eq!(status, 200, "settings");
+    let (_, token) = issue_pairing(&primary, "office").await;
+
+    // A site-local setting stays the replica's own.
+    let (status, _) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/settings",
+            json!({"workspace_name":"Replica Site","max_attempts":1}),
+        )
+        .await;
+    assert_eq!(status, 200, "replica settings");
+
+    let paired = pair(&replica, &primary, &token, false).await;
+    assert_eq!(paired["status"], "paired", "{paired}");
+    let link = &paired["link"];
+    assert_eq!(link["primary_name"], "Primary Site");
+    assert!(link["sync_error"].is_null(), "{link}");
+    assert!(link["last_sync_version"].as_i64().unwrap() >= 1);
+
+    // The configuration landed on the replica.
+    let providers = replica.store.providers().await.unwrap();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].name, "mirror");
+    assert!(
+        replica
+            .store
+            .routes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|route| route.slug == "mirror-route")
+    );
+    let keys = replica.store.client_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].name, "client");
+    let settings = replica.store.settings().await.unwrap();
+    assert_eq!(
+        settings["max_attempts"],
+        json!(5),
+        "mirrored settings follow the primary"
+    );
+    assert_eq!(
+        settings["workspace_name"],
+        json!("Replica Site"),
+        "site-local settings stay"
+    );
+
+    // The replica holds a DIFFERENT master key than the primary (see
+    // `gateway`), so serving the request below proves the upstream secret was
+    // re-encrypted under the replica's own key — the primary's ciphertext
+    // would not decrypt here.
+
+    // The replica serves inference with the mirrored client key and channel.
+    let response = reqwest::Client::new()
+        .post(replica.url("/v1/chat/completions"))
+        .header("authorization", "Bearer client-mirror-secret")
+        .json(&json!({"model":"mirror-route","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "mirror pong");
+
+    // A replica refuses configuration writes; its own accounts stay editable.
+    let (status, body) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/providers",
+            json!({"name":"local","protocol":"openai","endpoint":"http://127.0.0.1:1","models":["m"],"secret":"x"}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "replica_readonly");
+    let (status, body) = replica
+        .request(reqwest::Method::POST, "/api/v1/routes", json!({"slug":"x"}))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let (status, _) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/users",
+            json!({"username":"viewer","password":PASSWORD,"role":"viewer"}),
+        )
+        .await;
+    assert_eq!(status, 200, "console accounts stay local to the replica");
+
+    // A change on the primary is picked up without a forced sync.
+    let (status, _) = primary
+        .request(
+            reqwest::Method::POST,
+            &format!("/api/v1/providers/{provider_id}/enabled"),
+            json!({"enabled":false}),
+        )
+        .await;
+    assert_eq!(status, 200, "provider toggle");
+    let applied = sepia_gateway::replication::sync_once(&replica.state, false)
+        .await
+        .unwrap()
+        .expect("the version changed");
+    assert!(applied.rows >= 1);
+    assert!(!replica.store.providers().await.unwrap()[0].enabled);
+    // Nothing else changed: the next check finds nothing to do.
+    assert!(
+        sepia_gateway::replication::sync_once(&replica.state, false)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Promotion keeps the mirrored configuration and reopens writes.
+    let (status, body) = replica
+        .request(reqwest::Method::PUT, "/api/v1/site", Value::Null)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["role"], "primary");
+    assert_eq!(replica.get("/api/v1/site").await["role"], "primary");
+    assert!(create_provider(&replica, "after-promotion", "http://127.0.0.1:1").await > 0);
+}
+
+#[tokio::test]
+async fn a_primary_with_far_more_channels_confirms_before_it_becomes_a_replica() {
+    let small = gateway("small", None, [3; 32]).await;
+    let large = gateway("large", None, [4; 32]).await;
+    create_provider(&small, "only", "http://127.0.0.1:1").await;
+    for index in 0..4 {
+        create_provider(&large, &format!("channel-{index}"), "http://127.0.0.1:1").await;
+    }
+    let (_, large_pairing) = issue_pairing(&large, "will be revoked").await;
+    let (_, small_pairing) = issue_pairing(&small, "large").await;
+
+    let asked = pair(&large, &small, &small_pairing, false).await;
+    assert_eq!(asked["status"], "confirm", "{asked}");
+    let comparison = &asked["comparison"];
+    assert_eq!(comparison["local_providers"], 4);
+    assert_eq!(comparison["primary_providers"], 1);
+    // Nothing changed yet: the gateway is still a primary with its pairing.
+    let state = large.get("/api/v1/site").await;
+    assert_eq!(state["role"], "primary");
+    assert_eq!(state["pairings"].as_array().unwrap().len(), 1);
+
+    let paired = pair(&large, &small, &small_pairing, true).await;
+    assert_eq!(paired["status"], "paired", "{paired}");
+    let state = large.get("/api/v1/site").await;
+    assert_eq!(state["role"], "replica");
+    assert!(
+        state["pairings"].as_array().unwrap().is_empty(),
+        "a replica never issues pairings"
+    );
+    assert!(
+        large.store.pairings().await.unwrap().is_empty(),
+        "the pairings it issued were revoked"
+    );
+    assert_eq!(
+        large.store.providers().await.unwrap().len(),
+        1,
+        "the primary's configuration replaced the local one"
+    );
+    assert!(
+        small
+            .store
+            .pairings()
+            .await
+            .unwrap()
+            .iter()
+            .any(|pairing| pairing.name == "large"),
+        "the primary keeps the pairing it issued"
+    );
+    assert!(!large_pairing.is_empty());
+
+    // The large gateway can no longer serve as a source.
+    let refused = reqwest::Client::new()
+        .get(large.url("/api/v1/replica/manifest"))
+        .header("authorization", format!("Bearer {large_pairing}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+}
+
+#[tokio::test]
+async fn a_revoked_pairing_stops_updates_while_the_replica_keeps_serving() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [5; 32]).await;
+    let replica = gateway("replica", Some("replica"), [6; 32]).await;
+    create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (pairing_id, token) = issue_pairing(&primary, "office").await;
+    pair(&replica, &primary, &token, false).await;
+
+    // Only the hash of the token is stored, and the wrong token is refused.
+    let wrong = reqwest::Client::new()
+        .get(primary.url("/api/v1/replica/manifest"))
+        .header("authorization", "Bearer sepia_replica_wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+    let manifest: Value = reqwest::Client::new()
+        .get(primary.url("/api/v1/replica/manifest"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manifest["pairing_id"], pairing_id);
+    assert!(manifest["counts"]["providers"].as_i64().unwrap() >= 1);
+
+    let (status, _) = primary
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/site/pairings/{pairing_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let synced = replica
+        .request(reqwest::Method::POST, "/api/v1/site/sync", Value::Null)
+        .await
+        .1;
+    assert_eq!(synced["ok"], false, "{synced}");
+    assert_eq!(synced["link"]["last_sync_error"], "token_rejected");
+    assert_eq!(
+        replica.store.providers().await.unwrap().len(),
+        1,
+        "the last configuration stays"
+    );
+    let pairings = primary.get("/api/v1/site").await["pairings"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(pairings.is_empty());
+}
+
+#[tokio::test]
+async fn sync_removes_what_the_primary_deleted_and_keeps_the_replicas_history() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [9; 32]).await;
+    let replica = gateway("replica", Some("replica"), [10; 32]).await;
+    let provider_id = create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (status, route) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/routes",
+            json!({"slug":"mirror-route","name":"Mirror","description":"","patterns":["mirror-route"],"candidates":[[provider_id,"gpt-a"]]}),
+        )
+        .await;
+    assert_eq!(status, 200, "route: {route}");
+    let (status, key) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/keys",
+            json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":"client-mirror-secret"}),
+        )
+        .await;
+    assert_eq!(status, 200, "key: {key}");
+    let key_id = key["id"].as_i64().unwrap();
+    let (_, token) = issue_pairing(&primary, "office").await;
+    pair(&replica, &primary, &token, false).await;
+
+    // The replica records its own history against the mirrored rows.
+    let response = reqwest::Client::new()
+        .post(replica.url("/v1/chat/completions"))
+        .header("authorization", "Bearer client-mirror-secret")
+        .json(&json!({"model":"mirror-route","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let requests = replica.store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let request_id = requests[0].id.clone();
+    let attempts = replica.store.attempts(&request_id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].provider_id, Some(provider_id));
+
+    // The primary removes the client key and the channel.
+    let (status, body) = primary
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/keys/{key_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "key delete: {body}");
+    let (status, body) = primary
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/providers/{provider_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "provider delete: {body}");
+    assert!(
+        primary.store.routes().await.unwrap().is_empty(),
+        "the emptied route went with its candidate"
+    );
+
+    let applied = sepia_gateway::replication::sync_once(&replica.state, false)
+        .await
+        .unwrap()
+        .expect("the version changed");
+    assert!(applied.rows >= 3, "{applied:?}");
+    assert!(replica.store.client_keys().await.unwrap().is_empty());
+    assert!(replica.store.providers().await.unwrap().is_empty());
+    assert!(replica.store.routes().await.unwrap().is_empty());
+
+    // The replica's own history survives, detached from the rows that left.
+    let requests = replica.store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let attempts = replica.store.attempts(&request_id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].provider_id, None);
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_an_unknown_role_and_an_invalid_pairing_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("site.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":PASSWORD,"token":state.bootstrap_token,"site_role":"secondary"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(!store.initialized().await.unwrap());
+
+    let primary = gateway("primary", None, [7; 32]).await;
+    let replica = gateway("replica", Some("replica"), [8; 32]).await;
+    for bad in [
+        "ftp://example.com",
+        "https://user:pass@example.com",
+        "example.com",
+    ] {
+        let (status, body) = replica
+            .request(
+                reqwest::Method::POST,
+                "/api/v1/site/pair",
+                json!({"primary_url":bad,"token":"sepia_replica_x"}),
+            )
+            .await;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "invalid_primary_url");
+    }
+    let (status, body) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/site/pair",
+            json!({"primary_url":format!("http://{}", primary.address),"token":"sepia_replica_unknown"}),
+        )
+        .await;
+    assert_eq!(status, 502, "{body}");
+    assert_eq!(body["error"]["code"], "token_rejected");
+    assert_eq!(replica.get("/api/v1/site").await["role"], "replica");
+    assert!(replica.get("/api/v1/site").await["link"].is_null());
+}

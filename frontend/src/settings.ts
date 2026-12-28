@@ -1,5 +1,6 @@
 import type { Settings } from './workspace'
 import { legacyThemePreference } from './theme.ts'
+import { isSiteLocalSetting } from './site.ts'
 
 export const defaultSettings: Settings = {
   workspace: 'Personal workspace', language: 'English', telemetry: false, updates: true,
@@ -140,6 +141,15 @@ export function parseProviderMonitorStatusCodes(value: string): number[] | null 
   const codes = parts.map((part) => Number(part))
   if (codes.some((code) => !Number.isInteger(code) || code < 100 || code > 599)) return null
   return [...new Set(codes)].sort((left, right) => left - right)
+}
+
+/**
+ * Server settings a replica may still save: the ones describing its own
+ * site (name, address, local executable). Every other server setting is
+ * mirrored from the primary and stays read-only there.
+ */
+export function siteLocalServerSettingKeys(): ServerSettingKey[] {
+  return serverSettingKeys.filter((key) => isSiteLocalSetting(serverSettingWireKeys[key]))
 }
 
 /** Only server fields the admin intentionally changed; untouched server state stays out of the PATCH. */
