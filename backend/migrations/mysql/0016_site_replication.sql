@@ -14,7 +14,7 @@ CREATE TABLE `site_replication` (
   `last_sync_version` BIGINT NOT NULL DEFAULT 0,
   `last_sync_error` VARCHAR(64) NULL,
   `sync_count` BIGINT NOT NULL DEFAULT 0,
-  `updated_at` TEXT NOT NULL DEFAULT '',
+  `updated_at` VARCHAR(64) NOT NULL DEFAULT '',
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
