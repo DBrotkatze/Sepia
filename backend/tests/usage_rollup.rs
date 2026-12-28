@@ -30,11 +30,16 @@ fn key_input(name: &str) -> UpsertClientKey {
     }
 }
 
+/// The gateway's SQLite file lives inside a `TempDir` that the caller must
+/// keep alive for as long as the database is read: dropping it deletes the
+/// directory, and on Unix the unlink succeeds even while the pools hold the
+/// file open.
 async fn harness() -> (
     String,
     reqwest::Client,
     Store,
     std::path::PathBuf,
+    tempfile::TempDir,
     tokio::task::JoinHandle<std::io::Result<()>>,
     AppState,
 ) {
@@ -87,6 +92,7 @@ async fn harness() -> (
         reqwest::Client::new(),
         store,
         path,
+        directory,
         server,
         state,
     )
@@ -167,7 +173,7 @@ async fn analytics(client: &reqwest::Client, base: &str, cookie: &str) -> Value 
 
 #[tokio::test]
 async fn closed_hours_follow_the_requests_that_were_still_in_flight_inside_them() {
-    let (base, client, store, path, _server, _state) = harness().await;
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
     let cookie = bootstrap_and_login(&client, &base).await;
     let key = store.create_client_key(key_input("rollup")).await.unwrap();
     let provider = store
@@ -248,7 +254,7 @@ async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
     use sqlx::Row;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-    let (base, client, store, path, _server, _state) = harness().await;
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
     let cookie = bootstrap_and_login(&client, &base).await;
     let mut keys = Vec::new();
     for name in ["k-one", "k-two", "k-three"] {
@@ -656,7 +662,7 @@ async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
 
 #[tokio::test]
 async fn retention_and_a_cleared_history_reach_the_rollup() {
-    let (base, client, store, path, _server, _state) = harness().await;
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
     let cookie = bootstrap_and_login(&client, &base).await;
     let key = store
         .create_client_key(key_input("retention"))
