@@ -154,6 +154,7 @@ fn parse_uri(line: &str) -> Option<FeedNode> {
         "https" => 443,
         _ => 1080,
     }) as i64;
+    crate::proxy::validate_port(port).ok()?;
     Some(FeedNode {
         scheme,
         host,
@@ -933,6 +934,15 @@ mod tests {
         assert_eq!(feed.nodes[0].port, 80);
         assert_eq!(feed.nodes[1].port, 1080);
         assert_eq!(feed.nodes[2].port, 443);
+    }
+
+    #[test]
+    fn plain_proxy_uris_with_port_zero_are_skipped() {
+        for scheme in crate::proxy::SCHEMES {
+            let feed = parse_feed("raw", &format!("{scheme}://two.example:0")).unwrap();
+            assert!(feed.nodes.is_empty(), "{scheme}");
+            assert_eq!(feed.skipped, 1, "{scheme}");
+        }
     }
 
     #[test]
