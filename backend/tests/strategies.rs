@@ -447,11 +447,12 @@ async fn strategy_and_weights_round_trip_through_management_api() {
     assert_eq!(route["weights"], json!([100, 1]));
 }
 
-/// Upstream that answers with its own tag, or 500 while `failing` is set.
+/// Upstream that answers with its own tag, or a chosen failure while `failing` is set.
 async fn flaky_upstream(
     tag: &'static str,
     hits: Arc<Mutex<Vec<&'static str>>>,
     failing: Arc<AtomicBool>,
+    failure: fn() -> axum::response::Response,
 ) -> SocketAddr {
     serve(
         Router::new().fallback(post(move |axum::Json(body): axum::Json<Value>| {
@@ -460,7 +461,7 @@ async fn flaky_upstream(
             async move {
                 hits.lock().unwrap().push(tag);
                 if failing.load(Ordering::Relaxed) {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "overloaded").into_response();
+                    return failure();
                 }
                 tagged_answer(tag, body["stream"] == true)
             }
@@ -500,8 +501,19 @@ async fn chat_history(
 async fn conversation_sticky_keeps_the_serving_candidate_per_conversation() {
     let hits = Arc::new(Mutex::new(Vec::new()));
     let failing = Arc::new(AtomicBool::new(true));
-    let first = flaky_upstream("first", hits.clone(), failing.clone()).await;
-    let second = tagged_upstream("second", hits.clone()).await;
+    let first = flaky_upstream("first", hits.clone(), failing.clone(), || {
+        (StatusCode::INTERNAL_SERVER_ERROR, "overloaded").into_response()
+    })
+    .await;
+    let truncate = Arc::new(AtomicBool::new(false));
+    let second = flaky_upstream("second", hits.clone(), truncate.clone(), || {
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        )
+            .into_response()
+    })
+    .await;
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("conversation.db"))
         .await
@@ -596,28 +608,44 @@ async fn conversation_sticky_keeps_the_serving_candidate_per_conversation() {
         ]
     );
 
-    // Streams keep the same memory: a failing first candidate fails over,
-    // then the conversation's next stream starts on the candidate that served.
+    // Alpha serves the first stream. When it fails, beta takes over and
+    // remains preferred even after alpha recovers.
     hits.lock().unwrap().clear();
-    failing.store(true, Ordering::Relaxed);
     assert!(
         chat_history(address, &key, "stream topic", 0, true)
             .await
-            .contains("second")
+            .contains("first")
     );
-    failing.store(false, Ordering::Relaxed);
+    failing.store(true, Ordering::Relaxed);
     assert!(
         chat_history(address, &key, "stream topic", 1, true)
             .await
             .contains("second")
     );
+    failing.store(false, Ordering::Relaxed);
     assert!(
-        chat_history(address, &key, "stream topic", 2, false)
+        chat_history(address, &key, "stream topic", 2, true)
+            .await
+            .contains("second")
+    );
+    assert!(
+        chat_history(address, &key, "stream topic", 3, false)
             .await
             .contains("second")
     );
     assert_eq!(
         *hits.lock().unwrap(),
-        ["first", "first", "second", "second", "second"]
+        ["first", "first", "first", "second", "second", "second"]
     );
+
+    // Beta sends text but closes before the stop frame. No failover is
+    // possible mid-stream, so the next turn must start on alpha again.
+    hits.lock().unwrap().clear();
+    truncate.store(true, Ordering::Relaxed);
+    let partial = chat_history(address, &key, "stream topic", 4, true).await;
+    assert!(partial.contains("partial"), "{partial}");
+    truncate.store(false, Ordering::Relaxed);
+    let next = chat_history(address, &key, "stream topic", 5, true).await;
+    assert!(next.contains("first"), "{next}");
+    assert_eq!(*hits.lock().unwrap(), ["second", "first"]);
 }
