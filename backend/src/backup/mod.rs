@@ -181,12 +181,6 @@ pub struct CheckJob {
     cancel: Arc<AtomicBool>,
 }
 
-impl Default for CheckPhase {
-    fn default() -> Self {
-        Self::Downloading
-    }
-}
-
 /// Which of the two archive checks a job runs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CheckKind {
@@ -205,8 +199,9 @@ impl CheckKind {
 
 /// Where a check has got: fetching a remote-only archive, decrypting it,
 /// running the integrity and key checks, or ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum CheckPhase {
+    #[default]
     Downloading,
     Decrypting,
     Checking,

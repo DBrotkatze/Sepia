@@ -394,7 +394,7 @@ mod tests {
 
         // The newest finished job stays readable but is no longer running.
         let jobs = MetadataSyncJobs::default();
-        let job = jobs.insert(job);
+        jobs.insert(job);
         assert!(jobs.running().is_none());
         assert!(jobs.get().is_some());
     }

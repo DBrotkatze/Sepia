@@ -505,7 +505,7 @@ async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
         .await
         .unwrap();
     assert_eq!(started.status(), 202);
-    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    let checked = settled_check(&client, &base, &admin, backup_id).await;
     assert_eq!(checked["phase"], "done", "{checked}");
     assert_eq!(std::fs::read(&archive).unwrap(), remote);
 }
@@ -735,7 +735,7 @@ async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
         .await
         .unwrap();
     assert_eq!(started.status(), 202);
-    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    let checked = settled_check(&client, &base, &admin, backup_id).await;
     assert_eq!(checked["phase"], "done", "{checked}");
     assert_eq!(
         std::fs::read(&archive).unwrap(),
@@ -754,7 +754,7 @@ async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
         .await
         .unwrap();
     assert_eq!(started.status(), 202);
-    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    let checked = settled_check(&client, &base, &admin, backup_id).await;
     assert_eq!(checked["phase"], "failed", "{checked}");
     assert!(
         checked["error"]
