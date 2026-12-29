@@ -596,12 +596,32 @@ async fn plugin_provider_fetch_receives_host_rewritten_request() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
+    // The installation runs as a job (issue #59); follow it to its end.
+    assert_eq!(installed.status(), 202);
+    let started: Value = installed.json().await.unwrap();
+    let mut job = started.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while job["phase"] != "done" && job["phase"] != "failed" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the install job did not end: {job}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        job = client
+            .get(format!("{base}/api/v1/plugins/install"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            job["started_at"], started["started_at"],
+            "the newest install job is not the one this install started: {job}"
+        );
+    }
+    assert_eq!(job["phase"], "done", "{}", job);
     client
         .post(format!("{base}/api/v1/plugins/echo/enabled"))
         .header("cookie", &cookie)
