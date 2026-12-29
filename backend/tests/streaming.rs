@@ -763,6 +763,123 @@ async fn failed_request_lists_all_distinct_attempt_errors_once() {
 }
 
 #[tokio::test]
+async fn gemini_actions_accept_listed_model_names_with_colons() {
+    fn reply() -> serde_json::Value {
+        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}]})
+    }
+    let upstream = serve(
+        Router::new()
+            .route(
+                "/v1beta/models/upstream-model:generateContent",
+                post(|| async { axum::Json(reply()) }),
+            )
+            .route(
+                "/v1beta/models/upstream-model:streamGenerateContent",
+                post(|| async {
+                    (
+                        [("content-type", "text/event-stream")],
+                        format!("data: {}\n\n", reply()),
+                    )
+                }),
+            ),
+    )
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("gemini.db"))
+        .await
+        .unwrap();
+    let provider_id = provider(&store, "gemini", ProviderProtocol::Gemini, upstream).await;
+    for slug in ["demo:small", "demo-small"] {
+        store
+            .create_route(NewRoute {
+                slug: slug.into(),
+                name: slug.into(),
+                description: String::new(),
+                patterns: vec![slug.into()],
+                provider_id,
+                model: "upstream-model".into(),
+                is_default: false,
+                list_members: false,
+                candidates: vec![],
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store).await)).await;
+    let client = reqwest::Client::new();
+    let listing: serde_json::Value = client
+        .get(format!("http://{address}/v1beta/models"))
+        .header("x-goog-api-key", &key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut cases = Vec::new();
+    for name in ["models/demo:small", "models/demo-small"] {
+        let model = listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap();
+        let actions = ["generateContent", "streamGenerateContent"];
+        assert_eq!(model["supportedGenerationMethods"], json!(actions));
+        for action in actions {
+            cases.push((format!("{name}:{action}"), 200));
+        }
+        cases.push((format!("{name}:unknown"), 404));
+    }
+    for invalid in [":generateContent", "demo-small:", "demo-small"] {
+        cases.push((format!("models/{invalid}"), 404));
+    }
+    let mut failures = Vec::new();
+    for version in ["v1", "v1beta"] {
+        for (path, expected) in &cases {
+            let response = client
+                .post(format!("http://{address}/{version}/{path}"))
+                .header("x-goog-api-key", &key)
+                .json(&json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            if status != *expected {
+                failures.push(format!(
+                    "/{version}/{path}: expected {expected}, got {status} {body}"
+                ));
+            } else if status == 200 {
+                assert!(body.contains("hello"), "{path}: {body}");
+                assert_eq!(
+                    body.starts_with("data:"),
+                    path.ends_with(":streamGenerateContent")
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
 async fn gemini_downstream_keeps_fragmented_tool_arguments() {
     assert_downstream_fragmented_tool_arguments(false).await;
 }
