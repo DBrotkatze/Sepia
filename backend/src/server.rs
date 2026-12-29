@@ -81,6 +81,12 @@ pub struct AppState {
     /// newest per subscription; the console follows their download progress
     /// and phases while they run off the refresh request.
     pub proxy_refresh_jobs: crate::proxy_refresh::ProxyRefreshJobs,
+    /// The manual replica sync job started in this process; the console
+    /// follows its phases while the sync runs off the request.
+    pub site_sync_jobs: crate::site_sync::SiteSyncJobs,
+    /// The clear-request-history job started in this process; the console
+    /// follows the deleted row count while the clear runs off the request.
+    pub request_clear_jobs: crate::request_clear::RequestClearJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -166,6 +172,8 @@ impl AppState {
             model_sync_jobs: Default::default(),
             metadata_sync_jobs: Default::default(),
             proxy_refresh_jobs: Default::default(),
+            site_sync_jobs: Default::default(),
+            request_clear_jobs: Default::default(),
         }
     }
 }

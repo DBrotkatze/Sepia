@@ -783,7 +783,8 @@ async fn site_promote(
 }
 
 /// `POST /api/v1/site/sync`: a replica mirrors its primary now, whatever the
-/// announced version.
+/// announced version. The sync runs as a job off this request; a second call
+/// while it runs joins it.
 async fn site_sync(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -798,20 +799,64 @@ async fn site_sync(
             "only a replica can sync with a primary",
         );
     }
-    let ok = match crate::replication::sync_once(&state, true).await {
-        Ok(_) => true,
-        Err(failure) => {
-            crate::replication::record_failure(&state, failure).await;
-            false
+    // The answered snapshot is taken before the sync task is spawned, so it
+    // always shows the job as it started.
+    let snapshot = match state.site_sync_jobs.running() {
+        Some(job) => job.snapshot(),
+        None => {
+            let job = state.site_sync_jobs.insert();
+            let answer = job.snapshot();
+            let task_state = state.clone();
+            let task_session = session.clone();
+            let task_job = job.clone();
+            tokio::spawn(async move {
+                let outcome =
+                    crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
+                let ok = match &outcome {
+                    Ok(_) => true,
+                    Err(failure) => {
+                        crate::replication::record_failure(&task_state, *failure).await;
+                        false
+                    }
+                };
+                // The failure is recorded first, so the value's link carries
+                // the code the console translates.
+                let value = site_value(&task_state, &task_session)
+                    .await
+                    .ok()
+                    .map(|mut value| {
+                        value["ok"] = json!(ok);
+                        value
+                    });
+                task_job.end(
+                    if ok { "done" } else { "failed" },
+                    value,
+                    outcome.err().map(|failure| failure.code()),
+                );
+            });
+            answer
         }
     };
-    match site_value(&state, &session).await {
-        Ok(mut value) => {
-            value["ok"] = json!(ok);
-            Json(value).into_response()
-        }
-        Err(message) => site_internal_error(message),
+    (StatusCode::ACCEPTED, Json(snapshot)).into_response()
+}
+
+/// `GET /api/v1/site/sync`: the newest manual sync job of this process,
+/// `null` before any. Every role may follow the sync; the result's pairings
+/// stay administrator-only as on `GET /api/v1/site`.
+async fn site_sync_job(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    let Some(job) = state.site_sync_jobs.get() else {
+        return Json(Value::Null).into_response();
+    };
+    let mut snapshot = serde_json::to_value(job.snapshot()).unwrap_or(Value::Null);
+    if session.role != UserRole::Admin
+        && let Some(result) = snapshot.get_mut("result").and_then(Value::as_object_mut)
+    {
+        result.remove("pairings");
     }
+    Json(snapshot).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3988,10 +4033,27 @@ async fn client_key_enabled(
     }
 }
 async fn clear_requests(State(state): State<AppState>) -> Response {
-    match state.store.clear_requests().await {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    // The rows go in batches off this request; a second call while the clear
+    // runs returns the running job.
+    let job = crate::request_clear::start_clear(&state);
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+
+/// `GET /api/v1/requests/clear`: the newest clear job of this process,
+/// `null` before any. Administrator-only like the DELETE it follows.
+async fn request_clear_job(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
     }
+    let job = state
+        .request_clear_jobs
+        .get()
+        .map(|job| serde_json::to_value(job.snapshot()).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    Json(job).into_response()
 }
 async fn list_plugins(
     State(state): State<AppState>,
@@ -4614,7 +4676,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/privacy/dry-run", post(privacy_dry_run))
         .route("/site", get(site_status).put(site_promote))
         .route("/site/pair", post(site_pair))
-        .route("/site/sync", post(site_sync))
+        .route("/site/sync", get(site_sync_job).post(site_sync))
         .route("/site/pairings", post(site_pairing_create))
         .route(
             "/site/pairings/{id}",
@@ -4630,6 +4692,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/audit/tools", get(audit_tools))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/live", get(requests_live))
+        .route("/requests/clear", get(request_clear_job))
         .route("/requests/{id}", get(request_record))
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))

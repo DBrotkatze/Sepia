@@ -401,8 +401,13 @@ impl Store {
     /// the SAME batched write-lock contract as `Store::prune_requests`: a
     /// single `DELETE FROM requests` over multi-GiB captured bodies holds the
     /// write lock past sqlx's 5 s busy_timeout and starves every concurrent
-    /// `begin_request` (the 2026-12-06 production incident shape).
-    pub async fn clear_requests(&self) -> Result<(), String> {
+    /// `begin_request` (the 2026-12-06 production incident shape). The
+    /// admin's clear job (`job`) is told the count after every batch; the
+    /// batch size and the pause between batches are part of that contract.
+    pub async fn clear_requests(
+        &self,
+        job: Option<&crate::request_clear::RequestClearJob>,
+    ) -> Result<(), String> {
         loop {
             let affected =
                 sqlx::query("DELETE FROM requests WHERE id IN (SELECT id FROM requests LIMIT 100)")
@@ -410,6 +415,9 @@ impl Store {
                     .await
                     .map_err(|e| e.to_string())?
                     .rows_affected();
+            if let Some(job) = job {
+                job.add_deleted(affected);
+            }
             if affected < 100 {
                 break;
             }

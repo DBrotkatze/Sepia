@@ -162,6 +162,14 @@ function SelectField({
   )
 }
 
+/** The clear-history job: `DELETE /api/v1/requests` starts it and `GET /api/v1/requests/clear` reports its progress. */
+type RequestClearJob = {
+  started_at?: string
+  phase?: 'deleting' | 'done' | 'failed'
+  deleted_rows: number
+  error: string | null
+}
+
 export default function SettingsView() {
   const {
     settings,
@@ -171,6 +179,7 @@ export default function SettingsView() {
     providers,
     routes,
     plugins,
+    refresh,
     run,
     version,
     session,
@@ -202,6 +211,42 @@ export default function SettingsView() {
   const [proxyBusy, setProxyBusy] = useState(false)
   const [deleteAllRoutesOpen, setDeleteAllRoutesOpen] = useState(false)
   const [clearHistoryOpen, setClearHistoryOpen] = useState(false)
+  // Rows the running clear job has deleted so far; null when no clear runs.
+  const [clearHistoryProgress, setClearHistoryProgress] = useState<number | null>(null)
+  const clearHistoryMounted = useRef(true)
+  useEffect(() => {
+    clearHistoryMounted.current = true
+    return () => {
+      clearHistoryMounted.current = false
+    }
+  }, [])
+  const clearHistory = async () => {
+    // The clear runs as a job: the DELETE starts it, the dialog follows the
+    // deleted row count until the job ended, then the emptied log is re-read.
+    // (An older gateway answers the finished clear with no job.)
+    setClearHistoryProgress(0)
+    try {
+      let job = await api<RequestClearJob>('/api/v1/requests', { method: 'DELETE' })
+      while (job.phase === 'deleting') {
+        await new Promise<void>((resume) => setTimeout(resume, 1000))
+        if (!clearHistoryMounted.current) return
+        job = await api<RequestClearJob>('/api/v1/requests/clear')
+        setClearHistoryProgress(job.deleted_rows)
+      }
+      if (job.phase === 'failed') {
+        setClearHistoryProgress(null)
+        notify(`${t('clearHistoryFailed')} ${job.error ?? ''}`.trim())
+        return
+      }
+      setClearHistoryOpen(false)
+      setClearHistoryProgress(null)
+      await refresh(undefined, ['requests', 'analytics'])
+      notify(t('historyCleared'))
+    } catch (cause) {
+      setClearHistoryProgress(null)
+      notify(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
   const [navPrefs, setNavPrefs] = useState<NavPrefs>(() => readNavPrefs())
   const persistNav = (next: NavPrefs) => {
     setNavPrefs(next)
@@ -1431,15 +1476,18 @@ export default function SettingsView() {
         <form
           onSubmit={(event) => {
             event.preventDefault()
-            setClearHistoryOpen(false)
-            run(() => api('/api/v1/requests', { method: 'DELETE' }), ['requests', 'analytics'])
-              .then(() => notify(t('historyCleared')))
-              .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
+            void clearHistory()
           }}
         >
+          {clearHistoryProgress !== null && (
+            <p className="setting-note" role="status">
+              {t('clearHistoryProgress', { count: clearHistoryProgress })}
+            </p>
+          )}
           <DialogActions
             onClose={() => setClearHistoryOpen(false)}
             label={t('clearHistoryConfirmAction')}
+            disabled={clearHistoryProgress !== null}
             danger
           />
         </form>

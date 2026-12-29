@@ -367,7 +367,7 @@ async fn stores_json_bodies_when_enabled_and_stops_when_disabled() {
     assert!(store.request_bodies(&record.id).await.unwrap().is_some());
 
     // Clearing history removes bodies through the cascade.
-    store.clear_requests().await.unwrap();
+    store.clear_requests(None).await.unwrap();
     assert!(store.request_bodies(&record.id).await.unwrap().is_none());
 }
 

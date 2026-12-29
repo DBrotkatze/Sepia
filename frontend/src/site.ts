@@ -47,6 +47,43 @@ export type PairResult = {
   sync_error: string | null
 }
 
+/** The stage a manual sync job (`/api/v1/site/sync`) is in, or how it ended. */
+export type SiteSyncPhase = 'backfill' | 'manifest' | 'snapshot' | 'apply' | 'refresh' | 'done' | 'failed'
+
+/**
+ * A manual site sync job: the stage the sync is in and, once it ended, the
+ * site value with `ok` plus the failure's code for a failed sync.
+ */
+export type SiteSyncJob = {
+  started_at: string
+  phase: SiteSyncPhase
+  result: SiteState | null
+  error: string | null
+}
+
+/** Whether a `POST /api/v1/site/sync` answer is a job (the sync runs on) rather than the site value an older gateway answered directly. */
+export function isSiteSyncJob(value: SiteState | SiteSyncJob): value is SiteSyncJob {
+  return 'phase' in value
+}
+
+/** The translation key naming a running sync's stage; null once the job ended. */
+export function siteSyncPhaseKey(phase: SiteSyncPhase): TranslationKey | null {
+  switch (phase) {
+    case 'backfill':
+      return 'siteSyncPhaseBackfill'
+    case 'manifest':
+      return 'siteSyncPhaseManifest'
+    case 'snapshot':
+      return 'siteSyncPhaseSnapshot'
+    case 'apply':
+      return 'siteSyncPhaseApply'
+    case 'refresh':
+      return 'siteSyncPhaseRefresh'
+    default:
+      return null
+  }
+}
+
 export function siteRoleOf(value: unknown): SiteRole {
   return value === 'replica' ? 'replica' : 'primary'
 }

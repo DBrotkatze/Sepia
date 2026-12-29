@@ -356,19 +356,95 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         store.save_response_body(&id, "{}").await.unwrap();
         ids.push(id);
     }
-    let clearer = store.clone();
-    let sweep = tokio::spawn(async move { clearer.clear_requests().await.unwrap() });
-    // Inference-style inserts while the clear runs must never starve.
+    // The clear runs as a job: the DELETE only starts it and answers at
+    // once, even while the batches and their pauses are still to run.
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state)).await;
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    let bootstrap = client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bootstrap.status(), 200);
+    let cookie = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap()
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Before any clear the job GET answers null.
+    let none: Value = client
+        .get(url("/api/v1/requests/clear"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(none, Value::Null);
+    let started = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        client
+            .delete(url("/api/v1/requests"))
+            .header("cookie", &cookie)
+            .send(),
+    )
+    .await
+    .expect("the DELETE answers at once")
+    .unwrap();
+    assert_eq!(started.status(), 202);
+    let started: Value = started.json().await.unwrap();
+    assert_eq!(started["phase"], "deleting", "{started}");
+    // A second DELETE while the clear runs returns the running job.
+    let again = client
+        .delete(url("/api/v1/requests"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 202);
+    let again: Value = again.json().await.unwrap();
+    assert_eq!(again["started_at"], started["started_at"]);
+
+    // Inference-style inserts while the clear runs must never starve; the
+    // job's progress stays readable (the static `/requests/clear` segment
+    // wins over the `/requests/{id}` route) until the job ended done.
     let mut inserted = Vec::new();
-    while !sweep.is_finished() {
+    let job = loop {
         let id = store
             .begin_request(key.id, ProviderProtocol::OpenAI, "m")
             .await
             .unwrap();
         inserted.push(id);
+        let job: Value = client
+            .get(url("/api/v1/requests/clear"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["phase"] == "done" {
+            break job;
+        }
+        assert_eq!(job["phase"], "deleting", "{job}");
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    sweep.await.unwrap();
+    };
+    assert!(job["error"].is_null(), "{job}");
     let remaining = store.requests().await.unwrap();
     // Every pre-existing row is gone; rows created during the clear may
     // survive (the clear is a point-in-time sweep, not a table lock).
@@ -377,6 +453,13 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         assert!(remaining.iter().all(|record| &record.id != id));
     }
     assert!(remaining.iter().all(|record| inserted.contains(&record.id)));
+    // The job counted exactly the seeded rows plus whichever inserts a later
+    // batch swept up.
+    let swept_inserts = inserted
+        .iter()
+        .filter(|id| remaining.iter().all(|record| record.id != **id))
+        .count() as u64;
+    assert_eq!(job["deleted_rows"].as_u64().unwrap(), 250 + swept_inserts);
 }
 
 #[tokio::test]

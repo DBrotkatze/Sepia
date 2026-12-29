@@ -705,7 +705,7 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
     // A cleared history empties the rollup with the requests.
     backdated(&pool, "fresh", key.id, "success", chrono::Utc::now()).await;
     assert_eq!(analytics(&client, &base, &cookie).await["requests"], 1);
-    store.clear_requests().await.unwrap();
+    store.clear_requests(None).await.unwrap();
     let cleared = analytics(&client, &base, &cookie).await;
     assert_eq!(cleared["requests"], 0, "{cleared}");
     let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")

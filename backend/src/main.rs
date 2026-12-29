@@ -295,6 +295,8 @@ async fn start_gateway(
         model_sync_jobs: Default::default(),
         metadata_sync_jobs: Default::default(),
         proxy_refresh_jobs: Default::default(),
+        site_sync_jobs: Default::default(),
+        request_clear_jobs: Default::default(),
     };
     Ok(Startup {
         listener,

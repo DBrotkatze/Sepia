@@ -10,6 +10,8 @@ import {
   siteHttpStatus,
   siteLocalSettingKeys,
   siteRoleOf,
+  siteSyncPhaseKey,
+  isSiteSyncJob,
 } from './site.ts'
 import { siteLocalServerSettingKeys } from './settings.ts'
 
@@ -63,6 +65,19 @@ test('sync error codes map to translated keys, HTTP statuses included', () => {
   assert.equal(siteErrorKey('something_new'), null)
   assert.equal(siteErrorKey(null), null)
   assert.equal(siteErrorKey(undefined), null)
+})
+
+test('a sync answer is a job when it carries a phase, and each running stage has its name', () => {
+  const site = { role: 'replica', config_version: 3, link: null, local: { providers: 0, routes: 0, keys: 0 } }
+  assert.equal(isSiteSyncJob({ ...site, ok: true }), false)
+  assert.equal(isSiteSyncJob({ started_at: '2026-12-30T00:00:00Z', phase: 'snapshot', result: null, error: null }), true)
+  assert.deepEqual(
+    ['backfill', 'manifest', 'snapshot', 'apply', 'refresh'].map((phase) => siteSyncPhaseKey(phase)),
+    ['siteSyncPhaseBackfill', 'siteSyncPhaseManifest', 'siteSyncPhaseSnapshot', 'siteSyncPhaseApply', 'siteSyncPhaseRefresh'],
+  )
+  // An ended job shows a result or an error, not a stage.
+  assert.equal(siteSyncPhaseKey('done'), null)
+  assert.equal(siteSyncPhaseKey('failed'), null)
 })
 
 test('comparison rows list channels, routes and keys in order', () => {

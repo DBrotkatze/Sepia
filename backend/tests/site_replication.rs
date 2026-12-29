@@ -12,7 +12,10 @@ use sepia_gateway::{
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::{Notify, watch};
 
 const PASSWORD: &str = "correct horse";
 
@@ -87,6 +90,78 @@ impl Gateway {
             .await
             .1
     }
+    /// Starts the manual sync and returns its job snapshot.
+    async fn sync_now(&self) -> (u16, Value) {
+        self.request(reqwest::Method::POST, "/api/v1/site/sync", Value::Null)
+            .await
+    }
+    /// Follows the manual sync job until it ended; returns the final snapshot.
+    async fn follow_sync(&self) -> Value {
+        loop {
+            let job = self.get("/api/v1/site/sync").await;
+            assert_ne!(job, Value::Null, "a sync job must exist");
+            if matches!(job["phase"].as_str(), Some("done" | "failed")) {
+                return job;
+            }
+            assert!(
+                job["result"].is_null(),
+                "no result before the job ends: {job}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+}
+
+/// A stand-in primary: every request is forwarded to `primary`, but the
+/// snapshot route is held once `holding` is on, until the test releases it.
+/// `arrived` tells the test the held request has reached the stand-in.
+async fn held_snapshot_primary(
+    primary: SocketAddr,
+    holding: watch::Receiver<bool>,
+    arrived: Arc<Notify>,
+) -> SocketAddr {
+    let handler = any(move |request: axum::extract::Request| {
+        let primary = primary.to_string();
+        let holding = holding.clone();
+        let arrived = arrived.clone();
+        async move {
+            let path = request.uri().path().to_string();
+            let (parts, body) = request.into_parts();
+            let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+            let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()).unwrap();
+            let mut forwarded = reqwest::Client::new()
+                .request(method, format!("http://{primary}{path}"))
+                .body(bytes);
+            for (name, value) in parts.headers.iter() {
+                if name != reqwest::header::HOST {
+                    forwarded = forwarded.header(name, value);
+                }
+            }
+            if path.ends_with("/replica/snapshot") && *holding.borrow() {
+                arrived.notify_one();
+                let mut holding = holding;
+                while !*holding.borrow() {
+                    if holding.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let response = forwarded.send().await.unwrap();
+            let status = axum::http::StatusCode::from_u16(response.status().as_u16()).unwrap();
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.unwrap();
+            let mut answer = axum::response::Response::builder().status(status);
+            for (name, value) in headers.iter() {
+                if name != reqwest::header::CONTENT_LENGTH
+                    && name != reqwest::header::TRANSFER_ENCODING
+                {
+                    answer = answer.header(name, value);
+                }
+            }
+            answer.body(axum::body::Body::from(bytes)).unwrap()
+        }
+    });
+    serve(Router::new().fallback(handler)).await
 }
 
 /// A gateway initialized with the given role and signed in as administrator.
@@ -318,7 +393,7 @@ async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
         )
         .await;
     assert_eq!(status, 200, "provider toggle");
-    let applied = sepia_gateway::replication::sync_once(&replica.state, false)
+    let applied = sepia_gateway::replication::sync_once(&replica.state, false, None)
         .await
         .unwrap()
         .expect("the version changed");
@@ -326,7 +401,7 @@ async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
     assert!(!replica.store.providers().await.unwrap()[0].enabled);
     // Nothing else changed: the next check finds nothing to do.
     assert!(
-        sepia_gateway::replication::sync_once(&replica.state, false)
+        sepia_gateway::replication::sync_once(&replica.state, false, None)
             .await
             .unwrap()
             .is_none()
@@ -439,10 +514,11 @@ async fn a_revoked_pairing_stops_updates_while_the_replica_keeps_serving() {
         )
         .await;
     assert_eq!(status, 204);
-    let synced = replica
-        .request(reqwest::Method::POST, "/api/v1/site/sync", Value::Null)
-        .await
-        .1;
+    let (status, started) = replica.sync_now().await;
+    assert_eq!(status, 202, "{started}");
+    let synced = replica.follow_sync().await;
+    assert_eq!(synced["phase"], "failed", "{synced}");
+    let synced = &synced["result"];
     assert_eq!(synced["ok"], false, "{synced}");
     assert_eq!(synced["link"]["last_sync_error"], "token_rejected");
     assert_eq!(
@@ -521,7 +597,7 @@ async fn sync_removes_what_the_primary_deleted_and_keeps_the_replicas_history() 
         "the emptied route went with its candidate"
     );
 
-    let applied = sepia_gateway::replication::sync_once(&replica.state, false)
+    let applied = sepia_gateway::replication::sync_once(&replica.state, false, None)
         .await
         .unwrap()
         .expect("the version changed");
@@ -1051,4 +1127,93 @@ async fn a_request_with_more_attempts_than_one_batch_is_cut_down_and_uploaded() 
         .unwrap();
     assert_eq!(link.backfill_count, 3);
     assert_eq!(backfill(&replica.state, &link, &token).await, 0);
+}
+
+#[tokio::test]
+async fn manual_sync_runs_as_a_job_with_phases() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [11; 32]).await;
+    let replica = gateway("replica", Some("replica"), [12; 32]).await;
+    create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (_, token) = issue_pairing(&primary, "office").await;
+    // The replica's primary is the stand-in, so the test can hold its
+    // snapshot route while the sync runs. The pairing's own first sync runs
+    // unheld.
+    let (holding, held) = watch::channel(false);
+    let arrived = Arc::new(Notify::new());
+    let stand_in = held_snapshot_primary(primary.address, held, arrived.clone()).await;
+    let (status, _) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/site/pair",
+            json!({"primary_url":format!("http://{stand_in}"),"token":token,"confirm":false}),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    // No manual sync has run yet.
+    assert_eq!(replica.get("/api/v1/site/sync").await, Value::Null);
+
+    holding.send_replace(true);
+    let (status, started) = tokio::time::timeout(Duration::from_secs(1), replica.sync_now())
+        .await
+        .expect("the POST answers while the snapshot is held");
+    assert_eq!(status, 202, "{started}");
+    assert_eq!(started["phase"], "backfill");
+    assert!(started["result"].is_null() && started["error"].is_null());
+    // The snapshot request reached the stand-in and is held there: the job
+    // is in its snapshot stage and a second POST joins it.
+    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+        .await
+        .expect("the sync asks for the snapshot");
+    let job = replica.get("/api/v1/site/sync").await;
+    assert_eq!(job["phase"], "snapshot", "{job}");
+    assert_eq!(job["started_at"], started["started_at"]);
+    let (status, again) = replica.sync_now().await;
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["started_at"], started["started_at"]);
+    assert_eq!(again["phase"], "snapshot");
+
+    holding.send_replace(false);
+    let job = replica.follow_sync().await;
+    assert_eq!(job["phase"], "done", "{job}");
+    assert!(job["error"].is_null());
+    assert_eq!(job["result"]["ok"], true, "{job}");
+    assert_eq!(job["result"]["role"], "replica");
+    // The result is the site value: the link, and the pairings an
+    // administrator reads (none: a replica is never a source).
+    assert_eq!(
+        job["result"]["link"]["primary_url"],
+        format!("http://{stand_in}")
+    );
+    assert!(job["result"]["pairings"].is_array(), "{job}");
+    assert_eq!(replica.store.providers().await.unwrap().len(), 1);
+    assert_eq!(job["started_at"], started["started_at"]);
+
+    // A sync that fails ends failed with the stored error code, and the
+    // result still carries the link the console translates.
+    let pairings = primary.get("/api/v1/site").await["pairings"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let (status, _) = primary
+        .request(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/site/pairings/{}", pairings[0]["id"]),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, started) = replica.sync_now().await;
+    assert_eq!(status, 202, "{started}");
+    let job = replica.follow_sync().await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert_eq!(job["error"], "token_rejected");
+    assert_eq!(job["result"]["ok"], false, "{job}");
+    assert_eq!(job["result"]["link"]["last_sync_error"], "token_rejected");
+    assert_eq!(
+        replica.store.providers().await.unwrap().len(),
+        1,
+        "the last configuration stays"
+    );
 }

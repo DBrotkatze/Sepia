@@ -169,13 +169,14 @@ async fn events_require_session_and_report_management_mutations() {
     );
 
     // Clearing request history invalidates the request list and analytics.
+    // The clear itself runs as a job: the DELETE only starts it.
     let cleared = client
         .delete(format!("{base}/api/v1/requests"))
         .header("cookie", &cookie)
         .send()
         .await
         .unwrap();
-    assert_eq!(cleared.status(), 200);
+    assert_eq!(cleared.status(), 202);
     let event = tokio::time::timeout(Duration::from_secs(5), next_event(&mut stream))
         .await
         .expect("request clear event");

@@ -1699,8 +1699,17 @@ pub async fn refresh_after_sync(state: &AppState) {
 }
 
 /// Checks the primary and, when its configuration changed (or `force`),
-/// mirrors it. `Ok(None)` means nothing was due.
-pub async fn sync_once(state: &AppState, force: bool) -> Result<Option<SyncStats>, SyncFailure> {
+/// mirrors it. `Ok(None)` means nothing was due. The manual sync's job
+/// (`job`) is told each stage as it begins; the periodic loop and the
+/// pairing's first sync pass `None`.
+pub async fn sync_once(
+    state: &AppState,
+    force: bool,
+    job: Option<&crate::site_sync::SiteSyncJob>,
+) -> Result<Option<SyncStats>, SyncFailure> {
+    // One cycle at a time: a manual sync started while the periodic loop is
+    // mid-cycle waits for it, never runs beside it.
+    let _turn = crate::site_sync::sync_turn().await;
     let Some((link, token)) = state
         .store
         .replica_link(&state.keys)
@@ -1716,7 +1725,13 @@ pub async fn sync_once(state: &AppState, force: bool) -> Result<Option<SyncStats
     // The requests this replica served since its last cycle go to the primary
     // first: a backlog built while the primary was down drains before the
     // configuration check.
+    if let Some(job) = job {
+        job.set_phase("backfill");
+    }
     backfill_requests(state, &link, &token).await?;
+    if let Some(job) = job {
+        job.set_phase("manifest");
+    }
     let manifest = fetch_manifest(&link.primary_url, &token).await?;
     if manifest.site_role != SiteRole::Primary.as_str() {
         return Err(SyncFailure::NotAPrimary);
@@ -1739,7 +1754,13 @@ pub async fn sync_once(state: &AppState, force: bool) -> Result<Option<SyncStats
     if !force && manifest.version == link.last_sync_version && counts_match && last_full {
         return Ok(None);
     }
+    if let Some(job) = job {
+        job.set_phase("snapshot");
+    }
     let snapshot = fetch_snapshot(&link.primary_url, &token).await?;
+    if let Some(job) = job {
+        job.set_phase("apply");
+    }
     let applied = state
         .store
         .apply_config_snapshot(&snapshot, &state.keys)
@@ -1748,6 +1769,9 @@ pub async fn sync_once(state: &AppState, force: bool) -> Result<Option<SyncStats
             eprintln!("replica sync failed to apply the snapshot: {error}");
             SyncFailure::Apply
         })?;
+    if let Some(job) = job {
+        job.set_phase("refresh");
+    }
     refresh_after_sync(state).await;
     if let Err(error) = state
         .store
@@ -1775,7 +1799,7 @@ pub fn spawn_sync_loop(state: AppState) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SYNC_INTERVAL).await;
-            if let Err(failure) = sync_once(&state, false).await {
+            if let Err(failure) = sync_once(&state, false, None).await {
                 eprintln!("replica sync: {}", failure.code());
                 record_failure(&state, failure).await;
             }
@@ -2365,7 +2389,7 @@ pub async fn pair_with_primary(
         )
         .await
         .map_err(PairError::Storage)?;
-    let sync_error = sync_once(state, true)
+    let sync_error = sync_once(state, true, None)
         .await
         .err()
         .map(|failure| failure.code());

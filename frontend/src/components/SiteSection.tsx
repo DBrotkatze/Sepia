@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Copy, LoaderCircle, RefreshCw } from 'lucide-react'
 import { api, ApiError } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -8,11 +8,15 @@ import {
   normalizePairingName,
   normalizePairingToken,
   normalizePrimaryUrl,
+  isSiteSyncJob,
   siteErrorKey,
   siteHttpStatus,
+  siteSyncPhaseKey,
   type PairResult,
   type SitePairing,
   type SiteState,
+  type SiteSyncJob,
+  type SiteSyncPhase,
 } from '../site'
 import { DialogActions, Field, InfoTip, Modal, StatusText } from './UI'
 
@@ -37,6 +41,15 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   const [confirming, setConfirming] = useState<PairResult | null>(null)
   const [promoteOpen, setPromoteOpen] = useState(false)
   const [copied, setCopied] = useState(false)
+  // The stage of the manual sync job the console is following, if any.
+  const [syncPhase, setSyncPhase] = useState<SiteSyncPhase | null>(null)
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const load = useCallback(async () => {
     try {
@@ -148,7 +161,27 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   const syncNow = async () => {
     setBusy(true)
     try {
-      const next = await api<SiteState>('/api/v1/site/sync', { method: 'POST', body: '{}' })
+      // The sync runs as a job; the console follows its stage until it ended.
+      // (An older gateway answers the site value directly.)
+      const answer = await api<SiteState | SiteSyncJob>('/api/v1/site/sync', { method: 'POST', body: '{}' })
+      let next: SiteState
+      if (isSiteSyncJob(answer)) {
+        let job = answer
+        while (job.phase !== 'done' && job.phase !== 'failed') {
+          setSyncPhase(job.phase)
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1500))
+          if (!mounted.current) return
+          job = await api<SiteSyncJob>('/api/v1/site/sync')
+        }
+        setSyncPhase(null)
+        if (!job.result) {
+          notify(`${t('siteSyncFailed')} ${syncErrorText(job.error ?? '')}`.trim())
+          return
+        }
+        next = job.result
+      } else {
+        next = answer
+      }
       setState(next)
       if (next.ok) {
         notify(t('siteSyncDone'))
@@ -158,6 +191,7 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
         notify(`${t('siteSyncFailed')} ${syncErrorText(next.link?.last_sync_error ?? '')}`.trim())
       }
     } catch (cause) {
+      setSyncPhase(null)
       notify(describe(cause))
     } finally {
       setBusy(false)
@@ -232,6 +266,11 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
               {busy ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}
               {t('siteSyncNow')}
             </button>
+          )}
+          {syncPhase && siteSyncPhaseKey(syncPhase) && (
+            <p className="setting-note" role="status">
+              {t(siteSyncPhaseKey(syncPhase) ?? 'siteSyncPhaseBackfill')}
+            </p>
           )}
         </section>
       )}
