@@ -122,7 +122,7 @@ pub struct RoutingStats {
 struct StatsInner {
     /// Concurrent upstream calls per provider.
     inflight: HashMap<i64, u32>,
-    /// EWMA of successful time-to-first-byte per (provider, model).
+    /// EWMA of time-to-first-byte with failure penalties per (provider, model).
     ewma_ms: HashMap<(i64, String), f64>,
     /// Per-route round-robin cursor.
     cursors: HashMap<i64, usize>,
@@ -191,7 +191,11 @@ impl RoutingStats {
             .ewma_ms
             .entry((provider_id, model.to_string()))
             .or_insert(sample);
-        *entry = EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * *entry;
+        let updated = EWMA_ALPHA * sample + (1.0 - EWMA_ALPHA) * *entry;
+        // A fixed failure penalty must never make a slow candidate look faster.
+        if success || updated > *entry {
+            *entry = updated;
+        }
         if success {
             inner
                 .last_good
@@ -616,6 +620,8 @@ mod tests {
     fn latency_prefers_observed_fast_and_penalizes_failures() {
         let stats = RoutingStats::default();
         stats.record(7, 2, "b", true, 40);
+        stats.record(7, 2, "b", false, 0);
+        assert_eq!(stats.ewma(2, "b"), Some(1_528.0));
         stats.record(7, 3, "c", false, 0);
         let ordered = run(Strategy::Latency, &stats, &context(), 0);
         // Unknown candidates (no samples) rank ahead of measured ones.
@@ -625,6 +631,25 @@ mod tests {
         // Sticky remembers only the successful candidate.
         let sticky = run(Strategy::Sticky, &stats, &context(), 0);
         assert_eq!(sticky[0], (2, "b".to_string()));
+    }
+
+    #[test]
+    fn latency_failure_cannot_lower_ewma_but_success_can() {
+        let stats = RoutingStats::default();
+        stats.record(7, 1, "a", true, 9_000);
+        stats.record(7, 2, "b", true, 10_000);
+        stats.record(7, 2, "b", false, 20_000);
+
+        let after_failure = stats.ewma(2, "b").unwrap();
+        assert!(after_failure >= 10_000.0, "B dropped to {after_failure} ms");
+        let input = [(2, "b".into()), (1, "a".into())];
+        assert_eq!(
+            order("latency", 7, &input, &[], &stats, &context()),
+            [(1, "a".into()), (2, "b".into())]
+        );
+
+        stats.record(7, 2, "b", true, 1_000);
+        assert_eq!(stats.ewma(2, "b"), Some(7_300.0));
     }
 
     #[test]
