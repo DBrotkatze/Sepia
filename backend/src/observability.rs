@@ -547,8 +547,12 @@ impl Store {
     /// (issue #27).
     async fn prune_requests_with(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
         let mut days = days;
-        let started = days != 0;
         let mut cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
+        // The cutoff of the last batch that deleted rows: the rollup is
+        // pruned with it. The setting may change while the sweep runs, and
+        // a later cutoff (retention switched to "keep forever") must not
+        // drop rollup hours whose requests are kept.
+        let mut deleted_through: Option<chrono::DateTime<Utc>> = None;
         let mut deleted = 0;
         while days != 0 {
             let cutoff = cutoff_time.to_rfc3339();
@@ -566,6 +570,9 @@ impl Store {
             .map_err(|e| e.to_string())?
             .rows_affected();
             deleted += affected;
+            if affected > 0 {
+                deleted_through = Some(cutoff_time);
+            }
             if affected < 100 {
                 break;
             }
@@ -577,8 +584,8 @@ impl Store {
         }
         // The usage rollup forgets the hours whose rows are gone and
         // re-aggregates the hour the cutoff falls in.
-        if started {
-            self.prune_usage_rollup(cutoff_time).await?;
+        if let Some(cutoff) = deleted_through {
+            self.prune_usage_rollup(cutoff).await?;
         }
         Ok(deleted)
     }

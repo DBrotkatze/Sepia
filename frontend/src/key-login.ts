@@ -18,6 +18,8 @@ export type KeyPanelData = {
     cost_micros: number
     avg_first_byte_ms: number | null
     last_active: string | null
+    /** Days of request history the gateway keeps; 0 keeps it forever. The figures above cover that history. */
+    retention_days: number
   }
   quota: { token_limit_used: number; amount_used_today_micros: number; rpm_used: number; tpm_used: number }
 }

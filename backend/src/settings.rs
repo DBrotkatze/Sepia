@@ -1619,6 +1619,14 @@ impl Store {
         for row in rows.iter().filter(|row| row.group == group) {
             total.add(row);
         }
+        // The figures cover the retained request history: with a retention
+        // window the panel says so instead of reading as "since creation".
+        let retention_days = self
+            .settings()
+            .await?
+            .get("body_retention_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         Ok(serde_json::json!({
             "requests": total.requests,
             "successful": total.successful,
@@ -1627,6 +1635,7 @@ impl Store {
             "cost_micros": total.cost_micros,
             "avg_first_byte_ms": total.avg_first_byte_ms(),
             "last_active": total.last_active,
+            "retention_days": retention_days,
         }))
     }
 

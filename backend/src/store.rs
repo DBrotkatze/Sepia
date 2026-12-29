@@ -343,14 +343,20 @@ async fn staged_delete(
             .map_err(|e| e.to_string())?;
     Ok(staged.map(|staged| staged.is_some()))
 }
-/// Clears `column` on the rows of `table` whose `id` is in `ids`.
-async fn detach_rows(
+/// Clears `column` on the rows of `table` whose `id` is in `ids`. The ids
+/// carry the column's own type (`requests.id` is text, `attempts.id` an
+/// integer): PostgreSQL refuses to compare an integer column with a text
+/// bind, so the attempts must not go in as strings.
+async fn detach_rows<T>(
     transaction: &mut crate::database::DatabaseTransaction<'_>,
     table: &'static str,
     column: &'static str,
     owner: i64,
-    ids: &[String],
-) -> Result<(), String> {
+    ids: &[T],
+) -> Result<(), String>
+where
+    T: for<'q> sqlx::Encode<'q, sqlx::Any> + sqlx::Type<sqlx::Any>,
+{
     let placeholders = vec!["?"; ids.len()].join(", ");
     let sql =
         format!("UPDATE {table} SET {column} = NULL WHERE {column} = ? AND id IN ({placeholders})");
@@ -2005,12 +2011,26 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
-        if staged_delete(&mut tx, "providers", provider_id)
-            .await?
-            .is_none()
-        {
+        let Some(already_staged) = staged_delete(&mut tx, "providers", provider_id).await? else {
             drop(tx);
             return Ok(false);
+        };
+        if !already_staged {
+            // The staged row stays until its history is detached, and the
+            // channel name is unique: the name is released at once so a new
+            // channel may take it while the removal finishes.
+            let name: String = sqlx::query_scalar("SELECT name FROM providers WHERE id = ?")
+                .bind(provider_id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default();
+            sqlx::query("UPDATE providers SET name = ? WHERE id = ?")
+                .bind(format!("{name} (removing #{provider_id})"))
+                .bind(provider_id)
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let affected_routes: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ?",
@@ -2064,34 +2084,40 @@ impl Store {
     /// Detaches every attempt of a staged channel in batches, each its own
     /// short transaction, so inference writes interleave with the rewrite.
     pub async fn detach_provider(&self, provider_id: i64) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| e.to_string())?;
-        let ids: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM attempts WHERE provider_id = ? ORDER BY id LIMIT ?")
-                .bind(provider_id)
-                .bind(DELETION_BATCH)
-                .fetch_all(&mut tx)
+        // The hours whose rollup rows name this channel: they are
+        // re-aggregated once every attempt is detached.
+        let mut hours = std::collections::BTreeSet::new();
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(|e| e.to_string())?;
-        if !ids.is_empty() {
-            detach_rows(
-                &mut tx,
-                "attempts",
-                "provider_id",
-                provider_id,
-                &ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            let batch = sqlx::query(
+                "SELECT a.id, r.created_at FROM attempts a JOIN requests r ON r.id = a.request_id \
+                 WHERE a.provider_id = ? ORDER BY a.id LIMIT ?",
             )
-            .await?;
-        }
-        tx.commit().await.map_err(|e| e.to_string())?;
-        if ids.len() as i64 >= DELETION_BATCH {
+            .bind(provider_id)
+            .bind(DELETION_BATCH)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let ids: Vec<i64> = batch.iter().map(|row| row.get("id")).collect();
+            hours.extend(
+                batch
+                    .iter()
+                    .filter_map(|row| crate::rollup::hour_of(&row.get::<String, _>("created_at"))),
+            );
+            if !ids.is_empty() {
+                detach_rows(&mut tx, "attempts", "provider_id", provider_id, &ids).await?;
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+            if ids.len() < DELETION_BATCH as usize {
+                break;
+            }
             tokio::time::sleep(DELETION_PAUSE).await;
-            return Box::pin(self.detach_provider(provider_id)).await;
         }
-        Ok(())
+        self.refresh_rollup_hours(&hours).await
     }
     /// Removes a staged channel once nothing refers to it: its keys, models
     /// and addresses cascade.
@@ -3427,28 +3453,39 @@ impl Store {
     /// Detaches every finished request of a staged key in batches, each its
     /// own short transaction, so inference writes interleave with the rewrite.
     pub async fn detach_client_key(&self, id: i64) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        // The hours whose rollup rows name this key: they are
+        // re-aggregated once every request is detached.
+        let mut hours = std::collections::BTreeSet::new();
+        loop {
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| e.to_string())?;
+            let batch = sqlx::query(
+                "SELECT id, created_at FROM requests WHERE client_key_id = ? ORDER BY id LIMIT ?",
+            )
+            .bind(id)
+            .bind(DELETION_BATCH)
+            .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        let ids: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM requests WHERE client_key_id = ? ORDER BY id LIMIT ?",
-        )
-        .bind(id)
-        .bind(DELETION_BATCH)
-        .fetch_all(&mut tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        if !ids.is_empty() {
-            detach_rows(&mut tx, "requests", "client_key_id", id, &ids).await?;
-        }
-        tx.commit().await.map_err(|e| e.to_string())?;
-        if ids.len() as i64 >= DELETION_BATCH {
+            let ids: Vec<String> = batch.iter().map(|row| row.get("id")).collect();
+            hours.extend(
+                batch
+                    .iter()
+                    .filter_map(|row| crate::rollup::hour_of(&row.get::<String, _>("created_at"))),
+            );
+            if !ids.is_empty() {
+                detach_rows(&mut tx, "requests", "client_key_id", id, &ids).await?;
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+            if ids.len() < DELETION_BATCH as usize {
+                break;
+            }
             tokio::time::sleep(DELETION_PAUSE).await;
-            return Box::pin(self.detach_client_key(id)).await;
         }
-        Ok(())
+        self.refresh_rollup_hours(&hours).await
     }
     /// Removes a staged key once no request refers to it: policy and quota
     /// usage cascade.

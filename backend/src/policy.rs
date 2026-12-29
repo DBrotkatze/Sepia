@@ -259,11 +259,15 @@ impl Store {
         if exists.is_none() {
             return Err("channel group not found".into());
         }
-        let provider = sqlx::query("SELECT id FROM providers WHERE group_id = ? LIMIT 1")
-            .bind(id)
-            .fetch_optional(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        // A channel staged for removal is hidden from the console and takes
+        // no further part: it does not keep its group in use.
+        let provider = sqlx::query(
+            "SELECT id FROM providers WHERE group_id = ? AND deleting_at IS NULL LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
         if provider.is_some() {
             return Err("channel group is referenced by a provider".into());
         }

@@ -48,6 +48,19 @@ fn key(name: &str, models: &[&str]) -> UpsertClientKey {
     }
 }
 
+/// A sign-in whose client address the proxy forwards (`X-Forwarded-For`).
+async fn sign_in_forwarded(base: &str, token: &str, client: &str) -> (reqwest::StatusCode, Value) {
+    let response = reqwest::Client::new()
+        .get(format!("{base}/api/v1/auth/key"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-forwarded-for", client)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap())
+}
+
 async fn sign_in(base: &str, token: &str) -> (reqwest::StatusCode, Value) {
     let response = reqwest::Client::new()
         .get(format!("{base}/api/v1/auth/key"))
@@ -141,6 +154,8 @@ async fn a_client_key_signs_in_without_a_console_session_and_sees_its_own_usage(
                 "cost_micros": 375,
                 "avg_first_byte_ms": null,
                 "last_active": now,
+                // 0: the gateway keeps its request history forever.
+                "retention_days": 0,
             },
             "quota": {
                 "token_limit_used": 1_400,
@@ -224,6 +239,61 @@ async fn unknown_disabled_and_expired_keys_are_rejected_alike_and_the_ip_whiteli
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_the_whitelist_sees_the_forwarded_client_address() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("key-login-proxy.db");
+    let store = Store::connect(&database).await.unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.trusted_proxy = true;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let pool = seed(&database).await;
+    let whitelisted = store
+        .create_client_key_with_mcp(key("whitelisted", &["m"]), None, None)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist) VALUES (?, ?)")
+        .bind(whitelisted.id)
+        .bind(r#"["203.0.113.5"]"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sign_in_from =
+        |client: &'static str| sign_in_forwarded(&base, &whitelisted.plaintext, client);
+    // The proxy's own address is nowhere near the whitelist; the address it
+    // forwards for is what the whitelist judges, as for an inference call.
+    let (status, panel) = sign_in_from("203.0.113.5").await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{panel}");
+    let (status, body) = sign_in_from("198.51.100.9").await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "key_ip_not_allowed");
+}
+
+#[tokio::test]
+async fn the_panel_names_the_retention_window_its_figures_cover() {
+    let (_directory, base, store, _database) = harness().await;
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    let valid = store
+        .create_client_key_with_mcp(key("valid", &["m"]), None, None)
+        .await
+        .unwrap();
+    let (status, panel) = sign_in(&base, &valid.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{panel}");
+    // The usage figures come from the retained request history.
+    assert_eq!(panel["usage"]["retention_days"], 30);
 }
 
 #[tokio::test]

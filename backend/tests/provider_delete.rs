@@ -1,6 +1,6 @@
 use reqwest::Client;
 use sepia_gateway::{
-    Store,
+    KeyStore, NewProvider, ProviderProtocol, Store,
     server::{AppState, app},
 };
 use serde_json::{Value, json};
@@ -349,5 +349,65 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
         "only the unrelated empty route survives"
     );
     server.abort();
+    pool.close().await;
+}
+
+/// A staged removal frees the channel's name and its channel group at once:
+/// the staged row is hidden from every list, so nothing the operator can see
+/// still holds them.
+#[tokio::test]
+async fn a_staged_removal_frees_the_channel_name_and_its_group_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("staged.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let channel = |name: &str| NewProvider {
+        name: name.into(),
+        protocol: ProviderProtocol::OpenAI,
+        endpoint: "http://127.0.0.1:9/v1".into(),
+        models: vec!["m".into()],
+        plugin_id: None,
+        mode: "single".into(),
+        rewrite: Default::default(),
+    };
+    let removed = store
+        .create_provider(channel("Reuse me"), "secret", &[], &keys)
+        .await
+        .unwrap();
+    store
+        .set_group("contractors", "Contractors", "")
+        .await
+        .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            directory.path().join("staged.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE providers SET group_id = 'contractors' WHERE id = ?")
+        .bind(removed.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(store.begin_delete_provider(removed.id).await.unwrap());
+    assert!(store.providers().await.unwrap().is_empty());
+    // Staged, the row no longer holds the name or the group.
+    let recreated = store
+        .create_provider(channel("Reuse me"), "secret-2", &[], &keys)
+        .await
+        .unwrap();
+    assert_ne!(recreated.id, removed.id);
+    store.delete_channel_group("contractors").await.unwrap();
+
+    // The staged removal still finishes, and only it.
+    store.detach_provider(removed.id).await.unwrap();
+    assert!(store.finish_delete_provider(removed.id).await.unwrap());
+    let left = store.providers().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, recreated.id);
     pool.close().await;
 }

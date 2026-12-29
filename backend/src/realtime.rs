@@ -220,7 +220,7 @@ pub async fn realtime_upgrade(
         .set_request_route(&request_id, &route.slug)
         .await;
     if let Err(message) = guard.reserve(client.id, 1, 1).await {
-        guard.reject("quota").await;
+        guard.reject("quota_denied").await;
         return error(StatusCode::TOO_MANY_REQUESTS, message);
     }
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -237,7 +237,10 @@ pub async fn realtime_upgrade(
         .await
         .is_err()
     {
-        guard.reject("observability").await;
+        // The reservation was taken; the request ends like any failure after
+        // admission (`failed`), with the stored status the console and the
+        // replica backfill know.
+        guard.reject("failed").await;
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "realtime observability unavailable",

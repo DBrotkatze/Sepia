@@ -176,7 +176,11 @@ export function KeyPanel() {
         </div>
       </section>
       <div className="key-panel-footer">
-        <p className="key-panel-note">{t('keyPanelNote')}</p>
+        <p className="key-panel-note">
+          {usage.retention_days > 0
+            ? t('keyPanelRetentionNote', { days: usage.retention_days })
+            : t('keyPanelNote')}
+        </p>
         <button type="button" className="button secondary key-panel-refresh" onClick={() => void reload()} disabled={refreshing}>
           {refreshing ? <LoaderCircle className="gateway-setup-spinner" size={15} /> : <RefreshCw size={15} />}
           {t('keyPanelRefresh')}

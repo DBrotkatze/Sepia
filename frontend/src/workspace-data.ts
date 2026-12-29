@@ -58,7 +58,11 @@ export const emptyAnalytics: ApiAnalytics = {
 // A full GET /api/v1/settings returns only explicitly stored keys. Absent keys
 // use the gateway's own defaults, never a browser value left over from another
 // database; browser-local interface preferences still come from `current`.
-export function mergeServerSettings(current: Settings, server: ApiSettings): Settings {
+export function mergeServerSettings(
+  current: Settings,
+  server: ApiSettings,
+  storage?: Pick<Storage, 'getItem'>,
+): Settings {
   const merged: Settings = {
     ...current,
     retries: String(server.max_attempts ?? defaultSettings.retries),
@@ -87,7 +91,6 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
     protocol: server.gateway_protocol ?? defaultSettings.protocol,
     host: server.gateway_host ?? defaultSettings.host,
     port: server.gateway_port ?? defaultSettings.port,
-    sharedThemeEnabled: server.shared_theme_enabled === true,
   }
   // While the gateway shares a theme it replaces this browser's own. A part
   // missing from the store takes the gateway's own default.
@@ -101,7 +104,16 @@ export function mergeServerSettings(current: Settings, server: ApiSettings): Set
         sidebarWidth: server.shared_theme_sidebar_width ?? 216,
       }
     : null
-  return showingSharedTheme(merged, shared)
+  // Sharing may have been switched off by another console or by the gateway
+  // since this browser's settings were read: a browser that was showing the
+  // shared theme gets its own back from local storage, never the shared one
+  // written over it.
+  const shown = showingSharedTheme(
+    { ...merged, sharedThemeEnabled: current.sharedThemeEnabled === true },
+    shared,
+    storage,
+  )
+  return { ...shown, sharedThemeEnabled: shared !== null }
 }
 
 function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provider[] {

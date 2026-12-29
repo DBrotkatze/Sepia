@@ -42,6 +42,27 @@ enum Backend {
 }
 
 impl Backend {
+    /// A second connection to the same database, for rows the gateway's own
+    /// API never writes (a request placed in an already closed hour).
+    fn url(&self) -> String {
+        match self {
+            Self::Sqlite(directory) => {
+                // The gateway's own SQLite URL shape (`Store::connect`).
+                let path = directory
+                    .path()
+                    .join(SQLITE_FILE)
+                    .display()
+                    .to_string()
+                    .replace('\\', "/");
+                #[cfg(windows)]
+                return format!("sqlite:///{}?mode=rwc", path.trim_start_matches('/'));
+                #[cfg(not(windows))]
+                format!("sqlite://{path}?mode=rwc")
+            }
+            Self::Server(url) => url.clone(),
+        }
+    }
+
     async fn connect(&self) -> Store {
         match self {
             Self::Sqlite(directory) => Store::connect(&directory.path().join(SQLITE_FILE)).await,
@@ -1061,6 +1082,87 @@ async fn backend_contract(backend: Backend) {
     );
     store.delete_plugin("contract-plugin").await.unwrap();
     assert!(store.plugin("contract-plugin").await.unwrap().is_none());
+
+    // Channel removal detaches attempt history on every engine ------------
+    let doomed = store
+        .create_provider(
+            NewProvider {
+                name: "Doomed".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "https://example.test/v1".into(),
+                models: vec!["scoped-a".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "sk-contract-doomed",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let history = store
+        .begin_request(client.id, ProviderProtocol::OpenAI, "scoped-a")
+        .await
+        .unwrap();
+    store
+        .record_attempt(NewAttempt {
+            request_id: &history,
+            provider_id: Some(doomed.id),
+            provider_key_id: None,
+            model: "scoped-a",
+            status: "failed",
+            error: Some("upstream HTTP 500 Internal Server Error (chat)"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 3,
+        })
+        .await
+        .unwrap();
+    store
+        .finish_request(&history, "failed", 0, 0, 0)
+        .await
+        .unwrap();
+    assert!(
+        store.delete_provider(doomed.id).await.unwrap(),
+        "the removal must complete on this engine"
+    );
+    let kept = store.attempts(&history).await.unwrap();
+    assert_eq!(kept.len(), 1, "history stays without the channel");
+    assert_eq!(kept[0].provider_id, None);
+
+    // The usage rollup writes its hour keys on every engine ---------------
+    install_drivers();
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&backend.url())
+        .await
+        .unwrap();
+    let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
+    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
+        .bind(two_hours_ago.to_rfc3339())
+        .bind(&history)
+        .execute(&side)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .maintain_usage_rollup_step()
+            .await
+            .expect("the rollup must write a closed hour on this engine"),
+        "the history pass rolls the closed hour"
+    );
+    let hour = two_hours_ago.format("%Y-%m-%dT%H:00:00Z").to_string();
+    let rolled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_hourly WHERE hour = ? AND dimension = 'total'",
+    )
+    .bind(&hour)
+    .fetch_one(&side)
+    .await
+    .unwrap();
+    assert!(rolled > 0, "the closed hour is in the rollup");
+    side.close().await;
+
     store.clear_requests().await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
 }

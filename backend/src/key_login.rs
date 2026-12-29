@@ -64,7 +64,16 @@ impl KeyLoginLimiter {
             }
         }
         if failures.len() >= MAX_TRACKED_ADDRESSES && !failures.contains_key(&ip) {
-            return;
+            // Full: the failures that have aged out make room. Without this
+            // a burst from many addresses would keep the tracker full, and
+            // the limiter off, for the rest of the process's life.
+            failures.retain(|_, times| {
+                times.retain(|at| now.duration_since(*at) < FAILURE_WINDOW);
+                !times.is_empty()
+            });
+            if failures.len() >= MAX_TRACKED_ADDRESSES && !failures.contains_key(&ip) {
+                return;
+            }
         }
         failures.entry(ip).or_default().push(now);
     }
@@ -99,10 +108,13 @@ enum Rejection {
     Unavailable(String),
 }
 
+/// `client` is the client address as an inference call resolves it (the
+/// forwarded address behind a trusted proxy): the whitelist judges the same
+/// address the key would use for a request.
 async fn load_panel(
     state: &AppState,
     token: &str,
-    peer: IpAddr,
+    client: IpAddr,
 ) -> Result<serde_json::Value, Rejection> {
     // Unknown, disabled and expired keys answer alike, exactly like inference.
     let key = match state.store.authenticate_client(token).await {
@@ -120,7 +132,7 @@ async fn load_panel(
         Ok(policy) => policy,
         Err(message) => return Err(Rejection::Unavailable(message)),
     };
-    if !crate::Store::ip_allowed(&policy, peer) {
+    if !crate::Store::ip_allowed(&policy, client) {
         return Err(Rejection::Key(
             StatusCode::FORBIDDEN,
             "key_ip_not_allowed",
@@ -184,7 +196,7 @@ pub async fn key_panel(
             "invalid API key",
         );
     };
-    match load_panel(&state, token, peer.ip()).await {
+    match load_panel(&state, token, ip).await {
         Ok(panel) => {
             limiter.forget(ip);
             Json(panel).into_response()
@@ -275,5 +287,22 @@ mod tests {
         let newcomer = address(9);
         limiter.record_failure(newcomer, now);
         assert!(!limiter.is_blocked(newcomer, 1, now));
+    }
+
+    #[test]
+    fn a_full_tracker_forgets_aged_out_failures_to_count_a_new_address() {
+        let limiter = KeyLoginLimiter::default();
+        let start = Instant::now();
+        for last in 0..MAX_TRACKED_ADDRESSES {
+            let ip = std::net::Ipv6Addr::new(2001, 0xdb8, 0, 0, 0, 0, 0, last as u16).into();
+            limiter.record_failure(ip, start);
+        }
+        // Every one of those failures has aged out: they must not keep the
+        // tracker full for the rest of the process's life.
+        let later = start + FAILURE_WINDOW + Duration::from_secs(1);
+        let newcomer = address(10);
+        limiter.record_failure(newcomer, later);
+        assert!(limiter.is_blocked(newcomer, 1, later));
+        assert!(!limiter.is_blocked(newcomer, 1, later + FAILURE_WINDOW));
     }
 }

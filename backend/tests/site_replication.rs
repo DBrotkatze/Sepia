@@ -702,6 +702,220 @@ async fn requests_served_by_the_replica_are_backfilled_with_their_quota() {
     assert_eq!(primary.store.requests().await.unwrap().len(), 2);
 }
 
+/// A primary with one route and one client key, and a replica paired to it.
+async fn linked_pair(label: &str) -> (Gateway, Gateway, Value) {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [31; 32]).await;
+    let replica = gateway("replica", Some("replica"), [32; 32]).await;
+    let provider_id = create_provider(&primary, label, &format!("http://{upstream}")).await;
+    let (status, route) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/routes",
+            json!({"slug":"mirror-route","name":"Mirror","description":"","patterns":["mirror-route"],"candidates":[[provider_id,"gpt-a"]]}),
+        )
+        .await;
+    assert_eq!(status, 200, "route: {route}");
+    let (status, key) = primary
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/keys",
+            json!({"name":"client","models":["*"],"token_limit":0,"max_amount_micros":0,"rpm":0,"tpm":0,"secret":"client-mirror-secret"}),
+        )
+        .await;
+    assert_eq!(status, 200, "key: {key}");
+    let (_, token) = issue_pairing(&primary, "office").await;
+    pair(&replica, &primary, &token, false).await;
+    (primary, replica, key)
+}
+
+/// A request that runs long does not hold back the finished requests behind
+/// it: the upload cursor keeps moving and the running request is uploaded
+/// once it ends.
+#[tokio::test]
+async fn a_running_request_does_not_hold_back_the_requests_behind_it() {
+    let (primary, replica, _key) = linked_pair("running").await;
+    let key_id = replica.store.client_keys().await.unwrap()[0].id;
+    let running = replica
+        .store
+        .begin_request(
+            key_id,
+            sepia_gateway::store::ProviderProtocol::OpenAI,
+            "mirror-route",
+        )
+        .await
+        .unwrap();
+    // More finished requests than one batch holds.
+    for _ in 0..250 {
+        let request = replica
+            .store
+            .begin_request(
+                key_id,
+                sepia_gateway::store::ProviderProtocol::OpenAI,
+                "mirror-route",
+            )
+            .await
+            .unwrap();
+        replica
+            .store
+            .finish_request(&request, "success", 1, 1, 5)
+            .await
+            .unwrap();
+    }
+    // One cycle takes at least the first batch; requests that share their
+    // creation time with the batch's last row are remembered and go with
+    // the next one.
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    let first = backfill(&replica.state, &link, &token).await;
+    assert!(
+        (200..=250).contains(&first),
+        "the first cycle moves past the running request: {first}"
+    );
+    let taken = || async {
+        replica
+            .store
+            .replica_link(&replica.state.keys)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .backfill_count
+    };
+    assert_eq!(taken().await, first as i64);
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 250 - first);
+    assert_eq!(taken().await, 250);
+    let uploaded = primary.store.requests().await.unwrap();
+    assert!(
+        uploaded.iter().all(|request| request.id != running),
+        "the running request is not uploaded yet"
+    );
+    // The running request ends and follows.
+    replica
+        .store
+        .finish_request(&running, "cancelled", 0, 0, 0)
+        .await
+        .unwrap();
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 1);
+    assert_eq!(taken().await, 251);
+}
+
+/// Every finished request is uploaded whatever the replica recorded for it:
+/// a refusal the realtime path writes as `quota` used to make the primary
+/// reject the whole batch, which stopped the upload and, with it, the
+/// configuration sync. A request that failed before it reached an upstream
+/// attempt never reserved quota on the replica, so the primary's rate
+/// counters do not count it.
+#[tokio::test]
+async fn a_refused_request_does_not_stop_the_upload_and_only_attempted_failures_count() {
+    let (primary, replica, key) = linked_pair("refused").await;
+    let key_id = replica.store.client_keys().await.unwrap()[0].id;
+    let provider_id = replica
+        .store
+        .providers()
+        .await
+        .unwrap()
+        .iter()
+        .find(|provider| provider.name == "refused")
+        .expect("the mirrored channel")
+        .id;
+    let begin = || {
+        replica.store.begin_request(
+            key_id,
+            sepia_gateway::store::ProviderProtocol::OpenAI,
+            "mirror-route",
+        )
+    };
+    let refused = begin().await.unwrap();
+    replica
+        .store
+        .finish_request(&refused, "quota", 0, 0, 0)
+        .await
+        .unwrap();
+    let unattempted = begin().await.unwrap();
+    replica
+        .store
+        .finish_request(&unattempted, "failed", 0, 0, 0)
+        .await
+        .unwrap();
+    let attempted = begin().await.unwrap();
+    replica
+        .store
+        .record_attempt(sepia_gateway::observability::NewAttempt {
+            request_id: &attempted,
+            provider_id: Some(provider_id),
+            provider_key_id: None,
+            model: "gpt-a",
+            status: "failed",
+            error: Some("upstream HTTP 503 Service Unavailable (chat)"),
+            input_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 10,
+        })
+        .await
+        .unwrap();
+    replica
+        .store
+        .finish_request(&attempted, "failed", 0, 0, 0)
+        .await
+        .unwrap();
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 3);
+    let uploaded = primary.store.requests().await.unwrap();
+    assert_eq!(uploaded.len(), 3);
+    assert!(
+        uploaded
+            .iter()
+            .any(|request| request.id == refused && request.status == "quota"),
+        "{uploaded:?}"
+    );
+    // Only the failure that reached an upstream attempt reserved quota.
+    let usage = primary.get("/api/v1/keys/usage?period=30 days").await;
+    let row = usage["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == key["id"])
+        .unwrap();
+    assert_eq!(row["rpm_used"], 1, "{row}");
+    // The cycle goes on: a later request is uploaded behind them.
+    let later = begin().await.unwrap();
+    replica
+        .store
+        .finish_request(&later, "success", 2, 1, 5)
+        .await
+        .unwrap();
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(backfill(&replica.state, &link, &token).await, 1);
+    assert_eq!(primary.store.requests().await.unwrap().len(), 4);
+}
+
 async fn backfill(
     state: &AppState,
     link: &sepia_gateway::replication::ReplicaLink,

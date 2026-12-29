@@ -152,6 +152,43 @@ test('a shared gateway theme replaces the browser theme until the gateway stops 
   )
 })
 
+test('a gateway that stops sharing its theme hands this browser its own theme back', () => {
+  const stored = JSON.stringify({
+    settings: {
+      themeSkin: 'octopus',
+      themeMode: 'light',
+      accent: 'Sand',
+      logStyle: 'octopus',
+      navLayout: 'octopus',
+      sidebarWidth: 288,
+    },
+  })
+  const storage = { getItem: (key) => (key === 'sepia.workspace.v1' ? stored : null) }
+  // This browser is showing the shared theme when another console, or the
+  // gateway itself, turns sharing off.
+  const showing = {
+    ...defaultSettings,
+    sharedThemeEnabled: true,
+    themeSkin: 'sepia',
+    themeMode: 'dark',
+    accent: 'Lavender',
+    logStyle: 'sepia',
+    navLayout: 'sepia',
+    sidebarWidth: 216,
+  }
+  const after = mergeServerSettings(showing, {}, storage)
+  assert.deepEqual(
+    [
+      after.sharedThemeEnabled,
+      after.themeSkin,
+      after.themeMode,
+      after.accent,
+      after.logStyle,
+    ],
+    [false, 'octopus', 'light', 'Sand', 'octopus'],
+  )
+})
+
 test('absent server settings fall back to gateway defaults instead of stale browser state', () => {
   const stale = {
     ...current.settings,

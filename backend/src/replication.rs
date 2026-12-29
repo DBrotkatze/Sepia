@@ -582,50 +582,106 @@ impl Store {
 
     /// The next finished requests a replica has not uploaded yet (created
     /// after `through`), with their attempts and the newest `created_at`.
+    /// A request still running that began no later than that newest one is
+    /// remembered (`backfill_hold`) in the same transaction: the cursor moves
+    /// past it and [`Self::backfill_held_batch`] uploads it once it ends, so
+    /// one long request never holds back the requests behind it.
     pub async fn backfill_batch(
         &self,
         through: &str,
         limit: i64,
     ) -> Result<Option<(BackfillBatch, String)>, String> {
         let rows = sqlx::query(&format!(
-            "SELECT id, client_key_id, protocol, model, route, status, input_tokens, output_tokens, \
-             cost_micros, latency_ms, first_byte_ms, created_at, client_ip, user_agent, \
-             reasoning_effort, cached_tokens, cache_write_tokens, reasoning_tokens, priced, privacy \
-             FROM requests WHERE status NOT IN ('pending', 'routing') AND created_at > ? \
+            "SELECT {BACKFILL_COLUMNS} FROM requests \
+             WHERE status NOT IN ('pending', 'routing') AND created_at > ? \
              ORDER BY created_at, id LIMIT {limit}"
         ))
         .bind(through)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let requests: Vec<BackfillRequest> = rows
-            .iter()
-            .map(|row| BackfillRequest {
-                id: row.get("id"),
-                client_key_id: row.get("client_key_id"),
-                protocol: row.get("protocol"),
-                model: row.get("model"),
-                route: row.get("route"),
-                status: row.get("status"),
-                input_tokens: row.get("input_tokens"),
-                output_tokens: row.get("output_tokens"),
-                cost_micros: row.get("cost_micros"),
-                latency_ms: row.get("latency_ms"),
-                first_byte_ms: row.get("first_byte_ms"),
-                created_at: row.get("created_at"),
-                client_ip: row.get("client_ip"),
-                user_agent: row.get("user_agent"),
-                reasoning_effort: row.get("reasoning_effort"),
-                cached_tokens: row.get("cached_tokens"),
-                cache_write_tokens: row.get("cache_write_tokens"),
-                reasoning_tokens: row.get("reasoning_tokens"),
-                priced: row.get("priced"),
-                privacy: row.get("privacy"),
-            })
-            .collect();
-        let Some(newest) = requests.last().map(|request| request.created_at.clone()) else {
+        let Some(newest) = rows.last().map(|row| row.get::<String, _>("created_at")) else {
             return Ok(None);
         };
+        let requests: Vec<BackfillRequest> = rows.iter().map(backfill_request).collect();
+        // Every row the cursor passes that is not in this batch is
+        // remembered, whatever its status by now: one still running, one
+        // that ended between the read and this write, or one the batch
+        // limit cut off. Judging by status here would lose the second.
+        let placeholders = vec!["?"; requests.len()].join(", ");
+        let hold_sql = format!(
+            "UPDATE requests SET backfill_hold = 1 \
+             WHERE backfill_hold = 0 AND created_at <= ? AND id NOT IN ({placeholders})"
+        );
+        let mut hold = sqlx::query(&hold_sql).bind(&newest);
+        for request in &requests {
+            hold = hold.bind(&request.id);
+        }
+        hold.execute(&self.pool).await.map_err(|e| e.to_string())?;
+        let attempts = self.backfill_attempts(&requests).await?;
+        Ok(Some((BackfillBatch { requests, attempts }, newest)))
+    }
+
+    /// Remembered requests ([`Self::backfill_batch`]) that have ended since,
+    /// oldest first.
+    pub async fn backfill_held_batch(&self, limit: i64) -> Result<Option<BackfillBatch>, String> {
+        let rows = sqlx::query(&format!(
+            "SELECT {BACKFILL_COLUMNS} FROM requests \
+             WHERE backfill_hold = 1 AND status NOT IN ('pending', 'routing') \
+             ORDER BY created_at, id LIMIT {limit}"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let requests: Vec<BackfillRequest> = rows.iter().map(backfill_request).collect();
+        let attempts = self.backfill_attempts(&requests).await?;
+        Ok(Some(BackfillBatch { requests, attempts }))
+    }
+
+    /// Forgets the remembered requests the primary took and counts them.
+    pub async fn release_backfill_holds(
+        &self,
+        ids: &[String],
+        accepted: i64,
+    ) -> Result<(), String> {
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = format!(
+            "UPDATE requests SET backfill_hold = 0 WHERE backfill_hold = 1 AND id IN ({placeholders})"
+        );
+        let mut query = sqlx::query(&sql);
+        for id in ids {
+            query = query.bind(id);
+        }
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        query
+            .execute(&mut transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE site_replication SET backfill_count = backfill_count + ?, updated_at = ? \
+             WHERE id = 1",
+        )
+        .bind(accepted)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&mut transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+        transaction.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The attempts of `requests`, in attempt order.
+    async fn backfill_attempts(
+        &self,
+        requests: &[BackfillRequest],
+    ) -> Result<Vec<BackfillAttempt>, String> {
         let placeholders = vec!["?"; requests.len()].join(", ");
         let attempt_sql = format!(
             "SELECT request_id, provider_id, provider_key_id, model, status, error, input_tokens, \
@@ -633,10 +689,10 @@ impl Store {
              ORDER BY id"
         );
         let mut attempt_query = sqlx::query(&attempt_sql);
-        for request in &requests {
+        for request in requests {
             attempt_query = attempt_query.bind(&request.id);
         }
-        let attempts = attempt_query
+        Ok(attempt_query
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?
@@ -653,20 +709,7 @@ impl Store {
                 latency_ms: row.get("latency_ms"),
                 created_at: row.get("created_at"),
             })
-            .collect();
-        Ok(Some((BackfillBatch { requests, attempts }, newest)))
-    }
-
-    /// The oldest request still running that began no later than `before`;
-    /// the backfill cursor waits for it so it is uploaded once it finishes.
-    pub async fn oldest_in_flight_before(&self, before: &str) -> Result<Option<String>, String> {
-        sqlx::query_scalar(
-            "SELECT MIN(created_at) FROM requests WHERE status IN ('pending', 'routing') AND created_at <= ?",
-        )
-        .bind(before)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| e.to_string())
+            .collect())
     }
 
     /// Moves the backfill cursor and counts the requests the primary took.
@@ -723,6 +766,13 @@ impl Store {
             let providers = existing_ids(&mut transaction, "providers", batch.attempts.iter().filter_map(|attempt| attempt.provider_id)).await?;
             let mut stored = Vec::with_capacity(batch.requests.len());
             let mut hours = std::collections::BTreeSet::new();
+            // A failure that never reached an upstream attempt was refused
+            // before the replica reserved quota for it.
+            let attempted: std::collections::HashSet<&str> = batch
+                .attempts
+                .iter()
+                .map(|attempt| attempt.request_id.as_str())
+                .collect();
             for request in &batch.requests {
                 if known.contains(&request.id) {
                     continue;
@@ -769,6 +819,7 @@ impl Store {
                 // day and the per-model bucket.
                 if let Some(key_id) = client_key_id
                     && QUOTA_STATUSES.contains(&request.status.as_str())
+                    && (request.status != "failed" || attempted.contains(request.id.as_str()))
                 {
                     merge_backfill_quota(&mut transaction, request, key_id, &created).await?;
                 }
@@ -956,9 +1007,17 @@ impl Store {
         let site_name = stored_name
             .and_then(|value| serde_json::from_str::<String>(&value).ok())
             .unwrap_or_default();
+        // Read with the rows: a version read after the commit could already
+        // name a change this snapshot does not carry.
+        let version: i64 =
+            sqlx::query_scalar("SELECT config_version FROM site_replication WHERE id = 1")
+                .fetch_optional(&mut transaction)
+                .await
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0);
         transaction.commit().await.map_err(|e| e.to_string())?;
         Ok(ConfigSnapshot {
-            version: self.config_version().await?,
+            version,
             site_name,
             generated_at: Utc::now().to_rfc3339(),
             tables,
@@ -1721,7 +1780,9 @@ pub fn spawn_sync_loop(state: AppState) {
 /// quota to the primary.
 const QUOTA_STATUSES: &[&str] = &["success", "failed", "cancelled"];
 
-/// Request statuses a replica may upload.
+/// Request statuses a replica may upload. `quota` and `observability` are
+/// what the realtime path recorded for a refused session before it wrote
+/// `quota_denied` and `failed`; rows stored that way are still uploaded.
 const BACKFILL_STATUSES: &[&str] = &[
     "success",
     "failed",
@@ -1730,7 +1791,39 @@ const BACKFILL_STATUSES: &[&str] = &[
     "denied",
     "quota_denied",
     "invalid",
+    "quota",
+    "observability",
 ];
+
+/// The request columns a backfill batch carries.
+const BACKFILL_COLUMNS: &str = "id, client_key_id, protocol, model, route, status, input_tokens, \
+     output_tokens, cost_micros, latency_ms, first_byte_ms, created_at, client_ip, user_agent, \
+     reasoning_effort, cached_tokens, cache_write_tokens, reasoning_tokens, priced, privacy";
+
+fn backfill_request(row: &sqlx::any::AnyRow) -> BackfillRequest {
+    BackfillRequest {
+        id: row.get("id"),
+        client_key_id: row.get("client_key_id"),
+        protocol: row.get("protocol"),
+        model: row.get("model"),
+        route: row.get("route"),
+        status: row.get("status"),
+        input_tokens: row.get("input_tokens"),
+        output_tokens: row.get("output_tokens"),
+        cost_micros: row.get("cost_micros"),
+        latency_ms: row.get("latency_ms"),
+        first_byte_ms: row.get("first_byte_ms"),
+        created_at: row.get("created_at"),
+        client_ip: row.get("client_ip"),
+        user_agent: row.get("user_agent"),
+        reasoning_effort: row.get("reasoning_effort"),
+        cached_tokens: row.get("cached_tokens"),
+        cache_write_tokens: row.get("cache_write_tokens"),
+        reasoning_tokens: row.get("reasoning_tokens"),
+        priced: row.get("priced"),
+        privacy: row.get("privacy"),
+    }
+}
 
 const BACKFILL_BATCH: i64 = 200;
 const BACKFILL_BATCHES_PER_CYCLE: usize = 10;
@@ -1954,76 +2047,98 @@ pub async fn replica_requests_handler(
     }
 }
 
+/// Hands one batch to the primary; `stored` is how many requests it took.
+async fn send_backfill(
+    link: &ReplicaLink,
+    token: &str,
+    batch: &BackfillBatch,
+) -> Result<u64, SyncFailure> {
+    let response = PRIMARY_CLIENT
+        .post(format!("{}/api/v1/replica/requests", link.primary_url))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .timeout(SNAPSHOT_TIMEOUT)
+        .json(batch)
+        .send()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(SyncFailure::from_status(status));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|error| SyncFailure::from_transport(&error))?
+        .get("stored")
+        .and_then(Value::as_u64)
+        .ok_or(SyncFailure::InvalidResponse)
+}
+
 /// Uploads the replica's finished requests to its primary, batch by batch,
-/// and moves the cursor past what the primary took. The cursor waits for a
-/// request still running, so every request is uploaded exactly once.
+/// and moves the cursor past what the primary took. A request still running
+/// when the cursor passes it is remembered and uploaded once it ends, so
+/// every request is uploaded and a long one holds nothing back.
 pub async fn backfill_requests(
     state: &AppState,
     link: &ReplicaLink,
     token: &str,
 ) -> Result<u64, SyncFailure> {
-    let mut through = link.backfill_through.clone().unwrap_or_default();
+    let store = &state.store;
     let mut uploaded = 0u64;
-    for _ in 0..BACKFILL_BATCHES_PER_CYCLE {
-        let (batch, newest) = match state
-            .store
-            .backfill_batch(&through, BACKFILL_BATCH)
-            .await
-            .map_err(|error| {
-                eprintln!("replica backfill could not read its requests: {error}");
-                SyncFailure::Apply
-            })? {
-            Some(found) => found,
-            None => break,
+    let mut batches_left = BACKFILL_BATCHES_PER_CYCLE;
+    // Requests that were still running when the cursor passed them and have
+    // ended since go first.
+    while batches_left > 0 {
+        let batch = match store.backfill_held_batch(BACKFILL_BATCH).await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("replica backfill could not read its held requests: {error}");
+                return Err(SyncFailure::Apply);
+            }
         };
-        let response = PRIMARY_CLIENT
-            .post(format!("{}/api/v1/replica/requests", link.primary_url))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
-            .timeout(SNAPSHOT_TIMEOUT)
-            .json(&batch)
-            .send()
-            .await
-            .map_err(|error| SyncFailure::from_transport(&error))?;
-        let status = response.status().as_u16();
-        if status != 200 {
-            return Err(SyncFailure::from_status(status));
-        }
-        let stored: u64 = response
-            .json::<Value>()
-            .await
-            .map_err(|error| SyncFailure::from_transport(&error))?
-            .get("stored")
-            .and_then(Value::as_u64)
-            .ok_or(SyncFailure::InvalidResponse)?;
-        // A request still running may finish later with an older creation
-        // time: keep it in range by holding the cursor just before it.
-        let next = match state
-            .store
-            .oldest_in_flight_before(&newest)
-            .await
-            .map_err(|error| {
-                eprintln!("replica backfill could not read in-flight requests: {error}");
-                SyncFailure::Apply
-            })? {
-            Some(oldest) => DateTime::parse_from_rfc3339(&oldest)
-                .ok()
-                .and_then(|at| {
-                    at.checked_sub_signed(chrono::Duration::microseconds(1))
-                        .map(|held| held.to_rfc3339())
-                })
-                .unwrap_or(oldest),
-            None => newest,
-        };
-        state
-            .store
-            .advance_backfill(&next, stored as i64)
+        let full = batch.requests.len() as i64 == BACKFILL_BATCH;
+        let stored = send_backfill(link, token, &batch).await?;
+        let ids: Vec<String> = batch
+            .requests
+            .iter()
+            .map(|request| request.id.clone())
+            .collect();
+        store
+            .release_backfill_holds(&ids, stored as i64)
             .await
             .map_err(|error| {
                 eprintln!("replica backfill could not record its progress: {error}");
                 SyncFailure::Apply
             })?;
-        through = next;
         uploaded += stored;
+        batches_left -= 1;
+        if !full {
+            break;
+        }
+    }
+    // Then the requests created after the cursor.
+    let mut through = link.backfill_through.clone().unwrap_or_default();
+    while batches_left > 0 {
+        let (batch, newest) = match store.backfill_batch(&through, BACKFILL_BATCH).await {
+            Ok(Some(found)) => found,
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("replica backfill could not read its requests: {error}");
+                return Err(SyncFailure::Apply);
+            }
+        };
+        let stored = send_backfill(link, token, &batch).await?;
+        store
+            .advance_backfill(&newest, stored as i64)
+            .await
+            .map_err(|error| {
+                eprintln!("replica backfill could not record its progress: {error}");
+                SyncFailure::Apply
+            })?;
+        through = newest;
+        uploaded += stored;
+        batches_left -= 1;
         if (batch.requests.len() as i64) < BACKFILL_BATCH {
             break;
         }

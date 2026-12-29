@@ -4244,8 +4244,11 @@ async fn plugin_rpc(
 }
 /// Management mutation path prefixes → workspace domains the console re-reads.
 /// Mirrors the `run(...)` domain sets used by the frontend call sites; paths
-/// outside this table (`/auth`, `/users`, `/update`, `/ai/pool`) do not change
-/// workspace data, so they publish nothing.
+/// outside this table (`/auth`, `/users`, `/update`) do not change workspace
+/// data, so they publish nothing. The AI service pool is mirrored to
+/// replicas, so its writes are listed with no console domain: the middleware
+/// announces the newer configuration version to replicas and publishes
+/// nothing to open consoles.
 const MUTATION_DOMAINS: &[(&str, &[&str])] = &[
     ("/providers", &["providers", "routes"]),
     ("/routes", &["routes"]),
@@ -4257,6 +4260,7 @@ const MUTATION_DOMAINS: &[(&str, &[&str])] = &[
     ("/settings", &["settings"]),
     ("/plugins", &["plugins"]),
     ("/proxy-pools", &["providers", "routes"]),
+    ("/ai/pool", &[]),
 ];
 
 const PROVIDER_DELETED: &[&str] = &["providers", "routes", "keys"];
@@ -4311,7 +4315,12 @@ async fn publish_mutation(
         if let Err(error) = state.store.bump_config_version().await {
             eprintln!("config version bump failed: {error}");
         }
-        state.events.publish(domains);
+        // An entry with no console domain (the AI service pool) changes
+        // nothing an open console re-reads; an empty list would mean
+        // "refresh everything".
+        if !domains.is_empty() {
+            state.events.publish(domains);
+        }
     }
     response
 }

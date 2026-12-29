@@ -224,9 +224,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     void readCache.clear()
   }, [])
   // A client key signs in with the key itself: no console session is made.
+  // `keySessionEpoch` invalidates a panel read that was still on its way when
+  // the key session changed: a refresh that lands after a sign-out must not
+  // bring the panel back.
+  const keySessionEpoch = useRef(0)
   const signInWithKey = useCallback(async (key: string) => {
     const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
     ++sequence.current
+    ++keySessionEpoch.current
     storeKey(key)
     setSession(null)
     setInitialization(true)
@@ -237,6 +242,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     void readCache.clear()
   }, [])
   const signOutKey = useCallback(async () => {
+    ++keySessionEpoch.current
     clearStoredKey()
     setKeySession(null)
     await checkGateway()
@@ -244,7 +250,10 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const refreshKeySession = useCallback(async () => {
     const key = readStoredKey()
     if (!key) return
-    setKeySession(await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key)))
+    const epoch = keySessionEpoch.current
+    const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
+    if (epoch !== keySessionEpoch.current) return
+    setKeySession(panel)
   }, [])
 
   // Subscribe to gateway change hints once a session exists; EventSource

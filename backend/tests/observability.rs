@@ -508,6 +508,19 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
     let sweep_events = events.clone();
     let sweep =
         tokio::spawn(async move { sweeper.enforce_retention(&sweep_events).await.unwrap() });
+    // A rolled hour inside the retention window must survive a sweep that is
+    // switched off: the rollup is pruned with the cutoff of the rows the
+    // sweep actually deleted, never with the new setting's.
+    let kept_hour = (chrono::Utc::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%dT%H:00:00Z")
+        .to_string();
+    sqlx::query(
+        "INSERT INTO usage_hourly (hour, dimension, group_value, requests) VALUES (?, 'total', '', 5)",
+    )
+    .bind(&kept_hour)
+    .execute(&pool)
+    .await
+    .unwrap();
     // Let the first batch land, then turn retention off inside the pause
     // that follows it.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -529,6 +542,12 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
         "the sweep kept deleting after retention was turned off: {deleted} deleted, {left} left"
     );
     assert_eq!(left + deleted as i64, SEEDED);
+    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE hour = ?")
+        .bind(&kept_hour)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rolled, 1, "the retained hour stayed in the rollup");
     // With the setting at 0 a further sweep removes nothing.
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
     assert_eq!(count().await, left);

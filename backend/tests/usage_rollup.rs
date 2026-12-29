@@ -719,3 +719,71 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
         .unwrap();
     assert_eq!(meta, 0);
 }
+
+/// Hours that closed after the history walk's watermark are rolled forward
+/// by the background pass and by reads, and a read never takes an hour it
+/// has not rolled for rolled. The forward watermark used to stay unwritten,
+/// so every hour closed after the walk started was read from an empty
+/// rollup.
+#[tokio::test]
+async fn hours_closed_after_the_history_watermark_are_rolled_before_a_read_trusts_them() {
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let key = store.create_client_key(key_input("forward")).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let now = chrono::Utc::now();
+    let hour = |time: chrono::DateTime<chrono::Utc>| time.format("%Y-%m-%dT%H:00:00Z").to_string();
+    let history = now - chrono::Duration::days(3);
+    backdated(&pool, "history", key.id, "success", history).await;
+    // The state the previous build leaves behind: the history walk wrote its
+    // watermark, the forward one was never written.
+    sqlx::query("INSERT INTO usage_rollup_meta (key, value) VALUES ('history_through', ?)")
+        .bind(hour(history))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Closed hours above that watermark.
+    backdated(
+        &pool,
+        "recent-1",
+        key.id,
+        "success",
+        now - chrono::Duration::hours(3),
+    )
+    .await;
+    backdated(
+        &pool,
+        "recent-2",
+        key.id,
+        "success",
+        now - chrono::Duration::hours(2),
+    )
+    .await;
+
+    // Before the background pass has looked at them the read is still exact.
+    let totals = analytics(&client, &base, &cookie).await;
+    assert_eq!(totals["requests"], 3, "{totals}");
+
+    // The background pass rolls the hours above the history watermark and
+    // records how far it got.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled_through: String =
+        sqlx::query_scalar("SELECT value FROM usage_rollup_meta WHERE key = 'rolled_through'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rolled_through, hour(now));
+    let rolled: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM usage_hourly WHERE dimension = 'total' AND hour >= ?",
+    )
+    .bind(hour(history))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rolled, 3,
+        "the watermark hour and the hours above it are rolled"
+    );
+    let totals = analytics(&client, &base, &cookie).await;
+    assert_eq!(totals["requests"], 3, "{totals}");
+}

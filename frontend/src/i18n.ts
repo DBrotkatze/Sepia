@@ -1135,6 +1135,7 @@ export const translations = {
   keyPanelSignOut: ['Sign out', '退出登录', 'サインアウト'],
   keyPanelLoadError: ['The usage could not be read. Try again.', '无法读取用量，请重试。', '使用量を読み取れませんでした。もう一度お試しください。'],
   keyPanelNote: ['Shows the usage of this key since it was created.', '显示这把密钥自创建以来的用量。', 'このキー作成以来の使用量を表示しています。'],
+  keyPanelRetentionNote: ['Shows the usage of this key over the last {days} days of retained request history; the token quota is not limited to that window.', '显示这把密钥最近 {days} 天内保留的请求记录用量；令牌总额度不受该时间范围限制。', '保持されている直近 {days} 日間のリクエスト履歴について、このキーの使用量を表示しています。トークン上限はこの期間に限定されません。'],
   gatewayLoginHint: ['Sign in with your console account to manage this gateway.', '使用控制台账号登录以管理此网关。', 'コンソールアカウントでサインインしてこのゲートウェイを管理します。'],
   gatewaySessionSecurityHttpHint: ['The session Cookie is Secure only when the console is reached over HTTPS or a non-loopback gateway address.', '会话 Cookie 仅在通过 HTTPS 或非回环网关地址访问控制台时标记 Secure。', 'セッション Cookie に Secure が付くのは、HTTPS または非ループバックのゲートウェイアドレスでコンソールにアクセスした場合のみです。'],
   gatewayManagementApi: ['Management API: same origin as this page', '管理接口：当前页面同源', '管理 API：このページと同一オリジン'],

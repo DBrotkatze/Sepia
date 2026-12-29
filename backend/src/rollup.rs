@@ -339,6 +339,12 @@ pub(crate) fn hour_key(time: DateTime<Utc>) -> String {
     time.format("%Y-%m-%dT%H:00:00Z").to_string()
 }
 
+/// The whole hour a request's `created_at` falls in, for the hours a history
+/// rewrite touched.
+pub(crate) fn hour_of(created_at: &str) -> Option<DateTime<Utc>> {
+    parse_bound(created_at).ok().map(floor_hour)
+}
+
 fn hour_of_key(key: &str) -> Result<DateTime<Utc>, String> {
     let corrupt = || format!("corrupt usage rollup hour {key}");
     // `YYYY-MM-DDTHH:00:00Z`
@@ -702,10 +708,16 @@ impl Store {
         };
         let kind = self.pool.kind();
         let current = hour_key(now);
+        // Without a forward watermark the history walk's is where rolling
+        // resumes: an hour above it is not rolled yet and must not be read
+        // from the rollup. (The watermark pair used to start without one, so
+        // every hour closed after the walk began was read as empty.)
+        let history_stored = self.rollup_meta(HISTORY_THROUGH).await?;
         let rolled_at = hour_of_key(
             &self
                 .rollup_meta(ROLLED_THROUGH)
                 .await?
+                .or_else(|| history_stored.clone())
                 .unwrap_or_else(|| current.clone()),
         )?;
         if rolled_at < last {
@@ -717,14 +729,10 @@ impl Store {
             &self
                 .rollup_meta(ROLLED_THROUGH)
                 .await?
+                .or_else(|| history_stored.clone())
                 .unwrap_or_else(|| hour_key(rolled_at)),
         )?;
-        let history = hour_of_key(
-            &self
-                .rollup_meta(HISTORY_THROUGH)
-                .await?
-                .unwrap_or_else(|| hour_key(after)),
-        )?;
+        let history = hour_of_key(&history_stored.unwrap_or_else(|| hour_key(after)))?;
         // Hours remembered as holding in-flight requests: re-aggregate the
         // ones inside the rolled coverage that no longer do.
         let coverage_from = hour_key(history);
@@ -1017,10 +1025,14 @@ impl Store {
         let _serial = self.rollup_lock.lock().await;
         let kind = self.pool.kind();
         let current = floor_hour(Utc::now());
+        // A gateway that ran the history walk before the forward watermark
+        // existed resumes rolling from where the walk reached.
+        let history_stored = self.rollup_meta(HISTORY_THROUGH).await?;
         let rolled_at = hour_of_key(
             &self
                 .rollup_meta(ROLLED_THROUGH)
                 .await?
+                .or_else(|| history_stored.clone())
                 .unwrap_or_else(|| hour_key(current)),
         )?;
         // Closed hours the reads did not maintain themselves: one piece of
@@ -1041,12 +1053,10 @@ impl Store {
                 Some(first) => parse_bound(&first).map(floor_hour)?,
                 None => return Ok(false),
             };
-        let history_at = hour_of_key(
-            &self
-                .rollup_meta(HISTORY_THROUGH)
-                .await?
-                .unwrap_or_else(|| hour_key(rolled_at)),
-        )?;
+        // The walk starts at the hour it began: from there the closed hours
+        // are rolled forward.
+        let first_walk = history_stored.is_none();
+        let history_at = hour_of_key(&history_stored.unwrap_or_else(|| hour_key(rolled_at)))?;
         if history_at <= first {
             return Ok(false);
         }
@@ -1059,11 +1069,61 @@ impl Store {
             .map_err(|error| error.to_string())?;
         rollup_range(&mut transaction, kind, from, to).await?;
         set_meta(&mut transaction, kind, HISTORY_THROUGH, &hour_key(from)).await?;
+        if first_walk {
+            set_meta(&mut transaction, kind, ROLLED_THROUGH, &hour_key(to)).await?;
+        }
         transaction
             .commit()
             .await
             .map_err(|error| error.to_string())?;
         Ok(true)
+    }
+
+    /// Re-aggregates the closed hours in `hours` that lie inside the rolled
+    /// coverage, after history rows of one group were rewritten in place (a
+    /// key or channel removal detaches its rows): the rollup keeps each
+    /// hour's rows until something rolls the hour again.
+    pub(crate) async fn refresh_rollup_hours(
+        &self,
+        hours: &std::collections::BTreeSet<DateTime<Utc>>,
+    ) -> Result<(), String> {
+        if hours.is_empty() {
+            return Ok(());
+        }
+        // The background task may hold the lock: the rows stay as they are
+        // until the next roll of that hour.
+        let Ok(_serial) = tokio::time::timeout(ROLLUP_LOCK_WAIT, self.rollup_lock.lock()).await
+        else {
+            return Ok(());
+        };
+        let after = match self.rollup_meta(ROLLED_THROUGH).await? {
+            Some(key) => hour_of_key(&key)?,
+            None => return Ok(()),
+        };
+        let history = match self.rollup_meta(HISTORY_THROUGH).await? {
+            Some(key) => hour_of_key(&key)?,
+            None => return Ok(()),
+        };
+        if history >= after {
+            return Ok(());
+        }
+        let kind = self.pool.kind();
+        for hour in hours {
+            if *hour < history || *hour + Duration::hours(1) > after {
+                continue;
+            }
+            let mut transaction = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|error| error.to_string())?;
+            rollup_range(&mut transaction, kind, *hour, *hour + Duration::hours(1)).await?;
+            transaction
+                .commit()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Aggregates in the background, one piece of short per-hour writes at a
