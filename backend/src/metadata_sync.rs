@@ -1,0 +1,401 @@
+//! The console's model metadata sync as a background job. The console's
+//! `POST /models/metadata/sync` starts the job and answers at once; the
+//! console follows the per-source progress through the job's snapshot and may
+//! cancel while sources are still being fetched. (MCP runs the same sync and
+//! waits for its result.)
+
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tokio::sync::watch;
+
+pub const CANCELLED: &str = "metadata sync cancelled";
+
+/// One of the metadata sources the sync fetches, in the order the console
+/// lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Primary,
+    OpenRouter,
+    LiteLLM,
+}
+
+/// Fetches one metadata source. Metadata bodies are several MB; each fetch
+/// is bounded so a stalled source cannot hold the sync open indefinitely. A
+/// console job records the source's outcome as it lands.
+pub async fn fetch_source(
+    client: reqwest::Client,
+    url: String,
+    job: Option<&MetadataSyncJob>,
+    slot: Source,
+) -> Result<serde_json::Value, String> {
+    let fetched: Result<serde_json::Value, String> = async {
+        let response = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?;
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if let Some(job) = job {
+        match &fetched {
+            Ok(_) => job.source_done(slot),
+            Err(message) => job.source_failed(slot, message),
+        }
+    }
+    fetched
+}
+/// Short label for a source: the built-in name, or the host of an override
+/// URL. Custom overrides fall back to their host.
+pub fn source_label(url: &str, default: &str, name: &str) -> String {
+    if url == default {
+        name.to_string()
+    } else {
+        reqwest::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .unwrap_or_else(|| url.to_string())
+    }
+}
+
+/// One configured source as the console follows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceProgress {
+    pub name: String,
+    /// `pending`, `done` or `failed`.
+    pub state: &'static str,
+    /// Why the fetch failed, in the words the HTTP client reported.
+    pub error: Option<String>,
+}
+
+/// The metadata sync job as the console follows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetadataSyncSnapshot {
+    pub started_at: String,
+    /// `fetching`, `writing`, `done`, `failed` or `cancelled`.
+    pub phase: &'static str,
+    /// Every configured source with its live state; a source disabled by an
+    /// empty setting is absent.
+    pub sources: Vec<SourceProgress>,
+    /// The sync's warnings as far as they are known.
+    pub warnings: Vec<String>,
+    /// The summary the sync returned, when it ended with a catalog applied.
+    pub result: Option<serde_json::Value>,
+    /// Why nothing was applied, when the job ended without a result.
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+struct Progress {
+    phase: &'static str,
+    /// The configured sources, in the order the console lists them.
+    sources: Vec<(Source, SourceProgress)>,
+    warnings: Vec<String>,
+}
+
+pub struct MetadataSyncJob {
+    started_at: String,
+    progress: Mutex<Progress>,
+    /// Set when the operator cancels; fetches still pending end at once.
+    cancel: watch::Sender<bool>,
+    /// The job's outcome, once it has ended.
+    finished: watch::Sender<Option<Result<serde_json::Value, String>>>,
+}
+
+impl MetadataSyncJob {
+    fn new(sources: Vec<(Source, String)>) -> Arc<Self> {
+        Arc::new(Self {
+            started_at: chrono::Utc::now().to_rfc3339(),
+            progress: Mutex::new(Progress {
+                phase: "fetching",
+                sources: sources
+                    .into_iter()
+                    .map(|(source, name)| {
+                        (
+                            source,
+                            SourceProgress {
+                                name,
+                                state: "pending",
+                                error: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                warnings: Vec::new(),
+            }),
+            cancel: watch::channel(false).0,
+            finished: watch::channel(None).0,
+        })
+    }
+
+    /// The configured sources of `state`, in the order the sync lists them.
+    fn configured(state: &crate::server::AppState) -> Vec<(Source, String)> {
+        let mut sources = vec![(
+            Source::Primary,
+            source_label(
+                &state.metadata_source,
+                crate::metadata::DEFAULT_SOURCE,
+                "models.dev",
+            ),
+        )];
+        if !state.openrouter_source.is_empty() {
+            sources.push((
+                Source::OpenRouter,
+                source_label(
+                    &state.openrouter_source,
+                    crate::metadata::DEFAULT_OPENROUTER_SOURCE,
+                    "OpenRouter",
+                ),
+            ));
+        }
+        if !state.litellm_source.is_empty() {
+            sources.push((
+                Source::LiteLLM,
+                source_label(
+                    &state.litellm_source,
+                    crate::metadata::DEFAULT_LITELLM_SOURCE,
+                    "LiteLLM",
+                ),
+            ));
+        }
+        sources
+    }
+
+    pub fn snapshot(&self) -> MetadataSyncSnapshot {
+        let progress = self.progress.lock().unwrap();
+        let (result, error) = match self.finished.borrow().as_ref() {
+            Some(Ok(result)) => (Some(result.clone()), None),
+            Some(Err(message)) => (None, Some(message.clone())),
+            None => (None, None),
+        };
+        MetadataSyncSnapshot {
+            started_at: self.started_at.clone(),
+            phase: progress.phase,
+            sources: progress
+                .sources
+                .iter()
+                .map(|(_, source)| source.clone())
+                .collect(),
+            warnings: progress.warnings.clone(),
+            result,
+            error,
+        }
+    }
+
+    /// Records that a source answered.
+    pub fn source_done(&self, source: Source) {
+        self.set_source(source, "done", None);
+    }
+
+    /// Records that a source could not be fetched and why.
+    pub fn source_failed(&self, source: Source, message: &str) {
+        self.set_source(source, "failed", Some(message.to_string()));
+    }
+
+    fn set_source(&self, source: Source, state: &'static str, error: Option<String>) {
+        let mut progress = self.progress.lock().unwrap();
+        if let Some((_, slot)) = progress
+            .sources
+            .iter_mut()
+            .find(|(listed, _)| *listed == source)
+        {
+            slot.state = state;
+            slot.error = error;
+        }
+    }
+
+    /// Mirrors the warnings the sync has collected so far.
+    pub fn set_warnings(&self, warnings: &[String]) {
+        self.progress.lock().unwrap().warnings = warnings.to_vec();
+    }
+
+    /// The fetches are over and the catalog is about to be written.
+    pub fn set_writing(&self) {
+        self.progress.lock().unwrap().phase = "writing";
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.finished.borrow().is_none()
+    }
+
+    pub fn cancel(&self) {
+        // `send_replace` records the flag even when no fetch is waiting on it.
+        self.cancel.send_replace(true);
+    }
+
+    /// Resolves once the job has been cancelled.
+    pub async fn wait_for_cancel(&self) {
+        let mut cancelled = self.cancel.subscribe();
+        loop {
+            if *cancelled.borrow() {
+                return;
+            }
+            if cancelled.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn end(&self, phase: &'static str, outcome: Result<serde_json::Value, String>) {
+        self.progress.lock().unwrap().phase = phase;
+        // `send_replace` keeps the outcome even when nobody is waiting for it.
+        self.finished.send_replace(Some(outcome));
+    }
+}
+
+/// The metadata sync jobs of this process: the newest job, running or
+/// finished. Progress lives here only — the durable outcome is the stored
+/// catalog.
+#[derive(Clone, Default)]
+pub struct MetadataSyncJobs(Arc<Mutex<Option<Arc<MetadataSyncJob>>>>);
+
+impl MetadataSyncJobs {
+    /// The job still running, if any.
+    pub fn running(&self) -> Option<Arc<MetadataSyncJob>> {
+        self.get().filter(|job| job.is_running())
+    }
+
+    /// The newest job of this process, running or finished.
+    pub fn get(&self) -> Option<Arc<MetadataSyncJob>> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn insert(&self, job: Arc<MetadataSyncJob>) -> Arc<MetadataSyncJob> {
+        *self.0.lock().unwrap() = Some(job.clone());
+        job
+    }
+}
+
+/// Starts (or joins) the gateway's metadata sync job and returns at once:
+/// the sources are fetched in the background and the catalog is applied once
+/// every source has answered. The job publishes `providers` and `routes`
+/// when it applied a catalog — nothing is published when it starts.
+pub fn start_sync(state: &crate::server::AppState) -> Arc<MetadataSyncJob> {
+    if let Some(job) = state.metadata_sync_jobs.running() {
+        return job;
+    }
+    let job = state
+        .metadata_sync_jobs
+        .insert(MetadataSyncJob::new(MetadataSyncJob::configured(state)));
+    let task_state = state.clone();
+    let task_job = job.clone();
+    tokio::spawn(async move {
+        let outcome = crate::admin::sync_model_metadata_value(&task_state, Some(&task_job))
+            .await
+            .map_err(|(_, message)| message);
+        // A cancelled job changed nothing; one that applied the catalog
+        // announces it to open consoles, as the MCP tool does.
+        let cancelled = task_job.is_cancelled();
+        let phase = if cancelled {
+            "cancelled"
+        } else if outcome.is_ok() {
+            "done"
+        } else {
+            "failed"
+        };
+        task_job.end(phase, outcome);
+        if phase == "done" {
+            task_state.events.publish(&["providers", "routes"]);
+        }
+    });
+    job
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::{CANCELLED, MetadataSyncJob, MetadataSyncJobs, Source};
+
+    fn job() -> Arc<MetadataSyncJob> {
+        MetadataSyncJob::new(vec![
+            (Source::Primary, "models.dev".into()),
+            (Source::OpenRouter, "OpenRouter".into()),
+        ])
+    }
+
+    #[test]
+    fn a_job_reports_each_source_and_its_outcome() {
+        let job = job();
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "fetching");
+        assert_eq!(snapshot.started_at, job.snapshot().started_at);
+        assert!(
+            snapshot
+                .sources
+                .iter()
+                .map(|source| (source.name.as_str(), source.state, source.error.as_deref()))
+                .eq([
+                    ("models.dev", "pending", None),
+                    ("OpenRouter", "pending", None)
+                ])
+        );
+        assert!(snapshot.warnings.is_empty());
+        assert!(snapshot.result.is_none() && snapshot.error.is_none());
+        assert!(job.is_running());
+        assert!(MetadataSyncJobs::default().running().is_none());
+        assert!(MetadataSyncJobs::default().get().is_none());
+
+        job.source_done(Source::OpenRouter);
+        job.source_failed(Source::Primary, "error sending request");
+        job.set_warnings(&["primary source skipped: error sending request".into()]);
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "fetching");
+        assert_eq!(snapshot.sources[0].state, "failed");
+        assert_eq!(
+            snapshot.sources[0].error.as_deref(),
+            Some("error sending request")
+        );
+        assert_eq!(snapshot.sources[1].state, "done");
+        assert!(snapshot.sources[1].error.is_none());
+        assert_eq!(snapshot.warnings.len(), 1);
+
+        job.set_writing();
+        assert_eq!(job.snapshot().phase, "writing");
+
+        let summary = json!({"count": 3, "prices_filled": 1});
+        job.end("done", Ok(summary.clone()));
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "done");
+        assert_eq!(snapshot.result, Some(summary));
+        assert!(snapshot.error.is_none());
+        assert!(!job.is_running());
+    }
+
+    #[test]
+    fn a_cancelled_job_keeps_its_reason() {
+        let job = job();
+        assert!(!job.is_cancelled());
+        job.cancel();
+        assert!(job.is_cancelled());
+
+        // The sync answers a cancelled fetch with the sentinel and the job
+        // reports that reason instead of a result.
+        job.source_done(Source::OpenRouter);
+        job.end("cancelled", Err(CANCELLED.to_string()));
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "cancelled");
+        assert_eq!(snapshot.error.as_deref(), Some(CANCELLED));
+        assert!(snapshot.result.is_none());
+        assert_eq!(snapshot.sources[1].state, "done");
+        assert!(!job.is_running());
+
+        // The newest finished job stays readable but is no longer running.
+        let jobs = MetadataSyncJobs::default();
+        let job = jobs.insert(job);
+        assert!(jobs.running().is_none());
+        assert!(jobs.get().is_some());
+    }
+}

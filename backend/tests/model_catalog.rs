@@ -470,14 +470,9 @@ async fn metadata_sync_fetches_source_and_matches_variants() {
     assert!(before["source"].is_null());
     assert!(before["models"][0]["metadata"].is_null());
 
-    let sync = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 200);
-    let sync_body: Value = sync.json().await.unwrap();
+    let job = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(job["phase"], "done", "{job}");
+    let sync_body = &job["result"];
     assert_eq!(sync_body["count"], 3);
     assert_eq!(sync_body["source"], "127.0.0.1");
     assert!(sync_body["fetched_at"].as_str().is_some());
@@ -535,15 +530,9 @@ async fn metadata_sync_fetches_source_and_matches_variants() {
     assert!(free["primary"]["cache_read_price_nanos"].is_null());
 
     // Sync replaces the previous snapshot instead of accumulating rows.
-    let again = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(again.status(), 200);
-    let again_body: Value = again.json().await.unwrap();
-    assert_eq!(again_body["prices_filled"], 0);
+    let again = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(again["phase"], "done", "{again}");
+    assert_eq!(again["result"]["prices_filled"], 0);
     let stored = store.model_metadata().await.unwrap();
     assert_eq!(stored.len(), 3);
 
@@ -644,14 +633,9 @@ async fn metadata_sync_fills_input_only_embedding_prices_over_http() {
         .next()
         .unwrap()
         .to_string();
-    let sync = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 200);
-    let sync_body: Value = sync.json().await.unwrap();
+    let job = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(job["phase"], "done", "{job}");
+    let sync_body = &job["result"];
     // The input-only reference fills the existing channel's input price.
     assert_eq!(sync_body["prices_filled"], 1);
     let catalog: Value = client
@@ -721,13 +705,16 @@ async fn metadata_sync_reports_unreachable_source() {
         .next()
         .unwrap()
         .to_string();
-    let sync = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 502);
+    let job = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
+    // The job fails only when NO source yields any model; the source that
+    // could not be fetched says why.
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert_eq!(job["error"], "no metadata source returned models");
+    assert!(job["result"].is_null());
+    assert_eq!(job["sources"].as_array().unwrap().len(), 1);
+    assert_eq!(job["sources"][0]["name"], "127.0.0.1");
+    assert_eq!(job["sources"][0]["state"], "failed");
+    assert!(!job["sources"][0]["error"].as_str().unwrap().is_empty());
     let (source, fetched_at) = store.catalog_meta().await.unwrap();
     assert!(source.is_none());
     assert!(fetched_at.is_none());
@@ -864,14 +851,26 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
         .unwrap()
         .to_string();
 
-    let sync = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 200);
-    let sync_body: Value = sync.json().await.unwrap();
+    let job = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(job["phase"], "done", "{job}");
+    assert_eq!(
+        job["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| (
+                source["name"].as_str().unwrap(),
+                source["state"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        // Override URLs are labelled by their host.
+        [
+            ("127.0.0.1", "done"),
+            ("127.0.0.1", "done"),
+            ("127.0.0.1", "done")
+        ]
+    );
+    let sync_body = &job["result"];
     assert_eq!(sync_body["count"], 2);
     assert_eq!(sync_body["prices_filled"], 2);
     assert_eq!(sync_body["warnings"].as_array().unwrap().len(), 0);
@@ -991,14 +990,13 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
         .next()
         .unwrap()
         .to_string();
-    let sync = client
-        .post(url2("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 200);
-    let sync_body: Value = sync.json().await.unwrap();
+    let job = sync_metadata(&url2("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(job["phase"], "done", "{job}");
+    assert_eq!(job["sources"][2]["name"], "127.0.0.1");
+    assert_eq!(job["sources"][2]["state"], "failed");
+    assert!(job["sources"][2]["error"].as_str().unwrap().contains("500"));
+    assert_eq!(job["warnings"].as_array().unwrap().len(), 1);
+    let sync_body = &job["result"];
     assert_eq!(sync_body["count"], 2);
     assert_eq!(sync_body["sources"].as_array().unwrap().len(), 2);
     let warnings = sync_body["warnings"].as_array().unwrap();
@@ -1052,14 +1050,11 @@ async fn metadata_sync_merges_models_dev_openrouter_and_litellm() {
         .next()
         .unwrap()
         .to_string();
-    let sync = client
-        .post(url3("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(sync.status(), 200);
-    let sync_body: Value = sync.json().await.unwrap();
+    let job = sync_metadata(&url3("/api/v1/models/metadata/sync"), &cookie).await;
+    assert_eq!(job["phase"], "done", "{job}");
+    assert_eq!(job["sources"][0]["state"], "failed");
+    assert_eq!(job["sources"][1]["state"], "done");
+    let sync_body = &job["result"];
     // Only the overlay's gpt-x lands; doubao-x was models.dev-only.
     assert_eq!(sync_body["count"], 1);
     assert_eq!(sync_body["sources"].as_array().unwrap().len(), 2);
@@ -1152,16 +1147,21 @@ async fn metadata_sync_survives_on_litellm_alone() {
         .next()
         .unwrap()
         .to_string();
-    let sync = client
-        .post(url("/api/v1/models/metadata/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
+    let job = sync_metadata(&url("/api/v1/models/metadata/sync"), &cookie).await;
     // The sync only fails when NO source yields any model: the LiteLLM
     // table alone keeps the catalog alive, with both failures disclosed.
-    assert_eq!(sync.status(), 200);
-    let body: Value = sync.json().await.unwrap();
+    assert_eq!(job["phase"], "done", "{job}");
+    assert_eq!(
+        job["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| source["state"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["failed", "failed", "done"]
+    );
+    assert_eq!(job["warnings"].as_array().unwrap().len(), 2);
+    let body = &job["result"];
     assert_eq!(body["count"], 1);
     let warnings = body["warnings"].as_array().unwrap();
     assert_eq!(warnings.len(), 2);
@@ -1180,4 +1180,310 @@ async fn metadata_sync_survives_on_litellm_alone() {
     let doubao = stored.iter().find(|(id, _)| id == "doubao-x").unwrap();
     assert_eq!(doubao.1.input_price_nanos, Some(400));
     assert_eq!(doubao.1.context_length, 256_000);
+}
+
+/// Starts the metadata sync as the console does and returns how its job
+/// ended: the request answers `202` with the job at once, and the job is
+/// followed through `GET` until its phase is terminal.
+async fn sync_metadata(url: &str, cookie: &str) -> Value {
+    let client = reqwest::Client::new();
+    let sync = client
+        .post(url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = sync.status();
+    let started: Value = sync.json().await.unwrap();
+    assert_eq!(status, 202, "{started}");
+    // Local sources may have landed before this response was written; the
+    // job read below is the one the request started.
+    let job = wait_for_metadata_sync(url, cookie).await;
+    assert_eq!(job["started_at"], started["started_at"], "{job}");
+    job
+}
+/// Reads the gateway's newest metadata sync job until it has ended.
+async fn wait_for_metadata_sync(url: &str, cookie: &str) -> Value {
+    let client = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let job: Value = client
+            .get(url)
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if matches!(job["phase"].as_str(), Some("done" | "failed" | "cancelled")) {
+            return job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "metadata sync job never ended: {job}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("metadata-job.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store.clone()).await;
+    let models_dev = json!({
+        "openai": {"models": {
+            "gpt-x": {"id": "gpt-x", "name": "GPT-X", "last_updated": "2026-01-01",
+                "limit": {"context": 128000},
+                "cost": {"input": 2.5, "output": 10}}
+        }}
+    });
+    let openrouter = json!({"data": [
+        {"id": "openai/gpt-x", "name": "OpenAI: GPT-X live", "context_length": 200000}
+    ]});
+    // The primary source holds its answer until the test releases it.
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let mock = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let release = release.clone();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/held",
+                        axum::routing::get(move || {
+                            let body = models_dev.clone();
+                            let release = release.clone();
+                            async move {
+                                let _permit = release.acquire().await;
+                                axum::Json(body)
+                            }
+                        }),
+                    )
+                    .route(
+                        "/openrouter",
+                        axum::routing::get(move || {
+                            let body = openrouter.clone();
+                            async move { axum::Json(body) }
+                        }),
+                    ),
+            )
+            .into_future(),
+        );
+        address
+    };
+    state.metadata_source = format!("http://{mock}/held");
+    state.openrouter_source = format!("http://{mock}/openrouter");
+    let keys = state.keys.clone();
+    store
+        .create_provider(
+            NewProvider {
+                name: "job".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: "http://job.example/v1".into(),
+                models: vec!["gpt-x".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "job-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    let address = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                sepia_gateway::server::app(state.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .into_future(),
+        );
+        address
+    };
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":state.bootstrap_token}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let path = "/api/v1/models/metadata/sync";
+    let catalog_before: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(catalog_before["source"].is_null());
+
+    // Before any sync of this process there is no job to read and none to
+    // cancel.
+    let none: Value = client
+        .get(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(none.is_null());
+    let stale = client
+        .delete(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 409);
+
+    // The request answers at once while the held source is still pending.
+    let started = std::time::Instant::now();
+    let sync = client
+        .post(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status(), 202);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let job: Value = sync.json().await.unwrap();
+    assert_eq!(job["phase"], "fetching");
+    assert!(job["result"].is_null());
+    assert_eq!(
+        job["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| source["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        // Labels are the override hosts; the order is primary, OpenRouter, LiteLLM.
+        ["127.0.0.1", "127.0.0.1"]
+    );
+
+    // The released source reports on its own while the held one stays pending.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let job = loop {
+        let job: Value = client
+            .get(url(path))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if job["sources"][1]["state"] == "done" {
+            break job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the released source never finished: {job}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
+    assert_eq!(job["phase"], "fetching");
+    assert_eq!(job["sources"][0]["state"], "pending");
+    assert_eq!(job["sources"][0]["name"], "127.0.0.1");
+    assert_eq!(job["sources"][1]["name"], "127.0.0.1");
+    assert_eq!(job["sources"][1]["error"], Value::Null);
+
+    // Cancelling ends the job without touching the catalog.
+    let cancel = client
+        .delete(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel.status(), 202);
+    let job = wait_for_metadata_sync(&url(path), &cookie).await;
+    assert_eq!(job["phase"], "cancelled");
+    assert_eq!(job["error"], "metadata sync cancelled");
+    assert!(job["result"].is_null());
+    let catalog_after: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog_after, catalog_before);
+    assert_eq!(store.catalog_meta().await.unwrap(), (None, None));
+
+    // A second run releases the source: the job ends with the catalog applied.
+    release.add_permits(1);
+    let sync = client
+        .post(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sync.status(), 202);
+    let job = wait_for_metadata_sync(&url(path), &cookie).await;
+    assert_eq!(job["phase"], "done");
+    assert!(job["error"].is_null());
+    assert!(job["result"]["count"].as_u64().unwrap() > 0);
+    assert!(job["result"]["fetched_at"].as_str().is_some());
+    assert_eq!(job["sources"][0]["state"], "done");
+    assert_eq!(job["sources"][0]["error"], Value::Null);
+    let again: Value = client
+        .get(url(path))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["phase"], "done");
+    assert!(again["result"]["count"].as_u64().unwrap() > 0);
+    assert_eq!(again["sources"][0]["state"], "done");
+    assert_eq!(again["sources"][1]["state"], "done");
+    let catalog: Value = client
+        .get(url("/api/v1/models/catalog"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["source"], "127.0.0.1 + 127.0.0.1");
+    assert!(
+        catalog["models"][0]["metadata"]["context_length"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
 }

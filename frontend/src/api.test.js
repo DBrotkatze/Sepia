@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapModelSyncJob, mapRequest, mapRoute, modelSyncStatusOf, providerInput, routeInput, keyScopeChanges } from './api.ts'
+import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapModelSyncJob, mapMetadataSyncAnswer, mapRequest, mapRoute, modelSyncStatusOf, providerInput, routeInput, keyScopeChanges } from './api.ts'
 import { scopedModels } from './key-models.ts'
 
 const remoteProvider = { id: 7, name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], key_count: 2, enabled: true, group_id: 'official' }
@@ -397,4 +397,36 @@ test('a model sync job maps per-key progress and its outcome for the provider di
   assert.equal(cancelled.error, 'model sync cancelled')
   assert.deepEqual(modelSyncStatusOf({ kind: 'cancelled' }), { kind: 'cancelled' })
   assert.equal(modelSyncStatusOf(undefined), null)
+})
+
+test('a metadata sync answer maps per-source progress, its outcome, and an older gateway\'s plain result', () => {
+  const running = mapMetadataSyncAnswer({
+    started_at: '2026-12-30T00:00:00+00:00', phase: 'fetching',
+    sources: [
+      { name: 'models.dev', state: 'pending', error: null },
+      { name: 'OpenRouter', state: 'done', error: null },
+      { name: 'LiteLLM', state: 'failed', error: 'HTTP 500' },
+    ],
+    warnings: [], result: null, error: null,
+  })
+  assert.deepEqual(running, {
+    startedAt: '2026-12-30T00:00:00+00:00', phase: 'fetching', error: '', warnings: [], result: null,
+    sources: [
+      { name: 'models.dev', state: 'pending', error: '' },
+      { name: 'OpenRouter', state: 'done', error: '' },
+      { name: 'LiteLLM', state: 'failed', error: 'HTTP 500' },
+    ],
+  })
+  const cancelled = mapMetadataSyncAnswer({ started_at: '2026-12-30T00:00:00+00:00', phase: 'cancelled', sources: [], warnings: [], result: null, error: 'metadata sync cancelled' })
+  assert.equal(cancelled.phase, 'cancelled')
+  assert.equal(cancelled.error, 'metadata sync cancelled')
+  assert.equal(cancelled.result, null)
+  const summary = { count: 3, prices_filled: 1, warnings: ['litellm source skipped: boom'], fetched_at: '2026-12-30T00:00:01+00:00' }
+  const done = mapMetadataSyncAnswer({ started_at: '2026-12-30T00:00:00+00:00', phase: 'done', sources: [], warnings: [], result: summary, error: null })
+  assert.deepEqual(done.result, summary)
+  // A gateway without the job answers the request with the result itself.
+  const legacy = mapMetadataSyncAnswer(summary)
+  assert.equal(legacy.phase, 'done')
+  assert.deepEqual(legacy.result, summary)
+  assert.deepEqual(legacy.warnings, ['litellm source skipped: boom'])
 })

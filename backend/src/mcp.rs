@@ -2085,7 +2085,7 @@ fn definitions() -> Vec<McpTool> {
                 // that refresh fails, publishes providers+routes itself. A
                 // successful sync publishes here: unlike the console, an
                 // MCP call has no mutation middleware to do it.
-                let synced = crate::admin::sync_model_metadata_value(&state).await;
+                let synced = crate::admin::sync_model_metadata_value(&state, None).await;
                 if synced.is_ok() {
                     state.events.publish(&["providers", "routes"]);
                 }

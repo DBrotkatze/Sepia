@@ -74,6 +74,9 @@ pub struct AppState {
     /// The model sync jobs started in this process; the console follows
     /// their per-key progress while they run off the sync request.
     pub model_sync_jobs: crate::model_sync::ModelSyncJobs,
+    /// The metadata sync job started in this process; the console follows
+    /// its per-source progress while it runs off the sync request.
+    pub metadata_sync_jobs: crate::metadata_sync::MetadataSyncJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -157,6 +160,7 @@ impl AppState {
             self_update: Default::default(),
             backup_jobs: Default::default(),
             model_sync_jobs: Default::default(),
+            metadata_sync_jobs: Default::default(),
         }
     }
 }

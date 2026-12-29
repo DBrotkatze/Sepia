@@ -381,6 +381,29 @@ export function keyEditDraft(key: ApiClientKey, routeSlugs: string[]): KeyPolicy
 export function policyInput(policy: KeyPolicy, providers: Provider[]) {
   return { ip_whitelist: policy.ipWhitelist, model_quotas: policy.modelQuotas, allowed_groups: policy.allowedGroups, model_groups: policy.modelGroups ?? [], excluded_providers: splitExcludedProviders(policy.excludedProviders, providers).valid }
 }
+/** The summary of a model metadata sync: what the sources yielded and how many unset channel prices were filled. */
+export type ApiMetadataSyncResult = { count: number; prices_filled: number; source?: string; sources?: string[]; warnings?: string[]; fetched_at: string | null }
+/** One configured metadata source in a sync job, as the gateway reports it. */
+export type ApiMetadataSyncSource = { name: string; state: 'pending' | 'done' | 'failed'; error: string | null }
+/** A metadata sync job (`/api/v1/models/metadata/sync`): what each source has reported so far and, once the job ends, what was applied or why nothing was. */
+export type ApiMetadataSyncJob = { started_at: string; phase: 'fetching' | 'writing' | 'done' | 'failed' | 'cancelled'; sources: ApiMetadataSyncSource[]; warnings: string[]; result: ApiMetadataSyncResult | null; error: string | null }
+export type MetadataSyncSource = { name: string; state: ApiMetadataSyncSource['state']; error: string }
+export type MetadataSyncJob = { startedAt: string; phase: ApiMetadataSyncJob['phase']; sources: MetadataSyncSource[]; warnings: string[]; result: ApiMetadataSyncResult | null; error: string }
+export function mapMetadataSyncJob(raw: ApiMetadataSyncJob): MetadataSyncJob {
+  return {
+    startedAt: raw.started_at,
+    phase: raw.phase,
+    sources: (raw.sources ?? []).map((source) => ({ name: source.name, state: source.state, error: source.error ?? '' })),
+    warnings: raw.warnings ?? [],
+    result: raw.result ?? null,
+    error: raw.error ?? '',
+  }
+}
+/** A gateway older than the sync job answers the sync request with the result itself; it is reported as a job that already ended. */
+export function mapMetadataSyncAnswer(raw: ApiMetadataSyncJob | ApiMetadataSyncResult): MetadataSyncJob {
+  if ('phase' in raw) return mapMetadataSyncJob(raw)
+  return { startedAt: '', phase: 'done', sources: [], warnings: raw.warnings ?? [], result: raw, error: '' }
+}
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)
   const candidates = enabled.map((candidate) => { const provider = providers.find((item) => item.name === candidate.provider); if (!provider) throw new Error(`Unknown provider: ${candidate.provider}`); return [provider.id, candidate.model] as [number, string] })

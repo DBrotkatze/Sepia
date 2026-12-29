@@ -2263,6 +2263,11 @@ kbd { font-family: var(--font-mono); }
 .plaza-pagination-status { margin-top: 14px; color: var(--text-muted); font-size: 12px; }
 .plaza-sync-note { margin: -4px 0 14px; color: var(--text-muted); font-size: 12px; }
 .plaza-status-line + .plaza-tabs { margin-top: 10px; }
+/* Progress of a running model metadata sync job: the phase, one line per source, and the cancel button. */
+.plaza-sync-progress { display: grid; gap: 6px; margin: -10px 0 12px; color: var(--text-secondary); font-size: 12px; }
+.plaza-sync-progress-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.plaza-sync-progress-head .plaza-sync-cancel { min-height: 30px; padding: 0 10px; font-size: 12px; }
+.plaza-sync-sources { margin: 0; padding: 0; list-style: none; display: grid; gap: 2px; line-height: 1.4; overflow-wrap: anywhere; }
 .plaza-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 365px), 1fr)); gap: 14px; }
 .plaza-card { display: flex; position: relative; min-width: 0; flex-direction: column; gap: 12px; padding: 18px 18px 12px; transition: border-color .15s var(--ease-out); }
 .plaza-card:hover, .plaza-card:focus-within { border-color: var(--accent-border); }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   AudioLines,
@@ -19,7 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useLocale, useTranslation } from '../workspace'
-import { api } from '../api'
+import { api, mapMetadataSyncAnswer, type ApiMetadataSyncJob, type ApiMetadataSyncResult, type MetadataSyncJob } from '../api'
 import { CopyButton, ProviderMark } from '../components/Provider'
 import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -53,6 +53,9 @@ import { strategyLabelKey } from '../route-strategy'
 import { getModelBrand, ModelAvatar } from '../model-brand'
 import { formatRequestDateTime } from '../analytics'
 
+const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
+const METADATA_SYNC_POLL_MS = 1500
+const metadataSyncRunning = (job: MetadataSyncJob) => job.phase === 'fetching' || job.phase === 'writing'
 const kindIcons: Record<PlazaKind, typeof MessageSquareText> = {
   chat: MessageSquareText,
   image: ImageIcon,
@@ -203,7 +206,8 @@ export function PlazaView() {
   const [tab, setTab] = useState<'models' | 'providers'>('models')
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
   const [loadError, setLoadError] = useState('')
-  const [syncing, setSyncing] = useState(false)
+  const [syncJob, setSyncJob] = useState<MetadataSyncJob | null>(null)
+  const [syncStarting, setSyncStarting] = useState(false)
   const [syncWarnings, setSyncWarnings] = useState<string[]>([])
   const [query, setQuery] = useState('')
   const [kind, setKind] = useState<'all' | PlazaKind>('all')
@@ -247,35 +251,94 @@ export function PlazaView() {
     settings.normalizePrefixes, settings.normalizeSuffixes, settings.normalizeMappings,
   ])
 
+  // Reports how a metadata sync ended, once: an applied catalog gives the same
+  // summary as before and re-reads the lists it changed, anything else says why.
+  const settleMetadataSync = async (job: MetadataSyncJob) => {
+    if (job.phase === 'cancelled') {
+      notify(t('plazaSyncCancelled'))
+      return
+    }
+    const result = job.result
+    if (job.phase !== 'done' || !result) {
+      notify(job.error || t('plazaSyncFailed'))
+      return
+    }
+    const warnings = result.warnings ?? []
+    setSyncWarnings(warnings)
+    const summary =
+      result.prices_filled > 0
+        ? `${t('plazaSyncDone', { count: result.count })} ${t('plazaSyncPricesFilled', {
+            count: result.prices_filled,
+          })}`
+        : t('plazaSyncDone', { count: result.count })
+    notify(
+      warnings.length > 0
+        ? `${summary} · ${t('plazaSyncDegraded', { count: warnings.length })}`
+        : summary,
+    )
+    await refresh(undefined, ['providers', 'routes'])
+  }
+  // The polling effect outlives renders; it settles through the latest reporter.
+  const settleMetadataSyncRef = useRef(settleMetadataSync)
+  settleMetadataSyncRef.current = settleMetadataSync
+  // Follows a job: a running one keeps being read, one that already ended is reported now.
+  const trackMetadataSync = (job: MetadataSyncJob) => {
+    setSyncJob(job)
+    if (!metadataSyncRunning(job)) void settleMetadataSyncRef.current(job)
+  }
   const syncMetadata = async () => {
-    setSyncing(true)
+    setSyncStarting(true)
     setSyncWarnings([])
     try {
-      const result = await api<{
-        count: number
-        prices_filled: number
-        warnings?: string[]
-      }>('/api/v1/models/metadata/sync', { method: 'POST' })
-      const warnings = result.warnings ?? []
-      setSyncWarnings(warnings)
-      const summary =
-        result.prices_filled > 0
-          ? `${t('plazaSyncDone', { count: result.count })} ${t('plazaSyncPricesFilled', {
-              count: result.prices_filled,
-            })}`
-          : t('plazaSyncDone', { count: result.count })
-      notify(
-        warnings.length > 0
-          ? `${summary} · ${t('plazaSyncDegraded', { count: warnings.length })}`
-          : summary,
-      )
-      await refresh(undefined, ['providers', 'routes'])
+      // The gateway runs the sync as a job: the request answers at once and
+      // the effect below follows the per-source progress. A gateway older
+      // than the job answers with the result itself.
+      const answer = await api<ApiMetadataSyncJob | ApiMetadataSyncResult>(METADATA_SYNC_PATH, { method: 'POST' })
+      trackMetadataSync(mapMetadataSyncAnswer(answer))
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setSyncing(false)
+      setSyncStarting(false)
     }
   }
+  const cancelMetadataSync = async () => {
+    setSyncStarting(true)
+    try {
+      trackMetadataSync(mapMetadataSyncAnswer(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH, { method: 'DELETE' })))
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setSyncStarting(false)
+    }
+  }
+  const metadataSyncFollowed = syncJob !== null && metadataSyncRunning(syncJob)
+  // Busy while the request that starts (or cancels) the job is in flight and
+  // while the job itself runs.
+  const syncActive = syncStarting || metadataSyncFollowed
+  useEffect(() => {
+    if (!metadataSyncFollowed) return
+    let cancelled = false
+    let timer: number | undefined
+    // One read at a time: the next one is scheduled only after the last landed.
+    const follow = async () => {
+      try {
+        const job = mapMetadataSyncAnswer(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH))
+        if (cancelled) return
+        trackMetadataSync(job)
+        if (metadataSyncRunning(job)) timer = window.setTimeout(follow, METADATA_SYNC_POLL_MS)
+      } catch (cause) {
+        if (cancelled) return
+        notify(cause instanceof Error ? cause.message : String(cause))
+      }
+    }
+    timer = window.setTimeout(follow, METADATA_SYNC_POLL_MS)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+    // `trackMetadataSync` only sets state and calls the ref above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [metadataSyncFollowed])
 
   const groupLabel = (id: string) =>
     id === 'official'
@@ -383,12 +446,35 @@ export function PlazaView() {
         title={t('plaza')}
         description={t('plazaSubtitle')}
         action={tab === 'models' && session?.can_edit && (
-          <button type="button" className="button secondary plaza-sync" onClick={syncMetadata} disabled={syncing}>
-            <RefreshCw size={15} className={syncing ? 'spin' : ''} />
+          <button type="button" className="button secondary plaza-sync" onClick={syncMetadata} disabled={syncActive}>
+            <RefreshCw size={15} className={syncActive ? 'spin' : ''} />
             {t('plazaSyncMetadata')}
           </button>
         )}
       />
+
+      {syncJob && metadataSyncRunning(syncJob) && (
+        <div className="plaza-sync-progress" role="status">
+          <div className="plaza-sync-progress-head">
+            <span>{t(syncJob.phase === 'writing' ? 'plazaSyncWriting' : 'plazaSyncFetching')}</span>
+            <button type="button" className="button secondary plaza-sync-cancel" onClick={cancelMetadataSync} disabled={syncStarting}>
+              {t('plazaSyncCancel')}
+            </button>
+          </div>
+          {/* Each source reports on its own while the slower ones are still being fetched. */}
+          <ul className="plaza-sync-sources">
+            {syncJob.sources.map((source) => (
+              <li key={source.name} className={source.state === 'failed' ? 'key-scope-error' : undefined}>
+                {source.state === 'done'
+                  ? t('plazaSyncSourceDone', { source: source.name })
+                  : source.state === 'failed'
+                    ? t('plazaSyncSourceFailed', { source: source.name, reason: source.error })
+                    : t('plazaSyncSourcePending', { source: source.name })}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       <div className="plaza-status-line">
         {syncInfo && <span>{syncInfo}</span>}

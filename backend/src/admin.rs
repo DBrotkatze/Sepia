@@ -1639,69 +1639,78 @@ async fn cancel_provider_model_sync(
     }
 }
 
+/// Starts the metadata sync as a job and answers at once with its progress:
+/// the sources are fetched in the background and the console follows them
+/// through the GET below. A job already running is returned instead of a
+/// second one. (MCP runs the same sync and waits for its result.)
 async fn sync_model_metadata(State(state): State<AppState>) -> Response {
-    match sync_model_metadata_value(&state).await {
-        Ok(result) => Json(result).into_response(),
-        Err((status, message)) => error(status, message),
+    let job = crate::metadata_sync::start_sync(&state);
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+/// The gateway's newest metadata sync job of this process, running or
+/// finished; `null` when this process has not synced.
+async fn metadata_sync_job(State(state): State<AppState>) -> Response {
+    match state.metadata_sync_jobs.get() {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => Json(Value::Null).into_response(),
     }
 }
-/// Multi-source model metadata sync shared by the console button and the MCP
-/// `sync_model_metadata` tool. Returns the same summary; the error carries the
-/// console's HTTP status.
+/// Cancels the running metadata sync job: the sources still being fetched
+/// are released at once and no catalog is applied.
+async fn cancel_metadata_sync(State(state): State<AppState>) -> Response {
+    match state.metadata_sync_jobs.running() {
+        Some(job) => {
+            job.cancel();
+            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+        }
+        None => error(StatusCode::CONFLICT, "no metadata sync in progress"),
+    }
+}
+/// Multi-source model metadata sync shared by the console's job and the MCP
+/// `sync_model_metadata` tool. Returns the same summary; the error carries
+/// the console's HTTP status. A console job (`Some`) reports each source as
+/// it lands and stops at once when cancelled; the catalog write that follows
+/// the fetches is one transaction and never interrupted.
 pub(crate) async fn sync_model_metadata_value(
     state: &AppState,
+    job: Option<&crate::metadata_sync::MetadataSyncJob>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
+    use crate::metadata_sync::{CANCELLED, Source};
+    let cancelled = || (StatusCode::CONFLICT, CANCELLED.to_string());
     let source = state.metadata_source.clone();
     let client = state.http();
     // Fetch all configured sources concurrently. Every source is best-effort
     // on its own: the sync only fails when no source yields any model.
-    // Metadata bodies are several MB; bound each fetch so a stalled source
-    // cannot hold the request open indefinitely.
-    let fetch = |url: String| {
-        let client = client.clone();
-        async move {
-            let response = client
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(60))
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| e.to_string())?;
-            response
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| e.to_string())
-        }
-    };
-    let primary = fetch(source.clone());
+    let fetch = |slot, url| crate::metadata_sync::fetch_source(client.clone(), url, job, slot);
+    let primary = fetch(Source::Primary, source.clone());
     let litellm = async {
         if state.litellm_source.is_empty() {
             None
         } else {
-            Some(fetch(state.litellm_source.clone()).await)
+            Some(fetch(Source::LiteLLM, state.litellm_source.clone()).await)
         }
     };
     let openrouter = async {
         if state.openrouter_source.is_empty() {
             None
         } else {
-            Some(fetch(state.openrouter_source.clone()).await)
+            Some(fetch(Source::OpenRouter, state.openrouter_source.clone()).await)
         }
     };
-    let (primary, litellm, openrouter) = tokio::join!(primary, litellm, openrouter);
+    // A cancelled job stops waiting for its sources at once: the fetches
+    // still pending are dropped and nothing below runs.
+    let fetches = async { tokio::join!(primary, litellm, openrouter) };
+    let (primary, litellm, openrouter) = match job {
+        Some(job) => tokio::select! {
+            fetched = fetches => fetched,
+            _ = job.wait_for_cancel() => return Err(cancelled()),
+        },
+        None => fetches.await,
+    };
     let mut warnings: Vec<String> = Vec::new();
     // Short labels for the stored/displayed source line; the full URLs stay
-    // in `sources` for diagnostics. Custom overrides fall back to their host.
-    let label = |url: &str, default: &str, name: &str| {
-        if url == default {
-            name.to_string()
-        } else {
-            reqwest::Url::parse(url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_else(|| url.to_string())
-        }
-    };
+    // in `sources` for diagnostics.
+    let label = crate::metadata_sync::source_label;
     let mut labels: Vec<String> = Vec::new();
     let mut sources: Vec<String> = Vec::new();
     let mut snapshots = crate::metadata::SourceSnapshots::default();
@@ -1782,6 +1791,15 @@ pub(crate) async fn sync_model_metadata_value(
             }
             Err(message) => warnings.push(format!("litellm source skipped: {message}")),
         }
+    }
+    if let Some(job) = job {
+        job.set_warnings(&warnings);
+        // A cancel that landed while the last sources were still being
+        // parsed applies nothing.
+        if job.is_cancelled() {
+            return Err(cancelled());
+        }
+        job.set_writing();
     }
     if entries.is_empty() {
         return Err((
@@ -4307,6 +4325,12 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path.starts_with("/keys/") && path.ends_with("/copy") {
         return None;
     }
+    // The metadata sync job publishes providers+routes itself, once, when it
+    // has applied a catalog: starting, reading or cancelling it changes
+    // nothing an open console re-reads.
+    if path == "/models/metadata/sync" {
+        return None;
+    }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
     // `/routes/{id}/test` and subscription refreshes only probe upstreams.
     if path.ends_with("/test")
@@ -4473,7 +4497,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/models/pricing", post(set_price))
         .route("/models/catalog", get(model_catalog))
         .route("/models/metadata/sources", get(model_sources))
-        .route("/models/metadata/sync", post(sync_model_metadata))
+        .route(
+            "/models/metadata/sync",
+            post(sync_model_metadata)
+                .get(metadata_sync_job)
+                .delete(cancel_metadata_sync),
+        )
         .route(
             "/routes",
             get(routes).post(create_route).delete(delete_all_routes),

@@ -22,6 +22,7 @@ pub mod live;
 pub mod maintenance;
 pub mod mcp;
 pub mod metadata;
+pub mod metadata_sync;
 pub mod model_sync;
 pub mod normalize;
 pub mod observability;
