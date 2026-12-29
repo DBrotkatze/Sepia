@@ -127,6 +127,29 @@ test('routes retain every candidate without primary/fallback copies', () => {
   assert.equal('fallback' in route, false)
 })
 
+test('renaming a route cannot transfer a candidate to a provider that reused its name', () => {
+  const alpha = mapProvider({ ...remoteProvider, id: 11, name: 'Alpha', models: ['m'] })
+  const beta = mapProvider({ ...remoteProvider, id: 22, name: 'Beta', models: ['m'] })
+  const route = mapRoute({ ...remoteRoute, candidates: [[11, 'm']] }, [alpha, beta])
+  const draft = { ...route, name: 'renamed' }
+  assert.deepEqual(routeInput(draft, [alpha, beta]).candidates, [[11, 'm']])
+
+  const gamma = { ...alpha, name: 'Gamma' }
+  const reused = { ...beta, name: 'Alpha' }
+  assert.throws(() => routeInput(draft, [gamma, reused]), /select the provider again/i)
+  assert.equal(draft.candidates[0].providerId, 11)
+
+  const selected = { ...draft.candidates[0], providerId: reused.id, provider: reused.name }
+  assert.deepEqual(routeInput({ ...draft, candidates: [selected] }, [gamma, reused]).candidates, [[22, 'm']])
+})
+
+test('a missing candidate provider cannot be replaced by a same-name provider', () => {
+  const provider = mapProvider(remoteProvider)
+  const third = mapProvider(thirdProvider)
+  const route = mapRoute(threeCandidateRoute, [provider, third])
+  assert.throws(() => routeInput(route, [provider, { ...third, id: 9 }]), /candidate 2 .*select the provider again/i)
+})
+
 test('uses the first entered secret for discovery and retains additional keys', () => {
   const provider = mapProvider(remoteProvider)
   assert.deepEqual(providerInput(provider, [{ value: 'first-secret', models: ['claude-a'] }, { value: 'second-secret', models: null }]), { name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], secret: 'first-secret', secrets: ['first-secret', 'second-secret'], key_models: [{ secret: 'first-secret', models: ['claude-a'] }], group_id: 'official', enabled: true, mode: 'single', proxy_pool_id: null, monitor: false, headers: [], param_replace: [], prompt_replace: [], param_defaults: [] })

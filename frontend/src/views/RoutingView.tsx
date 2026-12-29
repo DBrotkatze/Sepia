@@ -77,10 +77,11 @@ const slugify = (value: string, fallback = 'route') =>
     .replace(/[^a-z0-9.]+/g, '-')
     .replace(/^[.-]|[.-]$/g, '') || fallback
 const modelsForProvider = (provider?: Provider) => provider?.modelsList || []
-const makeCandidate = (provider?: Provider): RouteCandidate => ({
+const makeCandidate = (provider: Provider, model: string): RouteCandidate => ({
   id: `candidate-${++candidateSequence}`,
-  provider: provider?.name || '',
-  model: modelsForProvider(provider)[0] || '',
+  providerId: provider.id,
+  provider: provider.name,
+  model,
   enabled: true,
   weight: 1,
 })
@@ -96,10 +97,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
   const { providers, run, notify } = useWorkspace()
   const { t } = useRouteMeta()
   const enabledProviders = providers.filter((provider) => provider.enabled)
-  const modelsFor = (name: string) => {
-    const provider = enabledProviders.find((item) => item.name === name)
-    return provider ? modelsForProvider(provider) : []
-  }
+  const providerFor = (id: number) => enabledProviders.find((item) => item.id === id)
 
   const [name, setName] = useState(route?.name || '')
   const [slug, setSlug] = useState(route?.slug || (route ? slugify(route.name) : 'new-route'))
@@ -126,16 +124,23 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
       current.map((candidate) => (candidate.id === id ? { ...candidate, ...patch } : candidate)),
     )
 
-  const changeCandidateProvider = (id: string, provider: string) =>
-    updateCandidate(id, { provider, model: modelsFor(provider)[0] || '' })
+  const changeCandidateProvider = (candidate: RouteCandidate, providerId: number) => {
+    const provider = providerFor(providerId)
+    if (!provider) return
+    updateCandidate(candidate.id, {
+      providerId: provider.id,
+      provider: provider.name,
+      model: candidate.providerId === provider.id ? candidate.model : modelsForProvider(provider)[0] || '',
+    })
+  }
 
   const toggleCandidate = (provider: Provider, model: string) =>
     setCandidates((current) => {
       const existing = current.find(
-        (candidate) => candidate.provider === provider.name && candidate.model === model,
+        (candidate) => candidate.providerId === provider.id && candidate.model === model,
       )
       if (existing) return current.filter((candidate) => candidate.id !== existing.id)
-      return [...current, { ...makeCandidate(provider), model }]
+      return [...current, makeCandidate(provider, model)]
     })
 
   const dragCandidate = (event: React.DragEvent, index: number) => {
@@ -392,7 +397,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                             models.map((model) => {
                               const selected = candidates.some(
                                 (candidate) =>
-                                  candidate.provider === provider.name && candidate.model === model,
+                                  candidate.providerId === provider.id && candidate.model === model,
                               )
                               return (
                                 <button
@@ -434,7 +439,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                     ({ provider, model }) =>
                       !candidates.some(
                         (candidate) =>
-                          candidate.provider === provider.name && candidate.model === model,
+                          candidate.providerId === provider.id && candidate.model === model,
                       ),
                   )
                 if (next) toggleCandidate(next.provider, next.model)
@@ -481,7 +486,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                       variant="compact"
                       label={t('candidateModel', { number: index + 1 })}
                       value={candidate.model}
-                      options={modelsFor(candidate.provider).map((model) => ({
+                      options={modelsForProvider(providerFor(candidate.providerId)).map((model) => ({
                         value: model,
                         label: model,
                       }))}
@@ -491,12 +496,13 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
                       className="candidate-provider-dropdown"
                       variant="compact"
                       label={t('candidateProvider', { number: index + 1 })}
-                      value={candidate.provider}
+                      value={String(candidate.providerId)}
+                      placeholder={candidate.provider}
                       options={enabledProviders.map((provider) => ({
-                        value: provider.name,
+                        value: String(provider.id),
                         label: provider.name,
                       }))}
-                      onChange={(value) => changeCandidateProvider(candidate.id, value)}
+                      onChange={(value) => changeCandidateProvider(candidate, Number(value))}
                     />
                   </div>
                   {strategyUsesWeights(strategy) && (

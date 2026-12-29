@@ -991,6 +991,7 @@ export const translations = {
   addSelected: ['Add selected ({count})', '添加所选（{count}）', '選択を追加（{count}）'],
   modelsAddedCount: ['{count} models added to the list', '已添加 {count} 个模型到列表', '{count}件のモデルをリストに追加しました'],
   candidateProvider: ['Candidate {number} provider', '候选 {number} 供应商', '候補{number}プロバイダー'],
+  routeProviderChanged: ['The provider for candidate {number} changed or is missing. Select the provider again.', '候选 {number} 的供应商已变更或不存在，请重新选择供应商。', '候補{number}のプロバイダーが変更されたか、存在しません。もう一度選択してください。'],
   candidateModel: ['Candidate {number} model', '候选 {number} 模型', '候補{number}モデル'],
   noEnabledProviders: ['No enabled providers', '没有已启用的供应商', '有効なプロバイダーがありません'],
   moveCandidateUp: ['Move {name} up', '上移{name}', '{name}を上に移動'],

@@ -1,7 +1,7 @@
 import { splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from './key-policy.ts'
 import { readCache } from './read-cache.ts'
 import { requestPrivacy } from './privacy.ts'
-import { translations, type TranslationKey } from './i18n.ts'
+import { translations, type Language, type TranslationKey } from './i18n.ts'
 import { readBrowserSettings } from './settings.ts'
 import type { ThemeModeChoice, ThemeSkin } from './theme.ts'
 import type { NavLayout } from './nav.ts'
@@ -71,15 +71,16 @@ const describedErrors: Record<string, TranslationKey> = {
 function describeGatewayError(message: string, code?: string): string {
   const key = code ? describedErrors[code] : undefined
   if (!key) return message
+  const language = browserLanguage()
+  return language ? translate(translations, language, key) : message
+}
+
+function browserLanguage() {
   try {
-    return translate(
-      translations,
-      readBrowserSettings(localStorage.getItem('sepia.workspace.v1')).language as Parameters<typeof translate>[1],
-      key,
-    )
+    return readBrowserSettings(localStorage.getItem('sepia.workspace.v1')).language as Language
   } catch {
-    // No browser storage (tests, server-side renders): the gateway's own words.
-    return message
+    // No browser storage (tests, server-side renders): keep the gateway's own words.
+    return undefined
   }
 }
 
@@ -187,9 +188,10 @@ export function mapProvider(provider: ApiProvider): Provider {
   return { id: provider.id, name: provider.name, short: provider.name.charAt(0).toUpperCase(), type: provider.protocol, models: provider.models.length, latency: 0, success: '—', requests: '0', attempts: '0', color: color[provider.id % color.length], enabled: provider.enabled, endpoint: provider.endpoint, autoSyncModels: provider.auto_sync_models ?? false, modelSyncLastAttemptAt: provider.model_sync_last_attempt_at ?? null, modelSyncLastError: provider.model_sync_last_error ?? '', modelSyncStatus: modelSyncStatusOf(provider.model_sync_status), pluginId: provider.plugin_id ?? undefined, proxyPoolId: provider.proxy_pool_id ?? null, mode: provider.mode === 'unified' ? 'unified' : 'single', endpoints: (provider.endpoints || []).map((entry) => ({ id: entry.id, endpoint: entry.endpoint, keys: (entry.keys || []).map((key) => ({ id: key.id, models: key.models, endpointId: entry.id })) })), group: provider.group_id, modelsList: provider.models, keyCount: provider.key_count, keyScopes: provider.keys?.map((key) => ({ id: key.id, models: key.models, endpointId: key.endpoint_id ?? undefined })), headers: provider.headers || [], paramReplace: provider.param_replace || [], promptReplace: provider.prompt_replace || [], paramDefaults: provider.param_defaults || [], monitor: monitor ? { providerId: monitor.provider_id, enabled: monitor.enabled, intervalSeconds: monitor.interval_seconds, timeoutSeconds: monitor.timeout_seconds, failureThreshold: monitor.failure_threshold, recoveryThreshold: monitor.recovery_threshold, status: monitor.status, consecutiveFailures: monitor.consecutive_failures, consecutiveSuccesses: monitor.consecutive_successes, lastCheckedAt: monitor.last_checked_at, lastSuccessAt: monitor.last_success_at, lastError: monitor.last_error, lastLatencyMs: monitor.last_latency_ms } : undefined }
 }
 export function mapRoute(route: ApiRoute, providers: Provider[]): RouteRule {
-  const candidates = route.candidates.map(([provider, model], index) => ({
+  const candidates = route.candidates.map(([providerId, model], index) => ({
     id: `${route.id}-${index}`,
-    provider: providers.find((item) => item.id === provider)?.name || String(provider),
+    providerId,
+    provider: providers.find((item) => item.id === providerId)?.name || String(providerId),
     model,
     enabled: true,
     weight: clampWeight(route.weights?.[index] ?? 1),
@@ -409,6 +411,12 @@ export function mapMetadataSyncAnswer(raw: ApiMetadataSyncJob | ApiMetadataSyncR
 }
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)
-  const candidates = enabled.map((candidate) => { const provider = providers.find((item) => item.name === candidate.provider); if (!provider) throw new Error(`Unknown provider: ${candidate.provider}`); return [provider.id, candidate.model] as [number, string] })
+  const candidates = enabled.map((candidate, index) => {
+    const provider = providers.find((item) => item.id === candidate.providerId)
+    if (!provider || provider.name !== candidate.provider) {
+      throw new Error(translate(translations, browserLanguage() ?? 'English', 'routeProviderChanged', { number: index + 1 }))
+    }
+    return [provider.id, candidate.model] as [number, string]
+  })
   return { slug: route.slug, name: route.name, description: route.description, patterns: route.patterns, is_default: route.isDefault === true, list_members: route.listMembers === true, enabled: route.active, candidates, strategy: normalizeRouteStrategy(route.strategy), weights: enabled.map((candidate) => clampWeight(candidate.weight ?? 1)), max_attempts: route.maxAttempts ?? null, ...rewriteWire(route) }
 }

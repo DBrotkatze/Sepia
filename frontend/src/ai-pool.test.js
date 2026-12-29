@@ -52,8 +52,9 @@ test('generated routes drop unknown, disabled or unserved candidates', () => {
 test('generated routes rewrite stale provider names to the current name', () => {
   const routes = filterGeneratedRoutes([proposal({ candidates: [{ provider_id: 1, provider: 'Alpha Old', model: 'gpt-x' }, { provider_id: 2, provider: 'Beta Renamed', model: 'gpt-x' }] })], providers, [])
   assert.deepEqual(routes[0].candidates.map((candidate) => [candidate.provider_id, candidate.provider]), [[1, 'Alpha'], [2, 'Beta']])
-  // routeInput resolves candidates by provider name, so the rename must not break persistence.
-  assert.deepEqual(routeInput(generatedRouteRule(routes[0], 0), providers).candidates, [[1, 'gpt-x'], [2, 'gpt-x']])
+  const rule = generatedRouteRule(routes[0], 0)
+  assert.deepEqual(rule.candidates.map((candidate) => candidate.providerId), [1, 2])
+  assert.deepEqual(routeInput(rule, providers).candidates, [[1, 'gpt-x'], [2, 'gpt-x']])
 })
 
 test('generated routes drop empty proposals and duplicate slugs', () => {

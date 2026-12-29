@@ -115,7 +115,7 @@ export type GenerateResponse = {
 }
 
 export function generatedRouteRule(route: GeneratedRoute, index: number): RouteRule {
-  const candidates: RouteCandidate[] = route.candidates.map((candidate, position) => ({ id: `ai-${index}-${position}`, provider: candidate.provider, model: candidate.model, enabled: true, weight: 1 }))
+  const candidates: RouteCandidate[] = route.candidates.map((candidate, position) => ({ id: `ai-${index}-${position}`, providerId: candidate.provider_id, provider: candidate.provider, model: candidate.model, enabled: true, weight: 1 }))
   const patterns = route.patterns.length ? route.patterns : [route.slug]
   return {
     id: Date.now() + index,
@@ -140,9 +140,7 @@ export function filterGeneratedRoutes(routes: GeneratedRoute[], providers: { id:
   const result: GeneratedRoute[] = []
   for (const route of routes) {
     if (slugs.has(route.slug)) continue
-    // Generated candidates carry the provider name from generation time; a
-    // rename would make routeInput resolve by a stale name, so rewrite it from
-    // the current provider record while filtering.
+    // Keep the displayed name in sync with the provider ID before saving.
     const candidates = route.candidates.flatMap((candidate) => {
       const provider = providers.find((item) => item.id === candidate.provider_id)
       if (!provider || !provider.enabled || !provider.modelsList.includes(candidate.model)) return []
