@@ -143,6 +143,44 @@ test('replacement and Add key can be saved together without mixing their payload
   assert.deepEqual(wire.removed_key_ids, [])
 })
 
+for (const [kind, secondValue] of [['matching', 'added'], ['different', 'other']]) {
+  test(`unified edits keep new key scopes on their own addresses for ${kind} values`, () => {
+    const provider = mapProvider({
+      ...remoteProvider,
+      mode: 'unified',
+      keys: [{ id: 11, models: ['m'], endpoint_id: 21 }, { id: 12, models: null, endpoint_id: 22 }],
+      endpoints: endpointDraftsWithSecond.map(({ storedId, endpoint }) => ({ id: storedId, endpoint })),
+    })
+    const drafts = [
+      storedKey,
+      { ...addedKey, models: ['m'] },
+      { ...storedKey, id: 3, models: null, endpointId: 200, storedId: 12 },
+      { ...addedKey, id: 4, value: secondValue, endpointId: 200 },
+    ]
+    const plan = planProviderKeySave(drafts, endpointDraftsWithSecond, 'unified', [], true)
+    const wire = providerInput(provider, plan.wireKeys, plan.removed)
+    assert.deepEqual(wire.endpoints, [
+      { id: 21, endpoint: 'http://a.test/v1', secrets: ['added'], key_models: [{ secret: 'added', models: ['m'] }] },
+      { id: 22, endpoint: 'http://b.test/v1', secrets: [secondValue], key_models: [{ secret: secondValue, models: ['m2'] }] },
+    ])
+    assert.deepEqual(wire.key_updates, [])
+    assert.deepEqual(wire.key_models, [])
+  })
+}
+
+test('creating a unified channel keeps the first address scope at the top level', () => {
+  const provider = mapProvider({
+    ...remoteProvider,
+    mode: 'unified',
+    endpoints: endpointDraftsWithSecond.map(({ id, endpoint }) => ({ id: -id, endpoint })),
+  })
+  const wire = providerInput(provider, [
+    { ...addedKey, endpointId: -100 },
+    { ...addedKey, value: 'other', models: ['m'], endpointId: -200 },
+  ])
+  assert.deepEqual(wire.key_models, [{ secret: 'added', models: ['m2'] }])
+})
+
 test('dropping an endpoint in single mode removes its stored keys once', () => {
   const secondKey = { ...storedKey, id: 3, models: null, endpointId: 200, storedId: 12 }
   const plan = planProviderKeySave([storedKey, secondKey], endpointDraftsWithSecond, 'single', [], true)
