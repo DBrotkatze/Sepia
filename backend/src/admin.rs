@@ -3839,6 +3839,14 @@ async fn audit(
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// `GET /audit/tools` — the tool names of the retained audit history for the
+/// console's filter, read apart from the paged rows (issue #56).
+async fn audit_tools(State(state): State<AppState>) -> Response {
+    match state.store.mcp_audit_tools().await {
+        Ok(tools) => Json(json!({ "tools": tools })).into_response(),
+        Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
 async fn groups(State(state): State<AppState>) -> Response {
     match state.store.channel_groups().await {
         Ok(groups) => Json(groups).into_response(),
@@ -4619,6 +4627,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/usage/live", get(usage_live))
         .route("/usage/routing", get(usage_routing))
         .route("/audit", get(audit))
+        .route("/audit/tools", get(audit_tools))
         .route("/requests", get(requests).delete(clear_requests))
         .route("/requests/live", get(requests_live))
         .route("/requests/{id}", get(request_record))

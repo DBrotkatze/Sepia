@@ -429,18 +429,12 @@ async fn retained_logs_page_and_filter_before_limiting() {
             .json()
             .await
             .unwrap();
-        if path == "requests" {
-            assert_eq!(first_page["has_more"], true, "page 1 of 2 must report more");
-        }
+        // Both logs answer `has_more` from one row past the page instead of
+        // an exact count (issues #24 and #56).
+        assert_eq!(first_page["has_more"], true, "page 1 of 2 must report more");
         let page: Value = get_as(&client, format!("{url}?page=2&page_size=1&from=2020-01-01T01:00:00.500%2B01:00&to=2020-01-01T00:00:00.500Z"), &admin).await.json().await.unwrap();
-        // The request log answers `has_more` instead of an exact count
-        // (issue #24); the audit log still counts.
-        if path == "requests" {
-            assert!(page["total"].is_null());
-            assert_eq!(page["has_more"], false);
-        } else {
-            assert_eq!(page["total"], 2);
-        }
+        assert!(page["total"].is_null());
+        assert_eq!(page["has_more"], false);
         assert_eq!(page["page"], 2);
         assert_eq!(page["page_size"], 1);
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
@@ -454,11 +448,7 @@ async fn retained_logs_page_and_filter_before_limiting() {
                 .json()
                 .await
                 .unwrap();
-            if path == "requests" {
-                assert_eq!(empty["has_more"], false);
-            } else {
-                assert_eq!(empty["total"], 0);
-            }
+            assert_eq!(empty["has_more"], false);
             assert_eq!(empty["items"], json!([]));
         }
         for bad in [
@@ -503,9 +493,16 @@ async fn retained_logs_page_and_filter_before_limiting() {
     .json()
     .await
     .unwrap();
-    assert_eq!(audit["total"], 1);
-    assert_eq!(audit["tools"], json!(["all", "read"]));
+    assert_eq!(audit["items"].as_array().unwrap().len(), 1);
     assert_eq!(audit["items"][0]["ok"], false);
+    // The tool list is its own read: the paged rows no longer group the
+    // whole table on every request (issue #56).
+    let audit_tools: Value = get_as(&client, format!("{base}/api/v1/audit/tools"), &admin)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(audit_tools["tools"], json!(["all", "read"]));
     for bad in ["limit=10&page=2", "only_failed=invalid"] {
         assert_eq!(
             get_as(&client, format!("{base}/api/v1/audit?{bad}"), &admin)

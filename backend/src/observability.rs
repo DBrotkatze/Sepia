@@ -101,13 +101,18 @@ impl Drop for SweepSlot {
         self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
+/// One page of the MCP audit trail. Like the request log, `total` is `None`:
+/// the exact count scanned the whole table before every page turn and every
+/// filter change (issue #56), so the page answers `has_more` from one extra
+/// row. The tool list does not depend on the page or the filters and is read
+/// once per visit through `mcp_audit_tools`.
 #[derive(Debug, Clone, Serialize)]
 pub struct McpAuditPage {
     pub items: Vec<McpAuditRecord>,
-    pub total: i64,
+    pub total: Option<i64>,
     pub page: i64,
     pub page_size: i64,
-    pub tools: Vec<String>,
+    pub has_more: bool,
 }
 #[derive(Debug, Clone)]
 pub struct RealtimeEvent<'a> {
@@ -632,22 +637,15 @@ impl Store {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1).saturating_mul(page_size);
-        let mut count =
-            sqlx::QueryBuilder::<sqlx::Any>::new("SELECT COUNT(*) FROM mcp_audit WHERE 1 = 1");
-        push_audit_filters(&mut count, filters);
-        let total: i64 = count
-            .build_query_scalar()
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-
+        // One row past the page says whether another page exists; an exact
+        // count first scanned the whole table on every page turn (issue #56).
         let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
             "SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit WHERE 1 = 1",
         );
         push_audit_filters(&mut query, filters);
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
-            .push_bind(page_size)
+            .push_bind(page_size + 1)
             .push(" OFFSET ")
             .push_bind(offset);
         let rows = query
@@ -655,7 +653,24 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        let items = rows.into_iter().map(audit_row).collect();
+        let has_more = rows.len() as i64 > page_size;
+        let items = rows
+            .into_iter()
+            .take(page_size as usize)
+            .map(audit_row)
+            .collect();
+        Ok(McpAuditPage {
+            items,
+            total: None,
+            page,
+            page_size,
+            has_more,
+        })
+    }
+    /// The tool names seen in the retained audit history (newest first, at
+    /// most 200), for the console's filter. Read once per page view rather
+    /// than with every page: the grouped scan touched the whole table.
+    pub async fn mcp_audit_tools(&self) -> Result<Vec<String>, String> {
         let mut tools = sqlx::query_scalar::<_, String>(
             "SELECT tool FROM mcp_audit GROUP BY tool ORDER BY MAX(id) DESC LIMIT 200",
         )
@@ -663,13 +678,7 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?;
         tools.sort();
-        Ok(McpAuditPage {
-            items,
-            total,
-            page,
-            page_size,
-            tools,
-        })
+        Ok(tools)
     }
     /// Same window, batching and inter-batch pause contract as `prune_requests`;
     /// 0 keeps forever. Like `prune_requests_with`, a sweep (`follow_setting`)

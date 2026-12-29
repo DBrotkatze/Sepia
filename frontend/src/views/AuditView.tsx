@@ -2,11 +2,13 @@ import { useState } from 'react'
 import { CheckCircle2, ChevronRight, Filter, RefreshCw, Search, XCircle } from 'lucide-react'
 import { useLocale, useTranslation } from '../workspace'
 import { useLogPage } from '../components/LogPage'
+import { useLiveRead } from '../use-live-read'
 import { formatRequestDateTime } from '../analytics'
 import { SectionHeading, StatusText, Toggle, InfoTip } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 
-// Wire shape of `GET /api/v1/audit` (`Store::mcp_audit`, newest first).
+// Wire shape of the paged `GET /api/v1/audit` (`Store::mcp_audit_page`, newest
+// first). Like the request log it answers `has_more` instead of a count.
 type AuditRecord = {
   id: number
   client_key_id: number | null
@@ -19,7 +21,7 @@ type AuditRecord = {
   client_ip: string | null
   created_at: string
 }
-type AuditPage = { items: AuditRecord[]; total: number; page: number; page_size: number; tools: string[] }
+type AuditPage = { items: AuditRecord[]; total: null; page: number; page_size: number; has_more: boolean }
 const AUDIT_PAGE_SIZE = 25
 
 // The MCP audit trail is its own destination (the reference console lists it
@@ -36,9 +38,11 @@ export function AuditView() {
   const { result, loading, failed, timeFields, pagination, filtered, clearTime, setPage } = useLogPage<AuditPage>(
     '/api/v1/audit', AUDIT_PAGE_SIZE, { search: query.trim(), tool, only_failed: onlyFailed ? 'true' : '' }, revision,
   )
-  const tools = result?.tools ?? (tool ? [tool] : [])
+  // The tool list depends on neither the page nor the filters, so it is read
+  // once per visit instead of grouping the whole table with every page.
+  const toolList = useLiveRead<{ tools: string[] }>('/api/v1/audit/tools', revision)
+  const tools = toolList.data?.tools ?? (tool ? [tool] : [])
   const records = result?.items ?? []
-  const total = result?.total ?? 0
 
   return (
     <>
@@ -83,10 +87,7 @@ export function AuditView() {
             {t('auditOnlyFailed')}
           </label>
           {timeFields}
-          <span className="toolbar-count tabular">
-            {t('auditCount', { count: total })}
-            <InfoTip text={t('auditWindowNote')} />
-          </span>
+          <InfoTip text={t('auditWindowNote')} />
         </div>
 
         {failed ? (
