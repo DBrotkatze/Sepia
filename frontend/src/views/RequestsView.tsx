@@ -18,6 +18,7 @@ import {
   formatElapsedSeconds,
   hasActiveRequests,
   liveProgressMap,
+  reconcileTargets,
   type LiveRequestProgress,
 } from '../request-live'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
@@ -186,6 +187,9 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
     }
     let cancelled = false
     let reading = false
+    // Consecutive ticks each active id has had no live progress, carried
+    // between polls and reset whenever this effect restarts.
+    let absentTicks: ReadonlyMap<string, number> = new Map()
     const tick = async () => {
       if (document.visibilityState !== 'visible' || reading) return
       setNowMs(Date.now())
@@ -195,10 +199,15 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
         if (cancelled) return
         const next = liveProgressMap(response.requests)
         setLive(next)
-        // The durable list, not the previous live poll, acknowledges terminal
-        // rows. Keep reconciling active ids missing from live progress until a
-        // successful list read actually replaces them with their terminal row.
-        if (requestsRef.current.some((row) => isActiveStatus(row.status) && !next.has(row.id))) {
+        // The durable list, not the live poll, acknowledges terminal rows. The
+        // gateway stores a live snapshot only for an open stream, so a row that
+        // is waiting for its route or its first upstream byte is absent from
+        // /requests/live BY DESIGN: reconcile it on a bounded schedule instead
+        // of re-reading the list every tick, while a row whose progress
+        // vanished still reconciles on the next tick.
+        const reconcile = reconcileTargets(requestsRef.current, next, absentTicks)
+        absentTicks = reconcile.absentTicks
+        if (reconcile.targets.length > 0) {
           await refresh(undefined, ['requests'], { background: true })
         }
       } catch {

@@ -50,6 +50,51 @@ export function elapsedSeconds(createdAt: string, nowMs: number): number | null 
   return Math.max(0, Math.floor((nowMs - started) / 1000))
 }
 
+/**
+ * Ticks of the 1 s live clock between durable list re-reads of an active row
+ * that has no live progress. The gateway keeps a live snapshot only for an
+ * OPEN STREAM (`backend/src/live.rs`): a request waiting for its route or for
+ * the first upstream byte is absent from `/requests/live` by design, so
+ * "active but not live" alone must not re-read the durable list every tick.
+ * Such a row is re-read on its first absent tick and then once every this
+ * many ticks — about 10 s while it waits.
+ */
+export const WAITING_RECONCILE_TICKS = 10
+
+export type LiveReconcile = {
+  /** Active ids whose durable row must be re-read after this poll, in row order. */
+  targets: string[]
+  /** Carry into the next poll: consecutive ticks each active id has had no live progress. */
+  absentTicks: Map<string, number>
+}
+
+/**
+ * Which active rows need a durable list read after a successful live poll.
+ * The durable list, not the live poll, acknowledges a finished request, so a
+ * row whose progress vanished must be re-read at once; a row that never had
+ * progress (pending/routing, no stream yet) would otherwise ask on every
+ * tick, which is one full `GET /api/v1/requests` per second for nothing.
+ * `absentTicks` is the previous result's map (omitted on the first poll).
+ */
+export function reconcileTargets(
+  rows: readonly Pick<RequestRecord, 'id' | 'status'>[],
+  live: ReadonlyMap<string, LiveRequestProgress>,
+  absentTicks: ReadonlyMap<string, number> = new Map(),
+): LiveReconcile {
+  const targets: string[] = []
+  const next = new Map<string, number>()
+  for (const row of rows) {
+    if (!isActiveStatus(row.status) || live.has(row.id)) continue
+    // A row that showed progress at the previous poll has no count yet, so it
+    // starts at 1 here: a stream that vanished between polls reconciles on
+    // the very next tick (the terminal push was missed).
+    const ticks = (absentTicks.get(row.id) ?? 0) + 1
+    next.set(row.id, ticks)
+    if (ticks === 1 || ticks % WAITING_RECONCILE_TICKS === 0) targets.push(row.id)
+  }
+  return { targets, absentTicks: next }
+}
+
 /** Compact duration for the live card: `42s`, then `2m05s` past a minute. */
 export function formatElapsedSeconds(seconds: number): string {
   if (seconds < 60) return `${seconds}s`
