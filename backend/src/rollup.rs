@@ -532,18 +532,31 @@ fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -
     };
     let mut select = Vec::new();
     let mut group_by = Vec::new();
+    // MySQL's ONLY_FULL_GROUP_BY cannot equate a GROUP BY expression with
+    // the identical SELECT expression once it holds a subquery (the model
+    // dimensions resolve the serving attempt): it accepts the output alias,
+    // which resolves to that one expression.
+    let mut group_aliases = Vec::new();
     if hour {
         let hour_key = hour_expr(kind, "r.created_at");
         select.push(format!("{hour_key} AS hour"));
         group_by.push(hour_key);
+        group_aliases.push("hour".to_string());
     }
     select.push(format!("{group} AS group_value"));
     group_by.push(group);
+    group_aliases.push("group_value".to_string());
     if let Some(seconds) = bucket {
         let time = bucket_key(kind, "r.created_at", seconds);
         select.push(format!("{time} AS time"));
         group_by.push(time);
+        group_aliases.push("time".to_string());
     }
+    let group_by = if kind == DatabaseKind::MySql {
+        group_aliases
+    } else {
+        group_by
+    };
     select.push(measures(kind, dim == PROVIDER));
     let filter = dim_filter(dim);
     format!(

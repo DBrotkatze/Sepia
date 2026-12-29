@@ -42,6 +42,18 @@ enum Backend {
 }
 
 impl Backend {
+    /// The positional placeholders a raw statement on a second connection
+    /// takes on this engine (sqlx's Any driver does not translate `?` for
+    /// PostgreSQL).
+    fn marks(&self, count: usize) -> Vec<String> {
+        match self {
+            Self::Server(url) if url.starts_with("postgres") => {
+                (1..=count).map(|n| format!("${n}")).collect()
+            }
+            _ => vec!["?".to_string(); count],
+        }
+    }
+
     /// A second connection to the same database, for rows the gateway's own
     /// API never writes (a request placed in an already closed hour).
     fn url(&self) -> String {
@@ -1139,12 +1151,16 @@ async fn backend_contract(backend: Backend) {
         .await
         .unwrap();
     let two_hours_ago = chrono::Utc::now() - chrono::Duration::hours(2);
-    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
-        .bind(two_hours_ago.to_rfc3339())
-        .bind(&history)
-        .execute(&side)
-        .await
-        .unwrap();
+    let marks = backend.marks(2);
+    sqlx::query(&format!(
+        "UPDATE requests SET created_at = {} WHERE id = {}",
+        marks[0], marks[1]
+    ))
+    .bind(two_hours_ago.to_rfc3339())
+    .bind(&history)
+    .execute(&side)
+    .await
+    .unwrap();
     assert!(
         store
             .maintain_usage_rollup_step()
@@ -1153,9 +1169,10 @@ async fn backend_contract(backend: Backend) {
         "the history pass rolls the closed hour"
     );
     let hour = two_hours_ago.format("%Y-%m-%dT%H:00:00Z").to_string();
-    let rolled: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM usage_hourly WHERE hour = ? AND dimension = 'total'",
-    )
+    let rolled: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM usage_hourly WHERE hour = {} AND dimension = 'total'",
+        backend.marks(1)[0]
+    ))
     .bind(&hour)
     .fetch_one(&side)
     .await
