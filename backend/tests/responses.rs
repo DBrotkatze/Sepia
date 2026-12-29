@@ -315,6 +315,90 @@ async fn responses_native_fallback_preserves_explicit_store_false_upstream() {
     assert!(store.response(1, "unused").await.unwrap().is_none());
 }
 
+/// An upstream that answers with nothing at all is not the reasoning-only
+/// reply `retry_empty_stream` retries: the empty reply reaches the client.
+#[tokio::test]
+async fn an_empty_non_streaming_reply_is_delivered_instead_of_retried() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let calls = upstream_calls.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::Json(json!({"id":"chat-empty","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}))
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("empty-reply.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "Empty upstream".into(),
+                protocol: ProviderProtocol::OpenAIChatOnly,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "Chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider.id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "success");
+    assert!(requests[0].errors.is_empty());
+}
+
 #[tokio::test]
 async fn empty_stream_responses_terminal_preserves_usage_without_retrying() {
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));

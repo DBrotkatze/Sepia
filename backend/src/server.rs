@@ -1638,12 +1638,21 @@ pub async fn relay(
                         // tool call or other content — is retryable under the
                         // same `retry_empty_stream` switch as the streaming
                         // path (issue #31). A deliberate stop (length, a
-                        // content filter, a tool call) is never retried.
+                        // content filter, a tool call) is never retried, and
+                        // neither is a reply that carries no reasoning at all:
+                        // an upstream may legitimately answer with nothing.
                         if snapshot.retry_empty_stream
                             && *protocol != Protocol::Gemini
                             && decoded.native_responses_output.is_none()
                             && decoded.finish_reason == crate::protocol::FinishReason::Stop
                             && decoded.text.trim().is_empty()
+                            && decoded.content.iter().any(|block| {
+                                matches!(
+                                    block,
+                                    crate::protocol::ContentBlock::AnthropicThinking(_)
+                                        | crate::protocol::ContentBlock::OpenAIReasoning(_)
+                                )
+                            })
                             && !decoded.content.iter().any(|block| {
                                 !matches!(
                                     block,
