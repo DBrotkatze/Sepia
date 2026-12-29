@@ -33,7 +33,10 @@ use std::{
     time::Duration,
 };
 use tempfile::tempdir;
-use tokio::{net::TcpListener, sync::Mutex};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, watch},
+};
 
 const ADMIN_PASSWORD: &str = "correct horse battery";
 const RECOVERY_PHRASE: &str = "recovery phrase for the gateway archive";
@@ -97,8 +100,9 @@ async fn enable_backups(client: &reqwest::Client, base: &str, admin: &str) {
     assert_eq!(response.status(), 204);
 }
 
-/// Creates one backup and returns the record as the gateway reports it.
-async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
+/// Starts one backup; the answer carries the archive and, with destinations
+/// enabled, a record whose remote uploads are still running.
+async fn start_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
     let response = client
         .post(format!("{base}/api/v1/backups"))
         .header("cookie", admin)
@@ -110,6 +114,55 @@ async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Val
     let record: Value = response.json().await.unwrap();
     assert_eq!(status, 200, "backup must be created: {record}");
     record
+}
+
+async fn listed_backup(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    status["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+/// Polls the listed record until `ready` holds on it (at most 10 s) and
+/// returns that record; the last one seen otherwise.
+async fn wait_for_backup(
+    client: &reqwest::Client,
+    base: &str,
+    admin: &str,
+    id: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut record = listed_backup(client, base, admin, id).await;
+    while !ready(&record) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        record = listed_backup(client, base, admin, id).await;
+    }
+    record
+}
+
+/// Creates one backup and returns its record once its remote copies have
+/// finished: the create request answers as soon as the archive exists, so
+/// the listed record is what carries the outcome of the uploads.
+async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
+    let started = start_backup(client, base, admin).await;
+    let id = started["id"].as_str().unwrap();
+    wait_for_backup(client, base, admin, id, |record| {
+        record["remote"] != "pending"
+    })
+    .await
 }
 
 /// Adds an enabled destination, returning its id or the refusal.
@@ -175,6 +228,8 @@ struct Dav {
     directory_created: Arc<AtomicBool>,
     /// When set, every PUT answers 500: an upstream that is up but broken.
     failing: Arc<AtomicBool>,
+    /// When set, every PUT waits until the channel opens before answering.
+    held: Option<watch::Receiver<bool>>,
 }
 
 fn authorized(headers: &HeaderMap) -> bool {
@@ -202,6 +257,10 @@ async fn put_object(
     }
     if dav.failing.load(Ordering::SeqCst) {
         return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    if let Some(held) = &dav.held {
+        let mut open = held.clone();
+        open.wait_for(|open| *open).await.unwrap();
     }
     let object = dav.root.join(&key);
     std::fs::create_dir_all(object.parent().unwrap()).unwrap();
@@ -239,23 +298,132 @@ async fn make_collection(State(dav): State<Dav>, request: Request) -> StatusCode
     StatusCode::CREATED
 }
 
-async fn mock_webdav(root: PathBuf) -> (String, Arc<AtomicBool>, Arc<AtomicBool>) {
-    let directory_created = Arc::new(AtomicBool::new(false));
-    let failing = Arc::new(AtomicBool::new(false));
-    let router = Router::new()
+fn webdav_router(state: Dav) -> Router {
+    Router::new()
         .route(
             "/dav/{*key}",
             put(put_object).get(get_object).fallback(make_collection),
         )
-        .with_state(Dav {
-            root,
-            directory_created: directory_created.clone(),
-            failing: failing.clone(),
-        });
+        .with_state(state)
+}
+
+async fn mock_webdav(root: PathBuf) -> (String, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let directory_created = Arc::new(AtomicBool::new(false));
+    let failing = Arc::new(AtomicBool::new(false));
+    let router = webdav_router(Dav {
+        root,
+        directory_created: directory_created.clone(),
+        failing: failing.clone(),
+        held: None,
+    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(axum::serve(listener, router).into_future());
     (format!("http://{address}"), directory_created, failing)
+}
+
+/// A WebDAV server whose folder exists and whose PUTs are held until the
+/// returned sender is set to `true`.
+async fn held_webdav(root: PathBuf) -> (String, watch::Sender<bool>) {
+    let (release, held) = tokio::sync::watch::channel(false);
+    let router = webdav_router(Dav {
+        root,
+        directory_created: Arc::new(AtomicBool::new(true)),
+        failing: Arc::new(AtomicBool::new(false)),
+        held: Some(held),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, router).into_future());
+    (format!("http://{address}"), release)
+}
+
+#[tokio::test]
+async fn create_returns_before_a_slow_destination_finishes_and_status_reports_progress() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let store = directory.path().join("webdav");
+    std::fs::create_dir_all(&store).unwrap();
+    let (dav, release) = held_webdav(store.clone()).await;
+    add_destination(
+        &client,
+        &base,
+        &admin,
+        "WebDAV",
+        json!({"kind": "webdav", "url": format!("{dav}/dav/sepia/"), "username": "dav-user", "password": "dav-pass"}),
+    )
+    .await
+    .expect("the destination is stored");
+    enable_backups(&client, &base, &admin).await;
+
+    // The destination holds its PUT: the create request must still answer
+    // once the archive exists, with the uploads still running.
+    let created =
+        tokio::time::timeout(Duration::from_secs(5), start_backup(&client, &base, &admin))
+            .await
+            .expect("the create request must not wait for the destination")
+            .clone();
+    assert_eq!(created["remote"], "pending");
+    assert_eq!(created["remotes"][0]["remote"], "pending");
+    let backup_id = created["id"].as_str().unwrap().to_string();
+    let bytes = created["bytes"].as_u64().unwrap();
+    assert!(bytes > 0);
+
+    let pending = listed_backup(&client, &base, &admin, &backup_id).await;
+    assert_eq!(pending["remote"], "pending");
+    assert_eq!(pending["remotes"][0]["remote"], "pending");
+    let sent = pending["remotes"][0]["sent_bytes"]
+        .as_u64()
+        .expect("sent_bytes is an integer");
+    assert!(sent <= bytes, "{sent} bytes sent of a {bytes}-byte archive");
+
+    // The archive is still being copied: deleting it now would leave the
+    // record pointing at a missing file.
+    let refused = client
+        .delete(format!("{base}/api/v1/backups/{backup_id}"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("remote copy in progress")
+    );
+
+    // The whole archive is read for sending while the destination still
+    // holds its answer, and the status reports that live.
+    let held = wait_for_backup(&client, &base, &admin, &backup_id, |record| {
+        record["remotes"][0]["sent_bytes"].as_u64() == Some(bytes)
+    })
+    .await;
+    assert_eq!(
+        held["remote"], "pending",
+        "the destination has not answered yet"
+    );
+
+    release.send(true).unwrap();
+    let finished = wait_for_backup(&client, &base, &admin, &backup_id, |record| {
+        record["remote"] != "pending"
+    })
+    .await;
+    assert_eq!(finished["remote"], "uploaded", "{}", finished["error"]);
+    assert_eq!(finished["remotes"][0]["remote"], "uploaded");
+    assert_eq!(
+        std::fs::read(store.join("sepia").join(format!("{backup_id}.sepia"))).unwrap(),
+        std::fs::read(
+            directory
+                .path()
+                .join("backups")
+                .join(format!("{backup_id}.sepia"))
+        )
+        .unwrap()
+    );
 }
 
 #[tokio::test]

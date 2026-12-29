@@ -588,6 +588,46 @@ async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
     lean.close().await;
 }
 
+/// Creates one backup and returns its record once its remote copies have
+/// finished: the create request answers as soon as the archive exists, so
+/// the listed record is what carries the outcome of the uploads.
+async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
+    let created: Value = client
+        .post(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .json(&json!({"include_bodies": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status: Value = client
+            .get(format!("{base}/api/v1/backups"))
+            .header("cookie", admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let record = status["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if record["remote"] != "pending" || tokio::time::Instant::now() > deadline {
+            return record;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A minimal S3-compatible endpoint that re-derives the SigV4 signature
 /// from the raw request it received, independently of the gateway code.
 async fn mock_s3(directory: PathBuf) -> String {
@@ -785,16 +825,7 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         .send()
         .await
         .unwrap();
-    let created: Value = client
-        .post(format!("{base}/api/v1/backups"))
-        .header("cookie", &admin)
-        .json(&json!({"include_bodies": false}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let created = create_backup(&client, &base, &admin).await;
     assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
     let id = created["id"].as_str().unwrap();
     let local =
@@ -838,16 +869,7 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         204,
         "a blank access key must keep the stored one"
     );
-    let again: Value = client
-        .post(format!("{base}/api/v1/backups"))
-        .header("cookie", &admin)
-        .json(&json!({"include_bodies": false}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let again = create_backup(&client, &base, &admin).await;
     assert_eq!(again["remote"], "uploaded", "{}", again["error"]);
     // Keeping the stored secret never writes it in plaintext anywhere.
     assert!(
@@ -904,16 +926,7 @@ async fn legacy_s3_destination_file_migrates_into_the_list() {
         .send()
         .await
         .unwrap();
-    let created: Value = client
-        .post(format!("{base}/api/v1/backups"))
-        .header("cookie", &admin)
-        .json(&json!({"include_bodies": false}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let created = create_backup(&client, &base, &admin).await;
     assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
     assert_eq!(created["remotes"][0]["id"], "legacy-s3");
     assert_eq!(created["remotes"][0]["remote"], "uploaded");

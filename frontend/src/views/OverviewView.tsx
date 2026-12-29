@@ -10,6 +10,7 @@ import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { api, type ApiActivityResponse, type ApiOverviewAnalytics } from '../api'
 import { readCache } from '../read-cache.ts'
+import { loadOverviewTiers, type OverviewTier, type SettledRead } from '../overview-tiers.ts'
 import { CopyButton } from '../components/Provider'
 import { SectionHeading, StatusDot } from '../components/UI'
 import { Dropdown, type DropdownOption } from '../components/Dropdown'
@@ -97,6 +98,8 @@ const RELOAD_DEBOUNCE_MS = 400
 const EVENT_RELOAD_FLOOR_MS = 5_000
 /** The board never reads the model or route ranking from analytics; the usage reads carry them. */
 const WINDOW_FIELDS = 'totals,previous_totals,series,by_provider,by_provider_series,coverage'
+/** Which region each request slot of a batch feeds; the regions apply on their own (`loadOverviewTiers`). */
+const SLOT_TIERS: readonly OverviewTier[] = ['critical', 'critical', 'critical', 'cards', 'cards', 'cards', 'activity']
 
 const sum = (lines: ReceiptItem[], pick: (line: ReceiptItem) => number) => lines.reduce((total, line) => total + pick(line), 0)
 
@@ -111,7 +114,7 @@ export function OverviewView({
   onAdd: () => void
   onNotify: (message: string) => void
 }) {
-  const { analytics, clientKeys, requests, refresh, settings, session } = useWorkspace()
+  const { analytics, analyticsPeriod, clientKeys, requests, refresh, settings, session } = useWorkspace()
   const t = useTranslation()
   const endpoint = gatewayUrl(settings)
 
@@ -141,20 +144,24 @@ export function OverviewView({
   // The page reads its own window: every figure on the board belongs to one
   // period, so none of them may come from a workspace snapshot loaded for
   // another page's period.
-  const [stats, setStats] = useState<ApiOverviewAnalytics | null>(null)
+  const [ownStats, setOwnStats] = useState<ApiOverviewAnalytics | null>(null)
   const [usage, setUsage] = useState<UsageResponse | null>(null)
   const [keySeries, setKeySeries] = useState<UsageSeriesRow[]>([])
   const [rankings, setRankings] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageGroup[]>>>({})
   const [rankSeries, setRankSeries] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageSeriesRow[]>>>({})
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
+  // The workspace snapshot already reads the window's analytics for the
+  // sliding period it was last loaded with (the provider table and Trends
+  // read it). While the board shows exactly that window and no key filter,
+  // its totals come from that read and the board issues no second one.
+  const reuseStats = keyFilter === null && analyticsPeriod === period
+  const stats: ApiOverviewAnalytics | null = reuseStats ? analytics : ownStats
   const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
   const [activityFailed, setActivityFailed] = useState(false)
   const [reloadTick, setReloadTick] = useState(0)
   const sequence = useRef(0)
   const readWindow = useRef<string | null>(null)
-  // The batch whose network answers were applied last; a cached answer of the same batch arrives too late to replace them.
-  const fresh = useRef(0)
   // The reload tick and lens the previous effect run saw: a run that changed
   // neither was triggered by a workspace event, not by the operator.
   const lastDirect = useRef({ reloadTick: -1, dimension: '' })
@@ -178,7 +185,7 @@ export function OverviewView({
       // A new window starts with an empty board: figures read for the period before must not
       // linger under the new period's label while the new read is in flight or after it fails.
       readWindow.current = windowKey
-      setStats(null)
+      setOwnStats(null)
       setUsage(null)
       setKeySeries([])
       setRankings({})
@@ -206,7 +213,8 @@ export function OverviewView({
       const query = `${periodQuery(period, range)}${scope}`
       const readActivity = Date.now() - activityAt.current > ACTIVITY_TTL_MS
       const urls = [
-        `/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`,
+        // The workspace snapshot's own analytics read answers the board while it shows that window.
+        reuseStats ? null : `/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`,
         `/api/v1/usage?${query}&group_by=key`,
         `/api/v1/usage/series?${query}&group_by=key`,
         `/api/v1/usage?${query}&group_by=model`,
@@ -216,75 +224,71 @@ export function OverviewView({
         // The activity grid is a gateway-wide year calendar, never key- or period-scoped.
         readActivity ? '/api/v1/analytics/activity' : null,
       ]
-      // Answers served earlier (in this tab, or persisted for the aggregate
-      // reads) fill the board at once; the network answers then replace them.
-      // A cached answer never lands after the fresh answer of the same batch.
-      const apply = (results: PromiseSettledResult<unknown>[], fromCache: boolean) => {
+      const apply = (tier: OverviewTier, results: readonly SettledRead<unknown>[], fromCache: boolean) => {
         // A read for a window that was left, or superseded by a newer read, is dropped.
         if (current !== sequence.current || readWindow.current !== windowKey) return
-        if (fromCache && fresh.current === current) return
-        if (!fromCache) fresh.current = current
-        const value = <Value,>(result: PromiseSettledResult<unknown>): Value | null =>
-          result.status === 'fulfilled' ? (result.value as Value) : null
-        const statsRead = value<ApiOverviewAnalytics>(results[0])
-        const usageRead = value<UsageResponse>(results[1])
-        const keySeriesRead = value<UsageSeriesResponse>(results[2])
-        const modelRanking = value<UsageResponse>(results[3])
-        const lensTrend = value<UsageSeriesResponse>(results[4])
-        const lensRanking = dimension === 'model' ? modelRanking : value<UsageResponse>(results[5])
-        const activityRead = value<ApiActivityResponse>(results[6])
+        const value = <Value,>(result: SettledRead<unknown>): Value | null =>
+          result?.status === 'fulfilled' ? (result.value as Value) : null
         // A failed refresh keeps the last good figures on screen; only a first read that fails has nothing to show.
-        if (statsRead) setStats(statsRead)
-        if (usageRead) setUsage(usageRead)
-        if (keySeriesRead) setKeySeries(keySeriesRead.series)
-        if (modelRanking) setRankings((held) => ({ ...held, model: modelRanking.groups }))
-        if (lensRanking) setRankings((held) => ({ ...held, [dimension]: lensRanking.groups }))
-        if (lensTrend) setRankSeries((held) => ({ ...held, [dimension]: lensTrend.series }))
-        if (readActivity) {
-          if (activityRead) {
-            setActivity(activityRead.series.map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
-            // Only a fresh answer keeps the grid from being re-read for a while.
-            if (!fromCache) activityAt.current = Date.now()
-            setActivityFailed(false)
-          } else if (!fromCache) {
-            setActivityFailed(true)
+        if (tier === 'critical') {
+          const statsRead = value<ApiOverviewAnalytics>(results[0])
+          const usageRead = value<UsageResponse>(results[1])
+          const keySeriesRead = value<UsageSeriesResponse>(results[2])
+          if (statsRead) setOwnStats(statsRead)
+          if (usageRead) setUsage(usageRead)
+          if (keySeriesRead) setKeySeries(keySeriesRead.series)
+          if (!fromCache) {
+            setFailures((held) => ({ ...held, stats: !reuseStats && !statsRead, usage: !usageRead || !keySeriesRead }))
           }
+          return
         }
-        if (!fromCache) {
-          setFailures({
-            stats: !statsRead,
-            usage: !usageRead || !keySeriesRead,
-            ranking: !lensRanking || !lensTrend,
-            dimension,
-          })
+        if (tier === 'cards') {
+          const modelRanking = value<UsageResponse>(results[3])
+          const lensTrend = value<UsageSeriesResponse>(results[4])
+          const lensRanking = dimension === 'model' ? modelRanking : value<UsageResponse>(results[5])
+          if (modelRanking) setRankings((held) => ({ ...held, model: modelRanking.groups }))
+          if (lensRanking) setRankings((held) => ({ ...held, [dimension]: lensRanking.groups }))
+          if (lensTrend) setRankSeries((held) => ({ ...held, [dimension]: lensTrend.series }))
+          if (!fromCache) setFailures((held) => ({ ...held, ranking: !lensRanking || !lensTrend, dimension }))
+          return
+        }
+        if (!readActivity) return
+        const activityRead = value<ApiActivityResponse>(results[6])
+        if (activityRead) {
+          setActivity(activityRead.series.map((point) => ({ time: point.time, requests: point.requests, tokens: point.tokens })))
+          // Only a fresh answer keeps the grid from being re-read for a while.
+          if (!fromCache) activityAt.current = Date.now()
+          setActivityFailed(false)
+        } else if (!fromCache) {
+          setActivityFailed(true)
         }
       }
-      void Promise.all(urls.map((url) => (url ? readCache.get(url) : Promise.resolve(undefined)))).then((cached) => {
-        apply(
-          cached.map((entry) => (entry ? { status: 'fulfilled', value: entry.value } : { status: 'rejected', reason: new Error('not cached') })),
-          true,
-        )
-      })
-      void Promise.allSettled(urls.map((url) => (url ? api(url) : Promise.resolve(null)))).then((results) => {
-        inFlight.current = Math.max(0, inFlight.current - 1)
-        if (rerun.current && inFlight.current === 0) {
-          rerun.current = false
-          window.clearTimeout(trailingTimer.current)
-          trailingTimer.current = window.setTimeout(
-            () => reload(),
-            Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
-          )
-        }
-        urls.forEach((url, index) => {
-          const result = results[index]
-          if (url && result.status === 'fulfilled') readCache.remember(url, result.value, true)
-        })
-        apply(results, false)
+      // Answers served earlier (in this tab, or persisted for the aggregate
+      // reads) fill each region at once; the network answers then replace
+      // them region by region, as each region's own requests settle.
+      loadOverviewTiers<unknown>({
+        requests: urls,
+        tiers: SLOT_TIERS,
+        cached: (url) => readCache.get(url),
+        read: (url) => api(url),
+        remember: (url, value) => readCache.remember(url, value, true),
+        apply,
+        settled: () => {
+          inFlight.current = Math.max(0, inFlight.current - 1)
+          if (rerun.current && inFlight.current === 0) {
+            rerun.current = false
+            window.clearTimeout(trailingTimer.current)
+            trailingTimer.current = window.setTimeout(
+              () => reload(),
+              Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
+            )
+          }
+        },
       })
     }, delay)
     return () => window.clearTimeout(timer)
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
-  }, [period, range, keyFilter, dimension, analytics, reloadTick])
+  }, [period, range, keyFilter, dimension, analytics, analyticsPeriod, reloadTick])
 
   useEffect(() => () => window.clearTimeout(trailingTimer.current), [])
 

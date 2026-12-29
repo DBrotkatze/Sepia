@@ -44,6 +44,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     routes: [],
     requests: [],
     analytics: emptyAnalytics,
+    analyticsPeriod: '',
     clientKeys: [],
     channelGroups: [],
     modelGroups: [],

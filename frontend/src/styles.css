@@ -2813,6 +2813,8 @@ kbd { font-family: var(--font-mono); }
 .backup-table .backup-result { display: flex; align-items: center; gap: 5px; margin-top: 4px; color: var(--success); font-size: 12px; }
 .backup-table .row-actions .icon-button { width: 36px; height: 36px; text-decoration: none; }
 .backup-table .icon-button:disabled { opacity: .45; cursor: not-allowed; }
+.backup-table .backup-upload { display: block; max-width: 240px; margin-top: 5px; color: var(--text-secondary); font-family: var(--font-sans); font-size: 12px; }
+.backup-table .backup-upload-track { display: block; margin-bottom: 3px; }
 .gateway-setup-recover { width: 100%; min-height: 40px; margin-top: 10px; font-size: 13px; color: var(--text-secondary); text-decoration: underline; text-underline-offset: 3px; }
 .gateway-setup-recover:hover { color: var(--text); }
 .backup-restore-form { display: grid; gap: 14px; }

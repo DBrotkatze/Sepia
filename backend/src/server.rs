@@ -68,6 +68,9 @@ pub struct AppState {
     /// Progress, phases and last failure of the in-app update, which runs
     /// off its apply request.
     pub self_update: crate::self_update::UpdateJobs,
+    /// The remote uploads of backups created while this process runs; they
+    /// continue after the create request has answered.
+    pub backup_jobs: crate::backup::BackupJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -149,6 +152,7 @@ impl AppState {
             live: crate::live::LiveRequests::new(),
             response_tasks: Default::default(),
             self_update: Default::default(),
+            backup_jobs: Default::default(),
         }
     }
 }

@@ -59,6 +59,7 @@ const current = {
   routes: [],
   requests: [],
   analytics: emptyAnalytics,
+  analyticsPeriod: '30 days',
   clientKeys: [],
   channelGroups: [],
   modelGroups: [],
@@ -78,6 +79,8 @@ test('scoped refresh loads only requested domains and preserves other references
   assert.equal(next.routes[0].candidates[0].provider, 'Renamed')
   assert.equal(next.requests, seeded.requests)
   assert.equal(next.analytics, seeded.analytics)
+  // A refresh that did not read analytics keeps the period the snapshot was loaded with.
+  assert.equal(next.analyticsPeriod, '7 days')
   assert.equal(next.settings, seeded.settings)
   assert.equal(next.version, seeded.version)
 })
@@ -88,6 +91,7 @@ test('analytics refresh updates provider stats without refetching configuration'
   calls.length = 0
   const next = await loadWorkspaceSnapshot(fixtureFetch(calls, { analytics: { ...analytics, by_provider: [{ provider_id: 7, attempts: 24, requests: 20, successful_requests: 19, successful_attempts: 22, latency_ms: 40 }] } }), seeded, ['analytics'], '24 hours', false)
   assert.deepEqual(calls, ['/api/v1/analytics?period=24%20hours'])
+  assert.equal(next.analyticsPeriod, '24 hours')
   assert.equal(next.providers[0].latency, 40)
   assert.equal(next.providers[0].success, '91.67%')
   assert.equal(next.providers[0].requests, '20')

@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1003,14 +1006,20 @@ impl Destination {
         })
     }
 
-    /// Copies the archive `source` to the destination as `{id}.sepia`.
-    pub(super) async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
+    /// Copies the archive `source` to the destination as `{id}.sepia`,
+    /// counting in `sent` every byte read for the copy.
+    pub(super) async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
         let copy = async {
             match self {
-                Self::S3(dest) => dest.store(id, source).await,
-                Self::Webdav(dest) => dest.store(id, source).await,
-                Self::Sftp(dest) => dest.store(id, source).await,
-                Self::Local(dest) => dest.store(id, source).await,
+                Self::S3(dest) => dest.store(id, source, sent).await,
+                Self::Webdav(dest) => dest.store(id, source, sent).await,
+                Self::Sftp(dest) => dest.store(id, source, sent).await,
+                Self::Local(dest) => dest.store(id, source, sent).await,
             }
         };
         tokio::time::timeout(TRANSFER_TIMEOUT, copy)
@@ -1052,11 +1061,14 @@ impl Destination {
 
 /// Uploads one archive to one destination, retrying transient failures up to
 /// three times (1 s, then 2 s), and reports the outcome for the backup record.
+/// `sent` counts the bytes read for the current attempt; it restarts at 0
+/// with every retry.
 pub(super) async fn replicate(
     stored: &RemoteStored,
     keys: &KeyStore,
     id: &str,
     source: &Path,
+    sent: &Arc<AtomicU64>,
 ) -> RemoteResult {
     let mut result = RemoteResult {
         id: stored.id.clone(),
@@ -1079,7 +1091,8 @@ pub(super) async fn replicate(
     };
     for attempt in 1..=3u8 {
         result.attempts = attempt;
-        match destination.store(id, source).await {
+        sent.store(0, Ordering::Relaxed);
+        match destination.store(id, source, sent).await {
             Ok(()) => {
                 result.remote = "uploaded".into();
                 result.code.clear();
@@ -1142,8 +1155,9 @@ fn remote_http_client() -> Result<reqwest::Client, RemoteFailure> {
         })
 }
 
-/// A file streamed as a request body without holding it in memory.
-async fn streaming_body(path: &Path) -> Result<reqwest::Body, RemoteFailure> {
+/// A file streamed as a request body without holding it in memory, counting
+/// in `sent` the bytes read for it so far.
+async fn streaming_body(path: &Path, sent: Arc<AtomicU64>) -> Result<reqwest::Body, RemoteFailure> {
     let mut file = tokio::fs::File::open(path).await.map_err(|_| {
         RemoteFailure::new(
             RemoteFailureCode::LocalUnavailable,
@@ -1155,7 +1169,10 @@ async fn streaming_body(path: &Path) -> Result<reqwest::Body, RemoteFailure> {
         loop {
             match file.read(&mut buffer).await {
                 Ok(0) => break,
-                Ok(n) => yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n])),
+                Ok(n) => {
+                    sent.fetch_add(n as u64, Ordering::Relaxed);
+                    yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n]));
+                }
                 Err(error) => {
                     yield Err(error);
                     break;
@@ -1164,6 +1181,26 @@ async fn streaming_body(path: &Path) -> Result<reqwest::Body, RemoteFailure> {
         }
     };
     Ok(reqwest::Body::wrap_stream(stream))
+}
+
+/// Copies `source` over `temporary` in 64 KiB blocks, counting in `sent` the
+/// bytes read: the copy's size is what the caller reports as its progress.
+async fn copy_counting(source: &Path, temporary: &Path, sent: &AtomicU64) -> Result<(), io::Error> {
+    let mut input = tokio::fs::File::open(source).await?;
+    let mut output =
+        tokio::fs::File::from_std(private_create(temporary).map_err(io::Error::other)?);
+    let mut buffer = vec![0; TRANSFER_CHUNK];
+    loop {
+        let n = input.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buffer[..n]).await?;
+        sent.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    output.flush().await?;
+    output.sync_all().await?;
+    Ok(())
 }
 
 /// Streams an HTTP response into the staging file, stopping as soon as it
@@ -1314,11 +1351,11 @@ impl S3Dest {
         &self,
         method: reqwest::Method,
         id: &str,
-        body: Option<&Path>,
+        body: Option<(&Path, &Arc<AtomicU64>)>,
     ) -> Result<reqwest::Response, RemoteFailure> {
         let (host, base, path) = self.target(id)?;
         let payload_hash = match body {
-            Some(file) => {
+            Some((file, _)) => {
                 let file = file.to_path_buf();
                 blocking(move || file_sha256(&file))
                     .await
@@ -1357,8 +1394,8 @@ impl S3Dest {
             .header("x-amz-date", stamp)
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", authorization);
-        if let Some(file) = body {
-            request = request.body(streaming_body(file).await?);
+        if let Some((file, sent)) = body {
+            request = request.body(streaming_body(file, sent.clone()).await?);
         }
         request
             .send()
@@ -1366,8 +1403,15 @@ impl S3Dest {
             .map_err(|_| RemoteFailure::new(RemoteFailureCode::Unreachable, "S3 request failed"))
     }
 
-    async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
-        let response = self.request(reqwest::Method::PUT, id, Some(source)).await?;
+    async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
+        let response = self
+            .request(reqwest::Method::PUT, id, Some((source, sent)))
+            .await?;
         let status = response.status();
         match status.is_success() {
             true => Ok(()),
@@ -1412,29 +1456,34 @@ impl WebdavDest {
         &self,
         method: reqwest::Method,
         url: &str,
-        body: Option<&Path>,
+        body: Option<(&Path, &Arc<AtomicU64>)>,
     ) -> Result<reqwest::Response, RemoteFailure> {
         let mut request = remote_http_client()?
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization());
-        if let Some(file) = body {
-            request = request.body(streaming_body(file).await?);
+        if let Some((file, sent)) = body {
+            request = request.body(streaming_body(file, sent.clone()).await?);
         }
         request.send().await.map_err(|_| {
             RemoteFailure::new(RemoteFailureCode::Unreachable, "WebDAV request failed")
         })
     }
 
-    async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
+    async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
         let object = self.object(id);
         let mut response = self
-            .request(reqwest::Method::PUT, &object, Some(source))
+            .request(reqwest::Method::PUT, &object, Some((source, sent)))
             .await?;
         if matches!(response.status().as_u16(), 404 | 409) {
             // The folder may not exist yet: create it once, then try again.
             self.request(mkcol(), &self.url, None).await?;
             response = self
-                .request(reqwest::Method::PUT, &object, Some(source))
+                .request(reqwest::Method::PUT, &object, Some((source, sent)))
                 .await?;
             if matches!(response.status().as_u16(), 404 | 409) {
                 return Err(RemoteFailure::new(
@@ -1482,13 +1531,18 @@ impl LocalDest {
             .join(format!(".{id}.sepia.{}.tmp", hex::encode(random)))
     }
 
-    async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
+    async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
         let temporary = self.temporary_path(id);
         let copy = self.copy_path(id);
         let unavailable =
             |detail: &str| RemoteFailure::new(RemoteFailureCode::LocalUnavailable, detail);
         let outcome = async {
-            tokio::fs::copy(source, &temporary)
+            copy_counting(source, &temporary, sent)
                 .await
                 .map_err(|_| unavailable("local copy failed"))?;
             // A retry replaces the copy an interrupted attempt left behind.
@@ -1676,9 +1730,14 @@ impl SftpDest {
         })
     }
 
-    async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
+    async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
         let connection = self.connect().await?;
-        let outcome = connection.store(id, source).await;
+        let outcome = connection.store(id, source, sent).await;
         connection.finish().await;
         outcome
     }
@@ -1711,7 +1770,12 @@ impl SftpConnection {
         }
     }
 
-    async fn store(&self, id: &str, source: &Path) -> Result<(), RemoteFailure> {
+    async fn store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+    ) -> Result<(), RemoteFailure> {
         let mut random = [0u8; 8];
         rand::rng().fill_bytes(&mut random);
         let temporary = self.remote_path(&format!(".{id}.sepia.{}.tmp", hex::encode(random)));
@@ -1733,6 +1797,7 @@ impl SftpConnection {
                 if n == 0 {
                     break;
                 }
+                sent.fetch_add(n as u64, Ordering::Relaxed);
                 file.write_all(&buffer[..n]).await.map_err(io_failure)?;
             }
             file.flush().await.map_err(io_failure)?;

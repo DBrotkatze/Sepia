@@ -582,10 +582,52 @@ async fn backend_contract(backend: Backend) {
     let record = store.request_record(&request).await.unwrap().unwrap();
     assert_eq!(record.provider.as_deref(), Some("Contract"));
     assert!(record.errors.is_empty());
+    let usage = store.client_key_usage("30 days", None, None).await.unwrap();
+    assert_eq!(usage[0]["requests"], 1);
+    for counter in [
+        "token_limit_used",
+        "amount_used_today_micros",
+        "rpm_used",
+        "tpm_used",
+    ] {
+        assert!(
+            usage[0]
+                .get(counter)
+                .and_then(|value| value.as_i64())
+                .is_some(),
+            "client_key_usage must report integer quota counter {counter}: {}",
+            usage[0]
+        );
+    }
+    let routing = store.usage_routing(3600).await.unwrap();
+    let routed = routing["records"]
+        .as_array()
+        .expect("usage_routing must return a records array")
+        .iter()
+        .find(|record| record["request_id"].as_str() == Some(request.as_str()))
+        .unwrap_or_else(|| panic!("the stored request must appear in usage_routing: {routing}"));
+    let attempts = routed["attempts"]
+        .as_array()
+        .expect("usage_routing records must carry an attempts array");
     assert_eq!(
-        store.client_key_usage("30 days", None, None).await.unwrap()[0]["requests"],
-        1
+        attempts.len(),
+        2,
+        "both attempt hops must be returned: {routed}"
     );
+    assert_eq!(attempts[0]["status"], "retry");
+    assert_eq!(attempts[1]["status"], "success");
+    for field in [
+        "provider_id",
+        "provider_key_id",
+        "status",
+        "error",
+        "latency_ms",
+    ] {
+        assert!(
+            attempts[0].get(field).is_some(),
+            "attempt is missing {field}: {routed}"
+        );
+    }
     assert_eq!(store.prune_requests(1).await.unwrap(), 0);
     assert_eq!(store.prune_mcp_audit(1, false).await.unwrap(), 0);
     // The client key's own usage counters read back consistently.

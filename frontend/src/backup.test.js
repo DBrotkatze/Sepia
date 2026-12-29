@@ -6,9 +6,12 @@ const {
   backupConfigRequest,
   canDeleteBackup,
   errorNotice,
+  finishedUploads,
   formatBackupSize,
   parseBackupStatus,
+  pendingBackups,
   recoveryPhraseIssue,
+  uploadProgress,
   remoteDraft,
   remoteErrorKey,
   remoteRequest,
@@ -127,7 +130,8 @@ test('status parsing tolerates missing fields and sorts newest first', () => {
   })
   assert.deepEqual(parsed.backups.map((item) => item.id), ['newer', 'older'])
   assert.equal(parsed.backups[1].include_bodies, false)
-  assert.deepEqual(parsed.backups[1].remotes, [{ id: 'r1', name: 'S3', remote: 'failed', attempts: 3, code: 'http_status', error: 'S3 returned HTTP 500' }])
+  // An entry the gateway lists without a byte count is not uploading.
+  assert.deepEqual(parsed.backups[1].remotes, [{ id: 'r1', name: 'S3', remote: 'failed', attempts: 3, code: 'http_status', error: 'S3 returned HTTP 500', sent_bytes: 0 }])
   assert.deepEqual(parsed.backups[0].remotes, [])
   assert.equal(parsed.schedule.last_success_date, '2026-12-22')
   assert.deepEqual(
@@ -284,6 +288,7 @@ test('remote state and size labels follow the gateway record', () => {
   assert.equal(remoteErrorKey('timeout'), 'backupRemoteErrorTimeout')
   assert.equal(remoteErrorKey('remote_error'), 'backupRemoteErrorRemoteError')
   assert.equal(remoteErrorKey('local_unavailable'), 'backupRemoteErrorLocalUnavailable')
+  assert.equal(remoteErrorKey('interrupted'), 'backupRemoteErrorInterrupted')
   assert.equal(remoteErrorKey('something_else'), '')
   assert.equal(remoteTargetLabel(s3Remote), 'sepia · https://objects.example.com')
   assert.equal(remoteTargetLabel(webdavRemote), 'https://cloud.example.com/dav/sepia')
@@ -299,6 +304,34 @@ test('remote state and size labels follow the gateway record', () => {
   assert.equal(formatBackupSize(1024, 'en-US'), '1 KB')
   assert.equal(formatBackupSize(1536, 'en-US'), '1.5 KB')
   assert.equal(formatBackupSize(10 * 1024 ** 3 + 512 * 1024 ** 2, 'en-US'), '10.5 GB')
+})
+
+test('pending records and the ones that just finished are told apart', () => {
+  const entry = (id, remote, sent_bytes = 0) => ({ id, name: id, remote, attempts: 1, code: '', error: '', sent_bytes })
+  const uploading = record({ id: 'a', remote: 'pending', remotes: [entry('nas', 'uploaded'), entry('cloud', 'pending', 512)] })
+  const partial = record({ id: 'b', remote: 'partial', remotes: [entry('nas', 'failed')] })
+  const failed = record({ id: 'c', remote: 'failed' })
+  const local = record({ id: 'd', remote: 'not_configured' })
+  const records = [uploading, partial, failed, local]
+  assert.deepEqual(pendingBackups(records).map((item) => item.id), ['a'])
+  // Only watched records that left `pending` are reported, once each.
+  assert.deepEqual(finishedUploads(['a', 'b', 'gone'], records).map((item) => item.id), ['b'])
+  assert.deepEqual(finishedUploads(['a'], records), [])
+  assert.deepEqual(finishedUploads(['b', 'c'], records).map((item) => item.id), ['b', 'c'])
+  assert.deepEqual(finishedUploads([], records), [])
+  // The gateway's live count is read off the listing, and absent counts
+  // are zero rather than a missing field.
+  const parsed = parseBackupStatus({
+    backups: [
+      { id: 'a', remote: 'pending', bytes: 1024, remotes: [{ id: 'nas', remote: 'pending', sent_bytes: 512 }, { id: 'cloud', remote: 'uploaded' }] },
+    ],
+  })
+  assert.equal(parsed.backups[0].remotes[0].sent_bytes, 512)
+  assert.equal(parsed.backups[0].remotes[1].sent_bytes, 0)
+  assert.equal(uploadProgress(512, 1024), 50)
+  assert.equal(uploadProgress(2048, 1024), 100)
+  assert.equal(uploadProgress(0, 1024), 0)
+  assert.equal(uploadProgress(512, 0), 0)
 })
 
 test('a failure notice is translated when the gateway named a known reason', () => {

@@ -36,6 +36,8 @@ export type WorkspaceData = {
   routes: RouteRule[]
   requests: RequestRecord[]
   analytics: ApiAnalytics
+  /** The sliding period the `analytics` snapshot was read with; empty before the first read. */
+  analyticsPeriod: string
   clientKeys: ApiClientKey[]
   channelGroups: ChannelGroup[]
   modelGroups: ApiModelGroup[]
@@ -203,7 +205,10 @@ export async function loadWorkspaceSnapshot(
   }
   if (raw.routes) next.routes = raw.routes.map((route) => mapRoute(route, next.providers))
   if (raw.requests) next.requests = raw.requests.map(mapRequest)
-  if (raw.analytics) next.analytics = raw.analytics
+  if (raw.analytics) {
+    next.analytics = raw.analytics
+    next.analyticsPeriod = period
+  }
   if (raw.keys) next.clientKeys = raw.keys
   if (raw.groups) next.channelGroups = raw.groups
   if (raw.modelGroups) next.modelGroups = raw.modelGroups.groups

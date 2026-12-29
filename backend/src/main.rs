@@ -183,6 +183,9 @@ async fn start_gateway(
     // Only this process owns the data directory from here on, so work an
     // interrupted start or restore left behind is never picked up again.
     sepia_gateway::backup::remove_interrupted_work(directory);
+    // An upload the previous process left running is never resumed, so a
+    // record still waiting for it is settled as failed here.
+    sepia_gateway::backup::fail_interrupted_uploads(directory);
     // A restore that committed its database but did not finish installing
     // the backup's master key leaves that key staged in the data directory.
     // The database decides which key is right: when its marker opens with the
@@ -288,6 +291,7 @@ async fn start_gateway(
         live: sepia_gateway::live::LiveRequests::new(),
         response_tasks: Default::default(),
         self_update: Default::default(),
+        backup_jobs: Default::default(),
     };
     Ok(Startup {
         listener,

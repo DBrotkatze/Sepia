@@ -1436,16 +1436,44 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        // One attempts scan per 500-request chunk instead of one query per
+        // request; the whole chain of a request is always inside one chunk, so
+        // `ORDER BY id` keeps each request's attempts in the same order the
+        // per-request query produced.
+        const REQUEST_CHUNK: usize = 500;
+        let mut attempts_by_request: std::collections::HashMap<String, Vec<serde_json::Value>> =
+            std::collections::HashMap::new();
+        let request_ids: Vec<String> = rows.iter().map(|row| row.get::<String, _>("id")).collect();
+        for chunk in request_ids.chunks(REQUEST_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT request_id, provider_id, provider_key_id, status, error, latency_ms FROM attempts WHERE request_id IN ({placeholders}) ORDER BY id"
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id.as_str());
+            }
+            let attempts = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            for attempt in &attempts {
+                let request_id: String = attempt.get::<String, _>("request_id");
+                attempts_by_request
+                    .entry(request_id)
+                    .or_default()
+                    .push(serde_json::json!({
+                        "provider_id": attempt.get::<Option<i64>, _>("provider_id"),
+                        "provider_key_id": attempt.get::<Option<i64>, _>("provider_key_id"),
+                        "status": attempt.get::<String, _>("status"),
+                        "error": attempt.get::<Option<String>, _>("error"),
+                        "latency_ms": attempt.get::<i64, _>("latency_ms"),
+                    }));
+            }
+        }
         let mut records = Vec::new();
         for row in &rows {
             let id: String = row.get("id");
-            let attempts = sqlx::query(
-                "SELECT provider_id, provider_key_id, status, error, latency_ms FROM attempts WHERE request_id = ? ORDER BY id",
-            )
-            .bind(&id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
             records.push(serde_json::json!({
                 "request_id": id,
                 "created_at": row.get::<String, _>("created_at"),
@@ -1456,13 +1484,7 @@ impl Store {
                 "model": row.get::<String, _>("model"),
                 "status": row.get::<String, _>("status"),
                 "user_agent": row.get::<Option<String>, _>("user_agent"),
-                "attempts": attempts.iter().map(|attempt| serde_json::json!({
-                    "provider_id": attempt.get::<Option<i64>, _>("provider_id"),
-                    "provider_key_id": attempt.get::<Option<i64>, _>("provider_key_id"),
-                    "status": attempt.get::<String, _>("status"),
-                    "error": attempt.get::<Option<String>, _>("error"),
-                    "latency_ms": attempt.get::<i64, _>("latency_ms"),
-                })).collect::<Vec<_>>(),
+                "attempts": attempts_by_request.remove(&id).unwrap_or_default(),
             }));
         }
         Ok(serde_json::json!({
@@ -1516,12 +1538,44 @@ impl Store {
                     .map(|id| (id, row))
             })
             .collect();
+        // One grouped quota scan for every key instead of three statements per
+        // key: all-time tokens, today's spend and the current-minute counters
+        // in a single row per key. The minute bucket is unique per key, so the
+        // conditional sum is that row's value; absent keys report zeros.
+        let quota_sql = format!(
+            "SELECT client_key_id, {all_tokens} token_limit_used, {day_amount} amount_used_today_micros, {minute_requests} rpm_used, {minute_tokens} tpm_used FROM quota_usage GROUP BY client_key_id",
+            all_tokens = int_sum(kind, "tokens"),
+            day_amount = int_sum(kind, "CASE WHEN period = ? THEN amount_micros ELSE 0 END"),
+            minute_requests = int_sum(kind, "CASE WHEN period = ? THEN requests ELSE 0 END"),
+            minute_tokens = int_sum(kind, "CASE WHEN period = ? THEN tokens ELSE 0 END"),
+        );
+        let quota = sqlx::query(&quota_sql)
+            .bind(&day)
+            .bind(&minute_period)
+            .bind(&minute_period)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let quota: std::collections::HashMap<i64, (i64, i64, i64, i64)> = quota
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<i64, _>("client_key_id"),
+                    (
+                        row.get::<i64, _>("token_limit_used"),
+                        row.get::<i64, _>("amount_used_today_micros"),
+                        row.get::<i64, _>("rpm_used"),
+                        row.get::<i64, _>("tpm_used"),
+                    ),
+                )
+            })
+            .collect();
         let mut keys = Vec::new();
         for id in ids {
             // A key without a row in the window reports zeros.
             let row = usage.get(&id).copied();
             let (token_limit_used, amount_used_today_micros, rpm_used, tpm_used) =
-                self.key_quota_counters(id, &day, &minute_period).await?;
+                quota.get(&id).copied().unwrap_or((0, 0, 0, 0));
             keys.push(serde_json::json!({
                 "key_id": id,
                 "requests": row.map(|row| row.get::<i64, _>("requests")).unwrap_or(0),
@@ -1540,7 +1594,9 @@ impl Store {
     /// The quota counters a client key's limits are checked against: all-time
     /// tokens (`token_limit`), today's UTC spend (`max_amount_micros`) and the
     /// current UTC minute's requests and tokens (`rpm`, `tpm`). `day` and
-    /// `minute_period` are the quota bucket keys of one clock reading.
+    /// `minute_period` are the quota bucket keys of one clock reading. This is
+    /// the single-key path (key-login panel); `client_key_usage` reads every
+    /// key's counters in one grouped `quota_usage` query.
     async fn key_quota_counters(
         &self,
         id: i64,

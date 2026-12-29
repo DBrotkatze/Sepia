@@ -890,7 +890,7 @@ async fn backup_status(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::list(&state.data_directory)})).into_response()
+    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::status_backups(&state.data_directory,&state.backup_jobs)})).into_response()
 }
 async fn backup_remote_create(
     State(state): State<AppState>,
@@ -1352,6 +1352,11 @@ async fn backup_delete(
 ) -> Response {
     if let Some(response) = admin_only(&session) {
         return response;
+    }
+    // The archive is still being copied away in this process; deleting it
+    // now would leave the record pointing at a missing file.
+    if state.backup_jobs.is_running(&id) {
+        return error(StatusCode::CONFLICT, "remote copy in progress");
     }
     match crate::backup::delete(&state.data_directory, &id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),

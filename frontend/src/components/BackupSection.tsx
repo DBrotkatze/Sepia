@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { api } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -10,9 +10,12 @@ import {
   backupRemotePath,
   canDeleteBackup,
   errorNotice,
+  finishedUploads,
   formatBackupSize,
   parseBackupStatus,
+  pendingBackups,
   recoveryPhraseIssue,
+  uploadProgress,
   remoteDraft,
   remoteErrorKey,
   remoteRequest,
@@ -61,6 +64,9 @@ export function BackupSection() {
   const [results, setResults] = useState<Record<string, string>>({})
   const [pendingDelete, setPendingDelete] = useState<BackupRecord | null>(null)
   const [restoring, setRestoring] = useState<{ mode: 'import' | 'existing'; id?: string } | null>(null)
+  // Backups created in this session whose remote copies were still running
+  // when the create request answered; their outcome is reported once they end.
+  const watchedUploads = useRef<string[]>([])
 
   // `keepDrafts` re-reads the list after an action without discarding edits the
   // operator typed into the schedule or destination forms.
@@ -69,6 +75,7 @@ export function BackupSection() {
     try {
       const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
       setStatus(next)
+      watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
       if (!keepDrafts) setDraft(scheduleDraft(next.config))
       setStatusError('')
     } catch (cause) {
@@ -82,6 +89,17 @@ export function BackupSection() {
     void loadStatus()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // While any record's copies are uploading the list is re-read every two
+  // seconds. The next read is scheduled only after the previous one has
+  // landed (each read replaces `status`), so reads never overlap and the
+  // polling stops by itself, and on unmount, when nothing is pending.
+  useEffect(() => {
+    if (!status || pendingBackups(status.backups).length === 0) return
+    const timer = window.setTimeout(() => void loadStatus(true), 2000)
+    return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status])
 
   const run = async (key: string, action: () => Promise<void>, report: (cause: unknown) => string = errorText) => {
     setBusy(key)
@@ -198,11 +216,28 @@ export function BackupSection() {
       })
       .join('; ')
 
+  // Reports the watched records that have finished uploading and keeps only
+  // the ones still to watch; a full success only updates its row.
+  const settleUploads = (watched: string[], records: BackupRecord[]) => {
+    for (const record of finishedUploads(watched, records)) {
+      const failure = remoteFailures(record) || record.error
+      if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
+      else if (record.remote === 'failed') notify(t('backupCreatedRemoteFailed', { error: failure }))
+    }
+    const pending = new Set(pendingBackups(records).map((record) => record.id))
+    return watched.filter((id) => pending.has(id))
+  }
+
   const createNow = (includeBodies: boolean) =>
     run('create', async () => {
       const record = await api<BackupRecord>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
       const failure = remoteFailures(record) || record.error
-      if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
+      if (record.remote === 'pending') {
+        // The archive exists; its copies continue in the gateway and the
+        // polling above reports how they end.
+        notify(t('backupCreatedRemotePending'))
+        watchedUploads.current = [...watchedUploads.current, record.id]
+      } else if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
       else if (record.remote === 'failed') notify(t('backupCreatedRemoteFailed', { error: failure }))
       else notify(t('backupCreated'))
       await loadStatus(true)
@@ -443,7 +478,10 @@ export function BackupSection() {
                     </tr>
                   </thead>
                   <tbody>
-                    {status.backups.map((record) => (
+                    {status.backups.map((record) => {
+                      // The archive is still being copied away by the gateway.
+                      const uploading = record.remote === 'pending'
+                      return (
                       <tr key={record.id}>
                         <td>
                           <strong>{record.created_at ? formatRequestDateTime(record.created_at, locale) : record.id}</strong>
@@ -457,10 +495,23 @@ export function BackupSection() {
                             ? record.remotes.map((entry) => {
                                 const reason = entry.code ? remoteErrorKey(entry.code) : ''
                                 const detail = entry.remote === 'failed' ? (reason ? t(reason) : entry.error) : ''
+                                // A copy still running shows the gateway's live count of the
+                                // bytes read for it, against the archive's size.
+                                const uploading = record.remote === 'pending' && entry.remote === 'pending'
+                                const percent = uploadProgress(entry.sent_bytes, record.bytes)
                                 return (
                                   <span className="backup-id" key={entry.id} title={entry.error}>
                                     {entry.name}: {t(remoteStateKeys[entry.remote] ?? 'backupRemoteLocal')}
+                                    {entry.attempts > 1 && ` · ${t('backupRemoteAttempts', { count: entry.attempts })}`}
                                     {detail && ` — ${detail}`}
+                                    {uploading && (
+                                      <span className="backup-upload">
+                                        <span className="update-progress-track backup-upload-track">
+                                          <span className="update-progress-fill" style={{ width: `${percent}%` }} />
+                                        </span>
+                                        {t('backupUploadPercent', { percent })}
+                                      </span>
+                                    )}
                                   </span>
                                 )
                               })
@@ -484,8 +535,8 @@ export function BackupSection() {
                             <button
                               type="button"
                               className="icon-button danger-icon"
-                              title={canDeleteBackup(record, status.backups) ? t('backupDelete') : t('backupProtected')}
-                              disabled={locked || !canDeleteBackup(record, status.backups)}
+                              title={uploading ? t('backupDeleteUploading') : canDeleteBackup(record, status.backups) ? t('backupDelete') : t('backupProtected')}
+                              disabled={locked || uploading || !canDeleteBackup(record, status.backups)}
                               onClick={() => setPendingDelete(record)}
                             >
                               <Trash2 size={15} />
@@ -493,7 +544,8 @@ export function BackupSection() {
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      )
+                    })}
                   </tbody>
                 </table>
               </div>

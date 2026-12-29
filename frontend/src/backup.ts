@@ -51,7 +51,17 @@ export type BackupRemoteTarget =
   | { kind: 'sftp'; host: string; port: number; path: string; auth: 'password' | 'key'; hostKey: string }
   | { kind: 'local'; directory: string }
 export type BackupRemote = { id: string; name: string; enabled: boolean; target: BackupRemoteTarget }
-export type RemoteResult = { id: string; name: string; remote: string; attempts: number; code: string; error: string }
+export type RemoteResult = {
+  id: string
+  name: string
+  remote: string
+  attempts: number
+  code: string
+  error: string
+  /** Bytes of the archive the gateway has read for this destination's
+   *  current upload attempt; 0 when it is not uploading right now. */
+  sent_bytes: number
+}
 export type BackupStatus = {
   configured: boolean
   config: BackupConfig
@@ -147,6 +157,7 @@ function parseRemoteResults(raw: unknown): RemoteResult[] {
       attempts: record(item, 'attempts', 0),
       code: text(item, 'code'),
       error: text(item, 'error'),
+      sent_bytes: record(item, 'sent_bytes', 0),
     })
   }
   return results
@@ -468,6 +479,7 @@ export function remoteErrorKey(code: string): TranslationKey | '' {
     case 'timeout': return 'backupRemoteErrorTimeout'
     case 'remote_error': return 'backupRemoteErrorRemoteError'
     case 'local_unavailable': return 'backupRemoteErrorLocalUnavailable'
+    case 'interrupted': return 'backupRemoteErrorInterrupted'
     default: return ''
   }
 }
@@ -511,6 +523,26 @@ export function errorNotice(
 ): string {
   if (cause instanceof ApiError && cause.code && keyOf(cause.code)) return translate(keyOf(cause.code) as TranslationKey)
   return cause instanceof Error ? cause.message : String(cause)
+}
+
+/** The records whose remote copies are still running. */
+export function pendingBackups(records: BackupRecord[]): BackupRecord[] {
+  return records.filter((record) => record.remote === 'pending')
+}
+
+/** The records among `watched` that have left `pending` for a final state,
+ *  whichever way that went. A watched record the list no longer carries is
+ *  not reported. */
+export function finishedUploads(watched: string[], records: BackupRecord[]): BackupRecord[] {
+  const pending = new Set(pendingBackups(records).map((record) => record.id))
+  return records.filter((record) => watched.includes(record.id) && !pending.has(record.id))
+}
+
+/** How far an upload has got, as a whole percent of the archive; 0 while
+ *  the size or the count is unknown. */
+export function uploadProgress(sent: number, bytes: number): number {
+  if (!(bytes > 0) || !(sent > 0)) return 0
+  return Math.min(100, Math.floor((sent / bytes) * 100))
 }
 
 export function canDeleteBackup(record: BackupRecord, records: BackupRecord[]): boolean {

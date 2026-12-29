@@ -18,11 +18,16 @@ use sqlx::{
     Connection,
     sqlite::{SqliteConnectOptions, SqliteConnection},
 };
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 /// Archive format 2: the header also carries the gateway's backup settings.
@@ -144,6 +149,128 @@ impl Default for BackupRecord {
         }
     }
 }
+/// The remote uploads running in this process, one job per backup record.
+///
+/// The record on disk stays the source of truth for each destination's
+/// outcome; this only adds what a copy is doing right now, which is never
+/// persisted: the destination being uploaded to and the bytes of the archive
+/// read for it so far in the current attempt.
+#[derive(Clone, Default)]
+pub struct BackupJobs(Arc<Mutex<Vec<BackupJob>>>);
+
+struct BackupJob {
+    record: String,
+    destination: String,
+    sent: Arc<AtomicU64>,
+}
+
+impl BackupJobs {
+    /// Marks `destination` as the one being uploaded for `record` and returns
+    /// the counter its attempt fills; any destination tracked before is
+    /// dropped, so only the current copy's bytes are reported.
+    fn begin(&self, record: &str, destination: &str) -> Arc<AtomicU64> {
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut jobs = self.0.lock().unwrap();
+        jobs.retain(|job| job.record != record);
+        jobs.push(BackupJob {
+            record: record.to_string(),
+            destination: destination.to_string(),
+            sent: sent.clone(),
+        });
+        sent
+    }
+
+    /// Forgets `record`'s job once its last destination has answered.
+    fn finish(&self, record: &str) {
+        self.0.lock().unwrap().retain(|job| job.record != record);
+    }
+
+    /// Whether `record`'s uploads are still running in this process.
+    pub fn is_running(&self, record: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|job| job.record == record)
+    }
+
+    /// Bytes of the archive read for `destination`'s current attempt; `0`
+    /// when that destination is not uploading right now.
+    pub fn sent_bytes(&self, record: &str, destination: &str) -> u64 {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|job| job.record == record && job.destination == destination)
+            .map(|job| job.sent.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+}
+
+/// The records of `directory` as the status endpoint lists them, each
+/// remote entry carrying the live `sent_bytes` of its upload.
+pub(crate) fn status_backups(directory: &Path, jobs: &BackupJobs) -> Vec<serde_json::Value> {
+    overlay_progress(&list(directory), jobs)
+}
+
+/// Puts each record's live upload progress onto its remote entries. The
+/// persisted `RemoteResult` is unchanged; the console reads `sent_bytes` off
+/// the listing only.
+fn overlay_progress(records: &[BackupRecord], jobs: &BackupJobs) -> Vec<serde_json::Value> {
+    records
+        .iter()
+        .map(|record| {
+            let mut value = serde_json::to_value(record).expect("a backup record serializes");
+            for entry in value["remotes"].as_array_mut().into_iter().flatten() {
+                let id = entry["id"].as_str().unwrap_or_default();
+                let sent = jobs.sent_bytes(&record.id, id);
+                entry["sent_bytes"] = serde_json::Value::from(sent);
+            }
+            value
+        })
+        .collect()
+}
+
+/// Resolves the uploads a previous process left running: a record still
+/// `pending` can never finish, since nothing resumes a copy after a restart.
+/// Each destination still pending is recorded as failed and the record gets
+/// its final summary; every other record is left alone.
+pub fn fail_interrupted_uploads(directory: &Path) {
+    for mut record in list(directory) {
+        if record.remote != "pending" {
+            continue;
+        }
+        for entry in record.remotes.iter_mut() {
+            if entry.remote == "pending" {
+                entry.remote = "failed".into();
+                entry.code = INTERRUPTED.into();
+                entry.error = "upload interrupted by a restart".into();
+            }
+        }
+        let failed: Vec<String> = record
+            .remotes
+            .iter()
+            .filter(|entry| entry.remote != "uploaded")
+            .map(|entry| format!("{}: {}", entry.name, entry.error))
+            .collect();
+        record.remote = match (record.remotes.len(), failed.len()) {
+            (_, 0) => "uploaded",
+            (total, failed) if failed == total => "failed",
+            (_, _) => "partial",
+        }
+        .into();
+        record.error = if failed.is_empty() {
+            String::new()
+        } else {
+            format!("remote upload failed: {}", failed.join("; "))
+        };
+        let _ = write_record(directory, &record);
+    }
+}
+
+/// The failure code of a copy a restart cut off.
+const INTERRUPTED: &str = "interrupted";
+
 /// What became of one backup's copy on one remote destination.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RemoteResult {
@@ -1063,16 +1190,20 @@ async fn sqlite_snapshot_without_bodies(source: &Path, destination: &Path) -> Re
 }
 
 /// An operator-triggered backup. It never touches the schedule bookkeeping, so
-/// backing up by hand cannot suppress that day's scheduled run.
+/// backing up by hand cannot suppress that day's scheduled run. It returns
+/// once the archive exists; remote copies keep running on their own (see
+/// [`BackupJobs`]).
 pub async fn create_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
 ) -> Result<BackupRecord, String> {
-    run_backup(state, include_bodies).await
+    Ok(run_backup(state, include_bodies).await?.0)
 }
 
 /// The scheduled run: records one attempt per day before it starts and the
 /// success date after it completes, so a failure is retried only tomorrow.
+/// It waits for the whole job, the remote copies included: the success date
+/// means the day's backup finished, whatever its copies made of it.
 pub async fn create_scheduled_backup(
     state: &crate::server::AppState,
 ) -> Result<BackupRecord, String> {
@@ -1081,7 +1212,17 @@ pub async fn create_scheduled_backup(
     status.attempts = status.attempts.saturating_add(1);
     save_schedule_status(&state.data_directory, &status)?;
     match run_backup(state, config(&state.data_directory).include_bodies).await {
-        Ok(record) => {
+        Ok((record, uploads)) => {
+            let record = match uploads {
+                Some(uploads) => match uploads.await {
+                    Ok(record) => record,
+                    Err(error) => {
+                        eprintln!("backup upload task did not finish: {error}");
+                        record
+                    }
+                },
+                None => record,
+            };
             status.last_success_date = chrono::Local::now().format("%Y-%m-%d").to_string();
             status.last_error.clear();
             let _ = save_schedule_status(&state.data_directory, &status);
@@ -1095,15 +1236,20 @@ pub async fn create_scheduled_backup(
     }
 }
 
+/// Runs one backup in two stages. The first — recovery read, snapshot,
+/// encryption and the record — is what the caller waits for. The second —
+/// the copies to every enabled destination and retention — is returned as a
+/// task the caller may keep waiting for or leave running: `None` when there
+/// is nothing to upload.
 async fn run_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
-) -> Result<BackupRecord, String> {
-    let _activity = state
+) -> Result<(BackupRecord, Option<JoinHandle<BackupRecord>>), String> {
+    let activity = state
         .maintenance()
         .try_activity()
         .ok_or("database maintenance in progress")?;
-    let _job = state
+    let job = state
         .maintenance()
         .try_operation()
         .map_err(|_| "backup or database transition active")?;
@@ -1167,10 +1313,80 @@ async fn run_backup(
         error: String::new(),
     };
     write_record(&state.data_directory, &record)?;
-    record_remote_result(&state.data_directory, &state.keys, &mut record).await;
-    write_record(&state.data_directory, &record)?;
-    apply_retention(&state.data_directory, &config(&state.data_directory))?;
-    Ok(record)
+    let Some(destinations) = plan_remote_copies(&state.data_directory, &mut record) else {
+        // Nothing to upload, or the pending state could not be saved: the
+        // record on disk is already final and the maintenance lock is free.
+        return Ok((record, None));
+    };
+    // The copies leave the request: the operator gets the archive now and
+    // follows the uploads through the status endpoint. The guards move into
+    // the task, so a backup still never overlaps a database switch or an
+    // update until its last copy has landed.
+    let uploads = tokio::spawn(upload_remote_copies(
+        state.data_directory.clone(),
+        state.keys.clone(),
+        state.backup_jobs.clone(),
+        destinations,
+        record.clone(),
+        activity,
+        job,
+    ));
+    Ok((record, Some(uploads)))
+}
+
+/// Prepares the record of a fresh archive for its remote copies: one
+/// `pending` entry per enabled destination, saved before any upload starts.
+/// `None` when no destination is enabled, or when that state could not be
+/// saved — the record then reads as a failed upload, as before.
+fn plan_remote_copies(
+    directory: &Path,
+    record: &mut BackupRecord,
+) -> Option<Vec<remote::RemoteStored>> {
+    let destinations: Vec<remote::RemoteStored> = remote::load_remotes(directory)
+        .into_iter()
+        .filter(|stored| stored.enabled)
+        .collect();
+    if destinations.is_empty() {
+        record.remote = "not_configured".into();
+        record.remotes.clear();
+        return None;
+    }
+    record.remotes = destinations
+        .iter()
+        .map(|stored| RemoteResult {
+            id: stored.id.clone(),
+            name: stored.name.clone(),
+            remote: "pending".into(),
+            attempts: 0,
+            code: String::new(),
+            error: String::new(),
+        })
+        .collect();
+    record.remote = "pending".into();
+    if write_record(directory, record).is_err() {
+        record.remote = "failed".into();
+        record.error = "backup status could not be saved".into();
+        return None;
+    }
+    Some(destinations)
+}
+
+/// The second half of a backup, run off its request: every copy, then
+/// retention. It owns the maintenance guards the local stage acquired, so
+/// they are released once the last destination has answered.
+async fn upload_remote_copies(
+    directory: PathBuf,
+    keys: crate::KeyStore,
+    jobs: BackupJobs,
+    destinations: Vec<remote::RemoteStored>,
+    mut record: BackupRecord,
+    _activity: crate::maintenance::Activity,
+    _operation: crate::maintenance::OperationGuard,
+) -> BackupRecord {
+    record_remote_result(&directory, &keys, &jobs, &destinations, &mut record).await;
+    let _ = apply_retention(&directory, &config(&directory));
+    jobs.finish(&record.id);
+    record
 }
 pub async fn restore_preflight(
     state: &crate::server::AppState,
@@ -1294,41 +1510,23 @@ async fn download_remote(
     })
 }
 
-/// Copies a new archive to every enabled destination in file order and
-/// records each outcome as it lands, so the console shows a copy that is
-/// still running and one that failed while the others continued.
-async fn record_remote_result(directory: &Path, keys: &crate::KeyStore, record: &mut BackupRecord) {
-    let enabled: Vec<_> = remote::load_remotes(directory)
-        .into_iter()
-        .filter(|stored| stored.enabled)
-        .collect();
-    if enabled.is_empty() {
-        record.remote = "not_configured".into();
-        record.remotes.clear();
-        return;
-    }
-    record.remotes = enabled
-        .iter()
-        .map(|stored| RemoteResult {
-            id: stored.id.clone(),
-            name: stored.name.clone(),
-            remote: "pending".into(),
-            attempts: 0,
-            code: String::new(),
-            error: String::new(),
-        })
-        .collect();
-    record.remote = "pending".into();
-    if write_record(directory, record).is_err() {
-        record.remote = "failed".into();
-        record.error = "backup status could not be saved".into();
-        return;
-    }
+/// Uploads the archive to every destination `plan_remote_copies` prepared the
+/// record for, in file order, and records each outcome as it lands, so the
+/// console shows a copy that is still running and one that failed while the
+/// others continued.
+async fn record_remote_result(
+    directory: &Path,
+    keys: &crate::KeyStore,
+    jobs: &BackupJobs,
+    destinations: &[remote::RemoteStored],
+    record: &mut BackupRecord,
+) {
     let archive = directory
         .join("backups")
         .join(format!("{}.sepia", record.id));
-    for (index, stored) in enabled.iter().enumerate() {
-        record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive).await;
+    for (index, stored) in destinations.iter().enumerate() {
+        let sent = jobs.begin(&record.id, &stored.id);
+        record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive, &sent).await;
         let _ = write_record(directory, record);
     }
     let failed: Vec<String> = record
@@ -1531,6 +1729,135 @@ mod tests {
         );
         fs::remove_dir_all(directory.path()).unwrap();
         remove_interrupted_work(directory.path());
+    }
+
+    fn remote_entry(id: &str, remote: &str) -> RemoteResult {
+        RemoteResult {
+            id: id.into(),
+            name: id.to_uppercase(),
+            remote: remote.into(),
+            attempts: 1,
+            code: String::new(),
+            error: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_status_listing_reports_the_bytes_of_a_running_upload_only() {
+        let jobs = BackupJobs::default();
+        let running = BackupRecord {
+            id: "20260101T000000Z-0123456789ab".into(),
+            bytes: 4096,
+            remote: "pending".into(),
+            remotes: vec![
+                remote_entry("nas", "uploaded"),
+                remote_entry("cloud", "pending"),
+            ],
+            ..BackupRecord::default()
+        };
+        let settled = BackupRecord {
+            id: "20260102T000000Z-0123456789ab".into(),
+            remote: "uploaded".into(),
+            remotes: vec![remote_entry("cloud", "uploaded")],
+            ..BackupRecord::default()
+        };
+        let listed = overlay_progress(&[settled.clone(), running.clone()], &jobs);
+        assert_eq!(
+            listed[1]["remotes"][1]["sent_bytes"], 0,
+            "no job reports nothing"
+        );
+        assert_eq!(listed[1]["remotes"][1]["remote"], "pending");
+        assert!(!jobs.is_running(&running.id));
+
+        let sent = jobs.begin(&running.id, "cloud");
+        sent.store(1000, Ordering::Relaxed);
+        let listed = overlay_progress(&[settled.clone(), running.clone()], &jobs);
+        assert_eq!(
+            listed[0]["remotes"][0]["sent_bytes"], 0,
+            "another record is not uploading"
+        );
+        assert_eq!(
+            listed[1]["remotes"][0]["sent_bytes"], 0,
+            "an earlier destination is not the one uploading"
+        );
+        assert_eq!(listed[1]["remotes"][1]["sent_bytes"], 1000);
+        assert!(jobs.is_running(&running.id));
+        assert!(!jobs.is_running(&settled.id));
+
+        // A retry restarts the count on the same counter.
+        sent.store(0, Ordering::Relaxed);
+        assert_eq!(jobs.sent_bytes(&running.id, "cloud"), 0);
+
+        jobs.finish(&running.id);
+        assert!(!jobs.is_running(&running.id));
+        assert_eq!(jobs.sent_bytes(&running.id, "cloud"), 0);
+    }
+
+    #[test]
+    fn uploads_interrupted_by_a_restart_are_settled_as_failed_on_start() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory.path().join("backups")).unwrap();
+        let id = "20260101T000000Z-0123456789ab";
+        let pending = BackupRecord {
+            id: id.into(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+            remote: "pending".into(),
+            remotes: vec![
+                remote_entry("nas", "uploaded"),
+                remote_entry("cloud", "pending"),
+            ],
+            ..BackupRecord::default()
+        };
+        write_record(directory.path(), &pending).unwrap();
+        write_record(
+            directory.path(),
+            &BackupRecord {
+                id: "20260102T000000Z-0123456789ab".into(),
+                created_at: "2026-01-02T00:00:00+00:00".into(),
+                remote: "uploaded".into(),
+                remotes: vec![remote_entry("cloud", "uploaded")],
+                ..BackupRecord::default()
+            },
+        )
+        .unwrap();
+
+        fail_interrupted_uploads(directory.path());
+
+        let records = list(directory.path());
+        let settled = records.iter().find(|record| record.id != id).unwrap();
+        assert_eq!(settled.remote, "uploaded");
+        assert_eq!(settled.error, "");
+        let record = records.iter().find(|record| record.id == id).unwrap();
+        assert_eq!(record.remotes[0].remote, "uploaded");
+        assert_eq!(record.remotes[1].remote, "failed");
+        assert_eq!(record.remotes[1].code, "interrupted");
+        assert_eq!(record.remotes[1].error, "upload interrupted by a restart");
+        assert_eq!(record.remote, "partial");
+        assert_eq!(
+            record.error,
+            "remote upload failed: CLOUD: upload interrupted by a restart"
+        );
+
+        // A record whose copies were all still running has none to report
+        // but the interrupted ones.
+        let mut all_pending = record.clone();
+        all_pending.remote = "pending".into();
+        all_pending.remotes = vec![
+            remote_entry("nas", "pending"),
+            remote_entry("cloud", "pending"),
+        ];
+        all_pending.error.clear();
+        write_record(directory.path(), &all_pending).unwrap();
+        fail_interrupted_uploads(directory.path());
+        let record = list(directory.path())
+            .into_iter()
+            .find(|record| record.id == id)
+            .unwrap();
+        assert_eq!(record.remote, "failed");
+        assert_eq!(
+            record.error,
+            "remote upload failed: NAS: upload interrupted by a restart; CLOUD: upload interrupted by a restart"
+        );
     }
 
     #[test]
