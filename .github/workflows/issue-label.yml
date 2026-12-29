@@ -1,0 +1,53 @@
+# Issue 自动打标签（哑巴模式：只打标签，不评论、不关闭、不指派）
+# 触发：仅 issue 创建时一次。标题前缀确定性匹配，无 AI、无正文解析。
+name: Issue Labeler
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-label-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Label by title prefix
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = context.payload.issue.title || '';
+            const map = [
+              [/^\s*\[bug\]/i,         'bug'],
+              [/^\s*\[feature\]/i,     'enhancement'],
+              [/^\s*\[performance\]/i, 'performance'],
+              [/^\s*\[question\]/i,    'question'],
+              [/^\s*\[docs?\]/i,       'documentation'],
+            ];
+            const labels = map.filter(([re]) => re.test(title)).map(([, l]) => l);
+            if (labels.length === 0) {
+              core.info('No known prefix, staying silent.');
+              return;
+            }
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            for (const name of labels) {
+              try {
+                await github.rest.issues.getLabel({ ...repo, name });
+              } catch (e) {
+                if (e.status === 404) {
+                  await github.rest.issues.createLabel({
+                    ...repo, name, color: 'fbca04',
+                    description: 'Performance related',
+                  });
+                } else { throw e; }
+              }
+            }
+            await github.rest.issues.addLabels({
+              ...repo, issue_number: context.issue.number, labels,
+            });
