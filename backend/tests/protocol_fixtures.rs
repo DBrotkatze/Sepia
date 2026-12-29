@@ -652,6 +652,51 @@ fn responses_done_only_function_call_recovers_complete_call() {
 }
 
 #[test]
+fn responses_tool_arguments_are_emitted_once_from_deltas_or_done() {
+    let added = r#"data: {"type":"response.output_item.added","output_index":3,"item":{"type":"function_call","call_id":"c","name":"f","arguments":""}}"#;
+    let prefix = r#"data: {"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"x\":"}"#;
+    let suffix =
+        r#"data: {"type":"response.function_call_arguments.delta","output_index":3,"delta":"1}"}"#;
+    let args_done = r#"data: {"type":"response.function_call_arguments.done","output_index":3,"arguments":"{\"x\":1}"}"#;
+    let item_done = r#"data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","call_id":"c","name":"f","arguments":"{\"x\":1}"}}"#;
+
+    let full: &[_] = &[(0, r#"{"x":1}"#)];
+    let split: &[_] = &[(0, r#"{"x":"#), (0, "1}")];
+    for (frames, expected) in [
+        (vec![added, args_done], full),
+        (vec![added, item_done], full),
+        (vec![added, prefix, suffix, args_done, item_done], split),
+        (vec![added, prefix, args_done, item_done], split),
+        (vec![added, prefix, item_done], split),
+        (vec![added, args_done, prefix, suffix, item_done], full),
+        (vec![added, item_done, prefix, suffix], full),
+        (vec![prefix, suffix, added, args_done, item_done], full),
+        (vec![prefix, added, suffix, args_done, item_done], split),
+        (vec![prefix, added, args_done, item_done], split),
+        (vec![prefix, added, item_done], split),
+        (vec![prefix, args_done, added, item_done], full),
+        (
+            vec![prefix, args_done, suffix, added, prefix, item_done],
+            full,
+        ),
+        (vec![prefix, item_done], full),
+    ] {
+        let wire = frames.join("\n\n");
+        let events = decode_sse(Protocol::OpenAIResponses, &wire).unwrap();
+        let deltas: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallDelta { index, arguments } => {
+                    Some((*index, arguments.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, expected, "{wire}");
+    }
+}
+
+#[test]
 fn sse_data_fields_accept_optional_space_and_multiline_json() {
     for (protocol, wire) in [
         (Protocol::OpenAI, OPENAI_SSE.to_owned()),

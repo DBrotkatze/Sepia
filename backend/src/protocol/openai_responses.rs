@@ -359,14 +359,38 @@ fn decode(mut value: Value, persistent: bool) -> Result<ChatResponse, String> {
     Ok(response)
 }
 
-fn call_index(state: &mut super::ResponsesState, output_index: usize) -> usize {
-    if let Some(index) = state.calls.get(&output_index) {
-        return *index;
+#[derive(Default)]
+pub(super) struct FunctionCallState {
+    index: Option<usize>,
+    // Buffered until the start, then the emitted prefix until a snapshot arrives.
+    arguments: String,
+    arguments_complete: bool,
+}
+
+impl FunctionCallState {
+    fn finish_arguments(&mut self, source: &Map<String, Value>, output: &mut Vec<StreamEvent>) {
+        let Some(snapshot) = source.get("arguments").and_then(Value::as_str) else {
+            return;
+        };
+        if self.arguments_complete || snapshot.is_empty() {
+            return;
+        }
+        self.arguments_complete = true;
+        let Some(index) = self.index else {
+            // Nothing was emitted yet, so the snapshot replaces all buffered deltas.
+            self.arguments = snapshot.into();
+            return;
+        };
+        let prefix = std::mem::take(&mut self.arguments);
+        if let Some(suffix) = snapshot.strip_prefix(&prefix)
+            && !suffix.is_empty()
+        {
+            output.push(StreamEvent::ToolCallDelta {
+                index,
+                arguments: suffix.into(),
+            });
+        }
     }
-    let index = state.next_call;
-    state.next_call += 1;
-    state.calls.insert(output_index, index);
-    index
 }
 
 fn terminal(
@@ -433,7 +457,8 @@ pub fn decode_sse(
         Some("response.output_item.added") | Some("response.output_item.done") => {
             let value = root.get("item").ok_or("missing output item")?;
             let item = object(value)?;
-            if root["type"] == "response.output_item.done"
+            let done = root["type"] == "response.output_item.done";
+            if done
                 && !state.reasoning_seen.contains(&output_index)
                 && let Some(text) = super::openai::reasoning_item_text(value)
             {
@@ -441,10 +466,14 @@ pub fn decode_sse(
                 output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(text)));
             }
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                let added =
-                    root.get("type").and_then(Value::as_str) == Some("response.output_item.added");
-                if added {
-                    let index = call_index(state, output_index);
+                let call = state.calls.entry(output_index).or_default();
+                if done {
+                    call.finish_arguments(item, &mut output);
+                }
+                // A final item can also be the first frame identifying the call.
+                let index = *call.index.get_or_insert_with(|| {
+                    let index = state.next_call;
+                    state.next_call += 1;
                     output.push(StreamEvent::ToolCallStart {
                         index,
                         id: item
@@ -458,49 +487,17 @@ pub fn decode_sse(
                             .unwrap_or("")
                             .into(),
                     });
-                    if let Some(arguments) = state.pending_arguments.remove(&output_index)
-                        && !arguments.is_empty()
-                    {
+                    if !call.arguments.is_empty() {
+                        let arguments = if call.arguments_complete {
+                            std::mem::take(&mut call.arguments)
+                        } else {
+                            call.arguments.clone()
+                        };
                         output.push(StreamEvent::ToolCallDelta { index, arguments });
                     }
-                } else {
-                    // Minimal upstreams may only emit the final item; recover the
-                    // full call unless argument deltas already delivered it.
-                    let existing_index = state.calls.get(&output_index).copied();
-                    let index = existing_index.unwrap_or_else(|| call_index(state, output_index));
-                    if existing_index.is_none() {
-                        output.push(StreamEvent::ToolCallStart {
-                            index,
-                            id: item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .into(),
-                            name: item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .into(),
-                        });
-                        let arguments = item
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .filter(|arguments| !arguments.is_empty())
-                            .or_else(|| {
-                                state
-                                    .pending_arguments
-                                    .get(&output_index)
-                                    .map(String::as_str)
-                            })
-                            .unwrap_or("");
-                        if !arguments.is_empty() {
-                            output.push(StreamEvent::ToolCallDelta {
-                                index,
-                                arguments: arguments.into(),
-                            });
-                        }
-                    }
-                    state.pending_arguments.remove(&output_index);
+                    index
+                });
+                if done {
                     output.push(StreamEvent::ToolCallEnd { index });
                 }
             }
@@ -541,35 +538,25 @@ pub fn decode_sse(
         Some("response.function_call_arguments.delta") => {
             let arguments = text(root.get("delta"))?;
             if !arguments.is_empty() {
-                if state.calls.contains_key(&output_index) {
-                    output.push(StreamEvent::ToolCallDelta {
-                        index: call_index(state, output_index),
-                        arguments,
-                    });
-                } else {
-                    state
-                        .pending_arguments
-                        .entry(output_index)
-                        .or_default()
-                        .push_str(&arguments);
+                let call = state.calls.entry(output_index).or_default();
+                if !call.arguments_complete {
+                    call.arguments.push_str(&arguments);
+                    if let Some(index) = call.index {
+                        output.push(StreamEvent::ToolCallDelta { index, arguments });
+                    }
                 }
             }
         }
         Some("response.function_call_arguments.done") => {
-            if !state.calls.contains_key(&output_index)
-                && let Some(arguments) = root.get("arguments").and_then(Value::as_str)
-                && !arguments.is_empty()
-            {
-                state
-                    .pending_arguments
-                    .entry(output_index)
-                    .or_default()
-                    .push_str(arguments);
-            }
+            state
+                .calls
+                .entry(output_index)
+                .or_default()
+                .finish_arguments(root, &mut output);
         }
         Some("response.completed") => {
             let response = root.get("response").ok_or("missing response")?;
-            let has_tool_call = !state.calls.is_empty()
+            let has_tool_call = state.next_call > 0
                 || response
                     .get("output")
                     .and_then(Value::as_array)
