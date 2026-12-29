@@ -22,7 +22,9 @@ type Bodies = { request_body: string; response_body: string | null }
 export function formatTps(row: RequestRecord): string {
   if (row.firstByteMs === null || row.outputTokens <= 0) return '—'
   const generationMs = row.latencyMs - row.firstByteMs
-  if (generationMs <= 0) return '—'
+  // Latencies are whole milliseconds: less than one leaves nothing to
+  // divide by and used to print speeds in the millions (issue #32).
+  if (generationMs < 1) return '—'
   return `${((row.outputTokens / generationMs) * 1000).toFixed(1)} tk/s`
 }
 

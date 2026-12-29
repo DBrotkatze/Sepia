@@ -972,3 +972,83 @@ async fn bootstrap_rejects_an_unknown_role_and_an_invalid_pairing_address() {
     assert_eq!(replica.get("/api/v1/site").await["role"], "replica");
     assert!(replica.get("/api/v1/site").await["link"].is_null());
 }
+
+/// A request with more attempts than one upload may hold used to stop the
+/// replica's upload for good (issue #38): the primary refused the batch and
+/// the replica re-sent it unchanged, which also stopped the configuration
+/// sync. The oversized request now goes alone with only its newest
+/// attempts, and the requests around it still arrive.
+#[tokio::test]
+async fn a_request_with_more_attempts_than_one_batch_is_cut_down_and_uploaded() {
+    let (primary, replica, _key) = linked_pair("heavy").await;
+    let key_id = replica.store.client_keys().await.unwrap()[0].id;
+    let mut requests = Vec::new();
+    for _ in 0..3 {
+        let request = replica
+            .store
+            .begin_request(
+                key_id,
+                sepia_gateway::store::ProviderProtocol::OpenAI,
+                "mirror-route",
+            )
+            .await
+            .unwrap();
+        replica
+            .store
+            .finish_request(&request, "success", 1, 1, 5)
+            .await
+            .unwrap();
+        requests.push(request);
+    }
+    let heavy = requests[1].clone();
+    // Recording thousands of attempts one statement at a time would take
+    // minutes; one recursive insert writes them all.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            replica._directory.path().join("site.db").display()
+        ))
+        .await
+        .unwrap();
+    let inserted = sqlx::query(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 6000) \
+         INSERT INTO attempts (request_id, model, status, created_at) \
+         SELECT ?, 'gpt-a', 'retry', '2026-01-01T00:00:00+00:00' FROM n",
+    )
+    .bind(&heavy)
+    .execute(&pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(inserted, 6000);
+    pool.close().await;
+
+    let mut uploaded = 0;
+    for _ in 0..4 {
+        let (link, token) = replica
+            .store
+            .replica_link(&replica.state.keys)
+            .await
+            .unwrap()
+            .unwrap();
+        uploaded += backfill(&replica.state, &link, &token).await;
+    }
+    assert_eq!(uploaded, 3, "every request is uploaded in the end");
+    let stored = primary.store.requests().await.unwrap();
+    assert_eq!(stored.len(), 3);
+    let attempts = primary.store.attempts(&heavy).await.unwrap();
+    assert_eq!(
+        attempts.len(),
+        sepia_gateway::replication::BACKFILL_MAX_ATTEMPTS,
+        "only the attempts one batch may hold arrive"
+    );
+    let (link, token) = replica
+        .store
+        .replica_link(&replica.state.keys)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.backfill_count, 3);
+    assert_eq!(backfill(&replica.state, &link, &token).await, 0);
+}

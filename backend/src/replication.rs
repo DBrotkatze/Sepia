@@ -600,10 +600,16 @@ impl Store {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        let Some(newest) = rows.last().map(|row| row.get::<String, _>("created_at")) else {
+        if rows.is_empty() {
             return Ok(None);
-        };
+        }
         let requests: Vec<BackfillRequest> = rows.iter().map(backfill_request).collect();
+        let attempts = self.backfill_attempts(&requests).await?;
+        let (requests, attempts) = fit_backfill_batch(requests, attempts);
+        let newest = requests
+            .last()
+            .map(|row| row.created_at.clone())
+            .expect("fitted batch keeps the first request");
         // Every row the cursor passes that is not in this batch is
         // remembered, whatever its status by now: one still running, one
         // that ended between the read and this write, or one the batch
@@ -618,7 +624,6 @@ impl Store {
             hold = hold.bind(&request.id);
         }
         hold.execute(&self.pool).await.map_err(|e| e.to_string())?;
-        let attempts = self.backfill_attempts(&requests).await?;
         Ok(Some((BackfillBatch { requests, attempts }, newest)))
     }
 
@@ -638,6 +643,8 @@ impl Store {
         }
         let requests: Vec<BackfillRequest> = rows.iter().map(backfill_request).collect();
         let attempts = self.backfill_attempts(&requests).await?;
+        // The rows left out stay remembered and go with a later batch.
+        let (requests, attempts) = fit_backfill_batch(requests, attempts);
         Ok(Some(BackfillBatch { requests, attempts }))
     }
 
@@ -1827,7 +1834,48 @@ fn backfill_request(row: &sqlx::any::AnyRow) -> BackfillRequest {
 
 const BACKFILL_BATCH: i64 = 200;
 const BACKFILL_BATCHES_PER_CYCLE: usize = 10;
-const BACKFILL_MAX_ATTEMPTS: usize = 5000;
+pub const BACKFILL_MAX_ATTEMPTS: usize = 5000;
+/// Narrows a batch to the requests (in order) whose attempts fit one upload.
+/// The primary refuses a batch with more attempts than
+/// `BACKFILL_MAX_ATTEMPTS`, and a replica that kept re-sending such a batch
+/// never advanced (issue #38); with unlimited retries a single request can
+/// hold that many attempts by itself, so one oversized request goes alone
+/// with only its newest attempts.
+fn fit_backfill_batch(
+    requests: Vec<BackfillRequest>,
+    attempts: Vec<BackfillAttempt>,
+) -> (Vec<BackfillRequest>, Vec<BackfillAttempt>) {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for attempt in &attempts {
+        *counts.entry(attempt.request_id.as_str()).or_default() += 1;
+    }
+    let mut kept = Vec::new();
+    let mut total = 0;
+    for request in &requests {
+        let count = counts.get(request.id.as_str()).copied().unwrap_or(0);
+        if !kept.is_empty() && total + count > BACKFILL_MAX_ATTEMPTS {
+            break;
+        }
+        kept.push(request.id.clone());
+        total += count;
+        if total >= BACKFILL_MAX_ATTEMPTS {
+            break;
+        }
+    }
+    let attempts: Vec<BackfillAttempt> = attempts
+        .into_iter()
+        .filter(|attempt| kept.contains(&attempt.request_id))
+        .collect();
+    let requests: Vec<BackfillRequest> = requests
+        .into_iter()
+        .filter(|request| kept.contains(&request.id))
+        .collect();
+    let mut attempts = attempts;
+    if kept.len() == 1 && attempts.len() > BACKFILL_MAX_ATTEMPTS {
+        attempts.drain(..attempts.len() - BACKFILL_MAX_ATTEMPTS);
+    }
+    (requests, attempts)
+}
 
 /// One batch of a replica's request history, as the replica sends it.
 #[derive(Serialize, Deserialize)]

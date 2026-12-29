@@ -1483,8 +1483,8 @@ async fn family_hints_merge_variant_models_into_one_route() {
     assert_eq!(routes.len(), 1);
     let route = &routes[0];
     // Slug and name come from the first batch (lowest model id sorts first).
-    assert_eq!(route["slug"], "kimi-k3-1-pro");
-    assert_eq!(route["name"], "Kimi K3 1 Pro");
+    assert_eq!(route["slug"], "kimi-k3.1-pro");
+    assert_eq!(route["name"], "Kimi K3.1 Pro");
     let candidates: Vec<(i64, &str, &str)> = route["candidates"]
         .as_array()
         .unwrap()
@@ -1538,7 +1538,7 @@ async fn families_fall_back_to_base_model_without_hints() {
     assert_eq!(result["batches"], 1);
     let routes = result["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0]["slug"], "kimi-k3-1-pro");
+    assert_eq!(routes[0]["slug"], "kimi-k3.1-pro");
     let candidates: Vec<(i64, &str)> = routes[0]["candidates"]
         .as_array()
         .unwrap()
@@ -1587,7 +1587,7 @@ async fn same_slug_proposals_union_candidates() {
     assert_eq!(result["batches"], 1);
     let routes = result["routes"].as_array().unwrap();
     assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0]["slug"], "kimi-k3-1-pro");
+    assert_eq!(routes[0]["slug"], "kimi-k3.1-pro");
     let candidates: Vec<(i64, &str)> = routes[0]["candidates"]
         .as_array()
         .unwrap()

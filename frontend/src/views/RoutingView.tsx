@@ -74,8 +74,8 @@ const slugify = (value: string, fallback = 'route') =>
   value
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '') || fallback
+    .replace(/[^a-z0-9.]+/g, '-')
+    .replace(/^[.-]|[.-]$/g, '') || fallback
 const modelsForProvider = (provider?: Provider) => provider?.modelsList || []
 const makeCandidate = (provider?: Provider): RouteCandidate => ({
   id: `candidate-${++candidateSequence}`,

@@ -818,14 +818,20 @@ struct CatalogEntry {
 fn slugify(value: &str) -> String {
     let mut slug = String::new();
     for ch in value.trim().to_lowercase().chars() {
-        if ch.is_ascii_alphanumeric() {
+        if ch.is_ascii_alphanumeric() || ch == '.' {
             slug.push(ch);
         } else if !slug.ends_with('-') && !slug.is_empty() {
             slug.push('-');
         }
     }
-    let slug = slug.trim_matches('-').chars().take(64).collect::<String>();
-    let slug = slug.trim_matches('-').to_string();
+    // A dot stays, so a model name such as `glm-5.3` keeps the id its callers
+    // ask for (issue #33).
+    let slug = slug
+        .trim_matches(|ch| ch == '-' || ch == '.')
+        .chars()
+        .take(64)
+        .collect::<String>();
+    let slug = slug.trim_matches(|ch| ch == '-' || ch == '.').to_string();
     if slug.is_empty() || !slug.chars().next().unwrap().is_ascii_alphanumeric() {
         return "ai-route".into();
     }
@@ -1590,5 +1596,21 @@ mod concurrency_tests {
         drop(cancelled);
         drop(held);
         let _replacement = pool.acquire(7, 1).await;
+    }
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::slugify;
+
+    /// A generated route keeps the dots of the model name it was proposed
+    /// for: callers ask for `glm-5.3`, and a route named `glm-5-3` does not
+    /// answer (issue #33).
+    #[test]
+    fn slugify_keeps_dots_and_stays_a_valid_route_id() {
+        assert_eq!(slugify("GLM 5.3 Flash"), "glm-5.3-flash");
+        assert_eq!(slugify("qwen3.5-397b-a17b"), "qwen3.5-397b-a17b");
+        assert_eq!(slugify(".gpt-4.1."), "gpt-4.1");
+        assert_eq!(slugify("..."), "ai-route");
     }
 }
