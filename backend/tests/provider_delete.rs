@@ -36,7 +36,7 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
     let server = tokio::spawn(
         axum::serve(
             listener,
-            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            app(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .into_future(),
     );
@@ -138,50 +138,45 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
     );
     assert!(store.provider(deleted).await.is_ok());
 
-    // Failure at the final delete must roll back the earlier candidate and
-    // history updates, not leave a half-deleted channel.
+    // The removal is staged and finished on a background task (issue #23):
+    // the channel disappears at once, its history reference is detached in
+    // batches and the row goes last. A failure at that last step leaves it
+    // staged (hidden, unusable) rather than half-deleted configuration.
     sqlx::query("CREATE TRIGGER reject_provider_delete BEFORE DELETE ON providers BEGIN SELECT RAISE(ABORT, 'blocked'); END")
         .execute(&pool).await.unwrap();
-    let failed = client
+    let staged = client
         .delete(&endpoint)
         .header("cookie", &admin)
         .send()
         .await
         .unwrap();
-    assert_eq!(failed.status(), 500);
+    assert_eq!(staged.status(), 200);
+    assert!(
+        store.provider(deleted).await.is_err(),
+        "a staged channel is not listed"
+    );
+    let staged_row: Option<String> =
+        sqlx::query_scalar("SELECT deleting_at FROM providers WHERE id = ?")
+            .bind(deleted)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert!(staged_row.is_some_and(|at| !at.is_empty()));
     assert_eq!(
         store.client_policy(99).await.unwrap().excluded_providers,
-        [deleted, kept]
+        [kept]
     );
-    assert_eq!(
-        store
-            .routes()
-            .await
-            .unwrap()
-            .iter()
-            .find(|r| r.slug == "mixed")
-            .unwrap()
-            .candidates
-            .len(),
-        2
-    );
-    assert!(
-        store
-            .routes()
-            .await
-            .unwrap()
-            .iter()
-            .any(|r| r.slug == "only-deleted")
-    );
+    // Nothing refers to the channel any more, yet the row survives the
+    // refused delete.
+    sepia_gateway::deletion::finish(&state, sepia_gateway::store::Deletion::Provider(deleted))
+        .await
+        .unwrap_err();
     assert_eq!(
         store.attempts("history").await.unwrap()[0].provider_id,
-        Some(deleted)
+        None
     );
-    sqlx::query("DROP TRIGGER reject_provider_delete")
-        .execute(&pool)
-        .await
-        .unwrap();
-
+    // A repeated removal of a staged channel answers the same success and
+    // publishes the same hint.
     let mut receiver = events.subscribe();
     let editor = login(&client, &base, "editor").await;
     let response = client
@@ -196,6 +191,27 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
         .unwrap()
         .unwrap();
     assert_eq!(domains, ["providers", "routes", "keys"]);
+    // Once the cause is gone the background task finishes the removal.
+    sqlx::query("DROP TRIGGER reject_provider_delete")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM providers WHERE id = ?")
+            .bind(deleted)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the staged removal did not finish"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(
         store.client_policy(99).await.unwrap().excluded_providers,
         [kept]

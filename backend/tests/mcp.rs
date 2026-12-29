@@ -199,7 +199,7 @@ async fn mcp_audit_records_and_prunes_with_retention() {
 
     // Retention 0/unset keeps the audit forever, like request history.
     let events = sepia_gateway::events::Events::new();
-    assert_eq!(store.prune_mcp_audit(0).await.unwrap(), 0);
+    assert_eq!(store.prune_mcp_audit(0, false).await.unwrap(), 0);
     assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
     store
         .set_setting("body_retention_days", &serde_json::json!(1))

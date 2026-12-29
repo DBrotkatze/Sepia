@@ -140,8 +140,15 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState('')
   const [status, setStatus] = useState('')
+  // A provider filter normally matches the provider that finally served a
+  // request; with this on it also matches requests that merely tried it
+  // (failed legs included), which is how a failing channel is found (#25).
+  const [attempted, setAttempted] = useState(false)
   const { result, loading, failed, timeFields, pagination, filtered, clearTime, setPage } = useLogPage<ApiRequestPage>(
-    '/api/v1/requests', 8, { search: query.trim(), provider, status }, workspaceRequests,
+    '/api/v1/requests', 8, {
+      search: query.trim(), provider, status,
+      ...(provider && attempted ? { provider_attempted: '1' } : {}),
+    }, workspaceRequests,
   )
   const rows = useMemo(() => result?.items.map(mapRequest) ?? [], [result])
   const logCards = settings.logStyle === 'octopus'
@@ -256,6 +263,13 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           }}
         />
 
+        {provider && (
+          <label className="request-attempted-filter">
+            <input type="checkbox" checked={attempted} onChange={() => { setAttempted(!attempted); setPage(1) }} />
+            <span>{t('providerIncludeAttempts')}</span>
+          </label>
+        )}
+
         <Dropdown
           className="filter-select"
           variant="compact"
@@ -279,6 +293,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           setQuery('')
           setProvider('')
           setStatus('')
+          setAttempted(false)
           clearTime()
         }}>{t('clearFilters')}</button>}
         <button

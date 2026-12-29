@@ -1436,6 +1436,24 @@ async fn client_key_delete_removes_key_policy_and_reservations() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), 200);
+    // The key is staged at once and removed on a background task (issue #23);
+    // wait for the row to go before checking what cascaded from it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM client_keys WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if left == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the staged key removal did not finish"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let keys: Value = client
         .get(url("/api/v1/keys"))
         .header("cookie", &cookie)

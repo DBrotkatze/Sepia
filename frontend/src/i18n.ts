@@ -316,6 +316,7 @@ export const translations = {
   pluginUiLoading: ['Loading plugin interface…', '正在加载插件界面…', 'プラグイン UI を読み込み中…'],
   searchRequests: ['Search model, provider or request ID...', '搜索模型、供应商或请求 ID…', 'モデル、プロバイダー、リクエスト ID を検索…'],
   allProviders: ['All providers', '全部供应商', 'すべてのプロバイダー'],
+  providerIncludeAttempts: ['Include requests that tried this provider', '包含尝试过该供应商的请求', 'このプロバイダーを試したリクエストを含める'],
   allStatuses: ['All statuses', '全部状态', 'すべてのステータス'],
   statusFailed: ['Failed', '失败', '失敗'],
   statusSuccess: ['Succeeded', '成功', '成功'],

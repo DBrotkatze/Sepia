@@ -26,6 +26,7 @@ import {
   type RouteRule,
 } from '../workspace'
 import { api, routeInput } from '../api'
+import { copyText } from '../clipboard'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading, StatusText } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { RouteChain } from '../components/RouteChain'
@@ -730,10 +731,8 @@ export function RoutingView() {
   }
 
   const copyRouteName = (route: RouteRule) => {
-    void navigator.clipboard
-      .writeText(route.name || route.slug || '')
-      .then(() => notify(t('routeNameCopied')))
-      .catch(() => notify(t('clipboardUnavailable')))
+    const name = route.name || route.slug || ''
+    void copyText(name).then((copied) => notify(t(copied ? 'routeNameCopied' : 'clipboardUnavailable')))
   }
 
   return (
@@ -907,12 +906,7 @@ export function RoutingView() {
                 <button
                   type="button"
                   className="icon-button"
-                  onClick={() => {
-                    void navigator.clipboard
-                      .writeText(selectedRoute.name || selectedRoute.slug || '')
-                      .then(() => notify(t('routeNameCopied')))
-                      .catch(() => notify(t('clipboardUnavailable')))
-                  }}
+                  onClick={() => copyRouteName(selectedRoute)}
                   aria-label={t('copyRouteName')}
                 >
                   <Copy size={15} />

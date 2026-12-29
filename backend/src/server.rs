@@ -1634,6 +1634,58 @@ pub async fn relay(
                         // The reply is restored on the shared model, before any
                         // protocol encoder quotes it for the client.
                         crate::privacy::restore_response(&mut decoded, &redactions);
+                        // Reasoning with nothing the client can use — no text,
+                        // tool call or other content — is retryable under the
+                        // same `retry_empty_stream` switch as the streaming
+                        // path (issue #31). A deliberate stop (length, a
+                        // content filter, a tool call) is never retried.
+                        if snapshot.retry_empty_stream
+                            && *protocol != Protocol::Gemini
+                            && decoded.native_responses_output.is_none()
+                            && decoded.finish_reason == crate::protocol::FinishReason::Stop
+                            && decoded.text.trim().is_empty()
+                            && !decoded.content.iter().any(|block| {
+                                !matches!(
+                                    block,
+                                    crate::protocol::ContentBlock::Text(_)
+                                        | crate::protocol::ContentBlock::AnthropicThinking(_)
+                                        | crate::protocol::ContentBlock::OpenAIReasoning(_)
+                                )
+                            })
+                        {
+                            retryable_failure = true;
+                            state.routing_stats.record(
+                                route.id,
+                                provider.id,
+                                model,
+                                false,
+                                first_byte_ms,
+                            );
+                            record_attempt(
+                                &state,
+                                crate::observability::NewAttempt {
+                                    request_id: &request_id,
+                                    provider_id: Some(provider.id),
+                                    provider_key_id: Some(key_id),
+                                    model,
+                                    status: "retry",
+                                    error: Some(&format!(
+                                        "upstream returned only reasoning, no text or tool calls ({endpoint})"
+                                    )),
+                                    input_tokens: decoded.input_tokens,
+                                    output_tokens: decoded.output_tokens,
+                                    latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                },
+                            )
+                            .await;
+                            if !last_leg {
+                                continue 'legs;
+                            }
+                            if !last_address {
+                                continue 'addresses;
+                            }
+                            continue 'candidates;
+                        }
                         // Success telemetry only after the body decoded: headers alone
                         // must not mark the candidate healthy or sticky.
                         let upstream_succeeded = decoded.finish_reason

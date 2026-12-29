@@ -12,6 +12,7 @@ pub mod database;
 pub mod database_admin;
 pub mod database_migration;
 pub mod db_settings;
+pub mod deletion;
 pub mod discovery;
 pub mod events;
 pub mod fingerprint;

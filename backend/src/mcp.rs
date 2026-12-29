@@ -824,7 +824,7 @@ const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
     (
         "retry_empty_stream",
         SettingKind::Boolean,
-        "Try the next candidate when a stream ends before any usable output",
+        "Try the next candidate when a reply carries no usable output: a stream that ends before any, or a non-streaming reply that holds reasoning only",
     ),
     (
         "anthropic_fake_stream",

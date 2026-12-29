@@ -34,7 +34,7 @@ async fn sqlite_vacuum_snapshot_preserves_wal_commits_and_is_consistent() {
         .execute(&mut writer)
         .await
         .unwrap();
-    sepia_gateway::backup::sqlite_snapshot(&source, &snapshot)
+    sepia_gateway::backup::sqlite_snapshot(&source, &snapshot, true)
         .await
         .unwrap();
     let mut restored = SqliteConnection::connect_with(
@@ -543,6 +543,49 @@ async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
         sizes[1] < sizes[0],
         "an archive without request bodies must be smaller: {sizes:?}"
     );
+
+    // The snapshot behind a bodyless archive never holds the bodies either
+    // (issue #28): it used to copy the whole database and drop them after.
+    let bulk = "x".repeat(4 * 1024 * 1024);
+    state
+        .store
+        .save_request_body("body-request", &bulk)
+        .await
+        .unwrap();
+    let source = directory.path().join("sepia.db");
+    let lean = directory.path().join("lean-snapshot.db");
+    sepia_gateway::backup::sqlite_snapshot(&source, &lean, false)
+        .await
+        .unwrap();
+    let full = directory.path().join("full-snapshot.db");
+    sepia_gateway::backup::sqlite_snapshot(&source, &full, true)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::metadata(&lean).unwrap().len() < std::fs::metadata(&full).unwrap().len() / 4,
+        "a snapshot without bodies must not carry them"
+    );
+    let lean = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", lean.display()))
+        .await
+        .unwrap();
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM requests", 1),
+        ("SELECT COUNT(*) FROM request_bodies", 0),
+    ] {
+        let count: i64 = sqlx::query_scalar(sql).fetch_one(&lean).await.unwrap();
+        assert_eq!(count, expected, "{sql}");
+    }
+    let violations: Vec<sqlx::sqlite::SqliteRow> = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&lean)
+        .await
+        .unwrap();
+    assert!(
+        violations.is_empty(),
+        "snapshot without bodies broke a foreign key"
+    );
+    lean.close().await;
 }
 
 /// A minimal S3-compatible endpoint that re-derives the SigV4 signature

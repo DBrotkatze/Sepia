@@ -83,12 +83,23 @@ pub struct McpAuditRecord {
     pub client_ip: Option<String>,
     pub created_at: String,
 }
+/// One page of the request log. `total` is `None` for the console's page
+/// reads: an exact count meant scanning the whole table before every page
+/// (issue #24), so those reads answer `has_more` from one extra row instead.
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestPage {
     pub items: Vec<RequestRecord>,
-    pub total: i64,
+    pub total: Option<i64>,
     pub page: i64,
     pub page_size: i64,
+    pub has_more: bool,
+}
+/// Holds the store's single retention-sweep slot until the sweep ends.
+struct SweepSlot(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for SweepSlot {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct McpAuditPage {
@@ -122,6 +133,9 @@ pub struct RequestFilters<'a> {
     pub search: Option<&'a str>,
     pub status: Option<&'a str>,
     pub provider: Option<&'a str>,
+    /// Match requests with ANY attempt on the provider (failed legs included)
+    /// instead of only the provider that finally served them (issue #25).
+    pub provider_attempted: bool,
 }
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AuditFilters<'a> {
@@ -523,19 +537,26 @@ impl Store {
         Ok(())
     }
     /// Deletes request history older than `days` (attempts and bodies cascade).
-    /// Batches keep each write short, and the pause between batches hands the
-    /// write lock to inference: with multi-GiB captured bodies a back-to-back
-    /// loop outlasts sqlx's 5 s busy_timeout and every concurrent
-    /// `begin_request` fails with `database is locked` (production incident
-    /// 2026-12-06). `days == 0` keeps history forever.
+    /// `days == 0` keeps history forever.
     pub async fn prune_requests(&self, days: u64) -> Result<u64, String> {
-        if days == 0 {
-            return Ok(0);
-        }
-        let cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
-        let cutoff = cutoff_time.to_rfc3339();
+        self.prune_requests_with(days, false).await
+    }
+    /// `follow_setting` re-reads `body_retention_days` between batches: a
+    /// sweep that keeps one cutoff for its whole run went on deleting after
+    /// the operator had switched the history back to "keep forever"
+    /// (issue #27).
+    async fn prune_requests_with(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
+        let mut days = days;
+        let started = days != 0;
+        let mut cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
         let mut deleted = 0;
-        loop {
+        while days != 0 {
+            let cutoff = cutoff_time.to_rfc3339();
+            // Batches keep each write short, and the pause between batches hands the
+            // write lock to inference: with multi-GiB captured bodies a back-to-back
+            // loop outlasts sqlx's 5 s busy_timeout and every concurrent
+            // `begin_request` fails with `database is locked` (production incident
+            // 2026-12-06).
             let affected = sqlx::query(
                 "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 100)",
             )
@@ -549,11 +570,25 @@ impl Store {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if follow_setting {
+                days = self.retention_days().await?;
+                cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
+            }
         }
         // The usage rollup forgets the hours whose rows are gone and
         // re-aggregates the hour the cutoff falls in.
-        self.prune_usage_rollup(cutoff_time).await?;
+        if started {
+            self.prune_usage_rollup(cutoff_time).await?;
+        }
         Ok(deleted)
+    }
+    async fn retention_days(&self) -> Result<u64, String> {
+        Ok(self
+            .settings()
+            .await?
+            .get("body_retention_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0))
     }
     pub async fn record_mcp_call(&self, call: McpCall<'_>) -> Result<(), String> {
         sqlx::query("INSERT INTO mcp_audit (client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
@@ -630,14 +665,13 @@ impl Store {
         })
     }
     /// Same window, batching and inter-batch pause contract as `prune_requests`;
-    /// 0 keeps forever.
-    pub async fn prune_mcp_audit(&self, days: u64) -> Result<u64, String> {
-        if days == 0 {
-            return Ok(0);
-        }
-        let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+    /// 0 keeps forever. Like `prune_requests_with`, a sweep (`follow_setting`)
+    /// re-reads the retention setting between batches.
+    pub async fn prune_mcp_audit(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
+        let mut days = days;
         let mut deleted = 0;
-        loop {
+        while days != 0 {
+            let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
             let affected = sqlx::query(
                 "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 100)",
             )
@@ -651,7 +685,11 @@ impl Store {
                 return Ok(deleted);
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if follow_setting {
+                days = self.retention_days().await?;
+            }
         }
+        Ok(deleted)
     }
     /// Background retention sweep: reads `body_retention_days` (0/unset keeps
     /// forever), prunes in batches and notifies open consoles when rows went.
@@ -659,13 +697,19 @@ impl Store {
         let Some(_activity) = self.maintenance().try_activity() else {
             return Ok(0);
         };
-        let days = self
-            .settings()
-            .await?
-            .get("body_retention_days")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let deleted = self.prune_requests(days).await? + self.prune_mcp_audit(days).await?;
+        // One sweep at a time: a save-triggered sweep beside the hourly one
+        // worked from two different cutoffs (issue #27). The running sweep
+        // re-reads the setting between batches, so it adopts the new value.
+        if self
+            .retention_running
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(0);
+        }
+        let _slot = SweepSlot(self.retention_running.clone());
+        let days = self.retention_days().await?;
+        let deleted =
+            self.prune_requests_with(days, true).await? + self.prune_mcp_audit(days, true).await?;
         if deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }
@@ -743,23 +787,19 @@ impl Store {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 100);
         let offset = (page - 1).saturating_mul(page_size);
-        let mut count = sqlx::QueryBuilder::<sqlx::Any>::new(
-            "SELECT COUNT(*) FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id WHERE 1 = 1",
-        );
-        push_request_filters(&mut count, filters);
-        let total: i64 = count
-            .build_query_scalar()
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        let items = self
-            .request_records(None, Some((page_size, offset)), filters)
+        // One row past the page says whether another page exists; an exact
+        // count first scanned the whole table on every page turn.
+        let mut items = self
+            .request_records(None, Some((page_size + 1, offset)), filters)
             .await?;
+        let has_more = items.len() as i64 > page_size;
+        items.truncate(page_size as usize);
         Ok(RequestPage {
             items,
-            total,
+            total: None,
             page,
             page_size,
+            has_more,
         })
     }
 
@@ -895,11 +935,18 @@ fn push_request_filters<'a>(
         query.push(" AND r.status = ").push_bind(status);
     }
     if let Some(provider) = filters.provider {
-        query
-            .push(" AND ")
-            .push(SERVING_PROVIDER)
-            .push(" = ")
-            .push_bind(provider);
+        if filters.provider_attempted {
+            query
+                .push(" AND EXISTS (SELECT 1 FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND p.name = ")
+                .push_bind(provider)
+                .push(")");
+        } else {
+            query
+                .push(" AND ")
+                .push(SERVING_PROVIDER)
+                .push(" = ")
+                .push_bind(provider);
+        }
     }
     if let Some(search) = filters.search {
         push_contains(

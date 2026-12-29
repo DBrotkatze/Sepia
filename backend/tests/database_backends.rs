@@ -554,7 +554,7 @@ async fn backend_contract(backend: Backend) {
         1
     );
     assert_eq!(store.prune_requests(1).await.unwrap(), 0);
-    assert_eq!(store.prune_mcp_audit(1).await.unwrap(), 0);
+    assert_eq!(store.prune_mcp_audit(1, false).await.unwrap(), 0);
     // The client key's own usage counters read back consistently.
     assert_eq!(store.amount_used(client.id).await.unwrap(), 0);
 

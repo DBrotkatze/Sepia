@@ -2782,9 +2782,14 @@ async fn update_key(
     }
     StatusCode::OK.into_response()
 }
+/// Stages the removal and answers at once; the history rewrite and the final
+/// delete continue on a background task (issue #23).
 async fn delete_key(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.store.delete_client_key(id).await {
-        Ok(true) => StatusCode::OK.into_response(),
+    match state.store.begin_delete_client_key(id).await {
+        Ok(true) => {
+            crate::deletion::spawn(state.clone(), crate::store::Deletion::ClientKey(id));
+            StatusCode::OK.into_response()
+        }
         Ok(false) => error(StatusCode::NOT_FOUND, "client key not found"),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -2807,6 +2812,7 @@ async fn requests(
         "search",
         "status",
         "provider",
+        "provider_attempted",
     ]
     .iter()
     .any(|key| query.contains_key(*key));
@@ -2830,6 +2836,9 @@ async fn requests(
                     search: query.get("search").map(String::as_str),
                     status: query.get("status").map(String::as_str),
                     provider: query.get("provider").map(String::as_str),
+                    provider_attempted: query
+                        .get("provider_attempted")
+                        .is_some_and(|value| value == "1" || value == "true"),
                 },
             )
             .await
@@ -3289,9 +3298,12 @@ async fn delete_provider_key(
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// Stages the removal and answers at once; the attempt rewrite and the final
+/// delete continue on a background task (issue #23).
 async fn delete_provider(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.store.delete_provider(id).await {
+    match state.store.begin_delete_provider(id).await {
         Ok(true) => {
+            crate::deletion::spawn(state.clone(), crate::store::Deletion::Provider(id));
             if let Some(response) = refresh_runtime_after_write(&state, PROVIDER_DELETED).await {
                 return response;
             }

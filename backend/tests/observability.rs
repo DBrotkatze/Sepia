@@ -454,3 +454,82 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
     // Idempotent: a second startup finds nothing to recover.
     assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
 }
+
+/// A sweep re-reads the retention setting between batches (issue #27): after
+/// the operator switches the history back to "keep forever", a running sweep
+/// stops at its next batch instead of finishing the old cutoff's work.
+#[tokio::test]
+async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("retention-stop.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "retention-stop.db").await;
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "sweep".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    const SEEDED: i64 = 350;
+    for _ in 0..SEEDED {
+        let request = store
+            .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        store
+            .finish_request(&request, "success", 1, 1, 5)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE requests SET created_at = '2020-01-01T00:00:00+00:00'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let events = sepia_gateway::events::Events::new();
+    let sweeper = store.clone();
+    let sweep_events = events.clone();
+    let sweep =
+        tokio::spawn(async move { sweeper.enforce_retention(&sweep_events).await.unwrap() });
+    // Let the first batch land, then turn retention off inside the pause
+    // that follows it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while count().await == SEEDED {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the sweep did not start"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    store
+        .set_setting("body_retention_days", &json!(0))
+        .await
+        .unwrap();
+    let deleted = sweep.await.unwrap();
+    let left = count().await;
+    assert!(
+        left >= SEEDED - 300,
+        "the sweep kept deleting after retention was turned off: {deleted} deleted, {left} left"
+    );
+    assert_eq!(left + deleted as i64, SEEDED);
+    // With the setting at 0 a further sweep removes nothing.
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    assert_eq!(count().await, left);
+}

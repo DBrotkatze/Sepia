@@ -318,12 +318,61 @@ pub struct PluginRecord {
     pub installed_at: String,
     pub updated_at: String,
 }
+/// A client key or channel whose removal was staged and not yet finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deletion {
+    ClientKey(i64),
+    Provider(i64),
+}
+/// Rows one batch of a staged removal detaches before it yields the write lock.
+const DELETION_BATCH: i64 = 2000;
+const DELETION_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+/// Returns `None` when the row does not exist, `Some(true)` when it is
+/// already staged (the caller answers the same success again) and
+/// `Some(false)` when it still has to be staged.
+async fn staged_delete(
+    transaction: &mut crate::database::DatabaseTransaction<'_>,
+    table: &'static str,
+    id: i64,
+) -> Result<Option<bool>, String> {
+    let staged: Option<Option<String>> =
+        sqlx::query_scalar(&format!("SELECT deleting_at FROM {table} WHERE id = ?"))
+            .bind(id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|e| e.to_string())?;
+    Ok(staged.map(|staged| staged.is_some()))
+}
+/// Clears `column` on the rows of `table` whose `id` is in `ids`.
+async fn detach_rows(
+    transaction: &mut crate::database::DatabaseTransaction<'_>,
+    table: &'static str,
+    column: &'static str,
+    owner: i64,
+    ids: &[String],
+) -> Result<(), String> {
+    let placeholders = vec!["?"; ids.len()].join(", ");
+    let sql =
+        format!("UPDATE {table} SET {column} = NULL WHERE {column} = ? AND id IN ({placeholders})");
+    let mut query = sqlx::query(&sql);
+    query = query.bind(owner);
+    for id in ids {
+        query = query.bind(id);
+    }
+    query
+        .execute(&mut *transaction)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: crate::database::DatabasePool,
     /// Serializes usage-rollup maintenance (`rollup.rs`); shared by every
     /// clone so one pass runs at a time.
     pub(crate) rollup_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Lets one retention sweep run at a time (`enforce_retention`).
+    pub(crate) retention_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Store {
     pub async fn acquire_instance_lock(
@@ -410,6 +459,7 @@ impl Store {
         Ok(Self {
             pool,
             rollup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            retention_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
     pub async fn verify_keystore(&self, keys: &KeyStore) -> Result<(), String> {
@@ -1204,7 +1254,7 @@ impl Store {
             .find(|route| route.id == id))
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
-        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         let mut providers = Vec::new();
         for row in rows {
             let id = row.get("id");
@@ -1926,9 +1976,26 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(result.rows_affected() > 0)
     }
-    /// Removes a provider's configuration and candidates atomically. Only
-    /// affected routes left empty are deleted; request/attempt history survives.
+    /// Removes a provider's configuration and candidates, then its history
+    /// references, then the row itself (`begin_delete_provider` explains the
+    /// stages). Runs every stage in the caller's task; the console starts the
+    /// last two in the background instead.
     pub async fn delete_provider(&self, provider_id: i64) -> Result<bool, String> {
+        if !self.begin_delete_provider(provider_id).await? {
+            return Ok(false);
+        }
+        self.detach_provider(provider_id).await?;
+        self.finish_delete_provider(provider_id).await
+    }
+    /// Stage one of a channel removal, in one short transaction: candidates
+    /// go, routes left empty are deleted, policies stop excluding it and the
+    /// channel is disabled and stamped. Inference stops using it at once. The
+    /// attempt history is detached afterwards in small batches
+    /// (`detach_provider`) because rewriting every attempt of a busy channel
+    /// inside this transaction held the write lock for minutes (issue #23);
+    /// the row is removed last (`finish_delete_provider`). A channel already
+    /// being removed answers `true` again.
+    pub async fn begin_delete_provider(&self, provider_id: i64) -> Result<bool, String> {
         // Acquire SQLite's write reservation before reading the rows that the
         // transaction will reconcile. A deferred transaction can otherwise
         // retain a stale snapshot while an in-flight stream persists its
@@ -1938,6 +2005,13 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
+        if staged_delete(&mut tx, "providers", provider_id)
+            .await?
+            .is_none()
+        {
+            drop(tx);
+            return Ok(false);
+        }
         let affected_routes: Vec<i64> = sqlx::query_scalar(
             "SELECT DISTINCT route_id FROM route_candidates WHERE provider_id = ?",
         )
@@ -1960,35 +2034,82 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         }
-        sqlx::query("UPDATE attempts SET provider_id = NULL WHERE provider_id = ?")
+        let policies = sqlx::query("SELECT client_key_id, excluded_providers FROM client_key_policies WHERE excluded_providers <> '[]'")
+            .fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
+        for row in policies {
+            let mut excluded: Vec<i64> =
+                serde_json::from_str(row.get("excluded_providers")).map_err(|e| e.to_string())?;
+            let count = excluded.len();
+            excluded.retain(|id| *id != provider_id);
+            if excluded.len() != count {
+                sqlx::query(
+                    "UPDATE client_key_policies SET excluded_providers = ? WHERE client_key_id = ?",
+                )
+                .bind(serde_json::to_string(&excluded).map_err(|e| e.to_string())?)
+                .bind(row.get::<i64, _>("client_key_id"))
+                .execute(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        sqlx::query("UPDATE providers SET enabled = 0, deleting_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
             .bind(provider_id)
             .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        let deleted = sqlx::query("DELETE FROM providers WHERE id = ?")
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    /// Detaches every attempt of a staged channel in batches, each its own
+    /// short transaction, so inference writes interleave with the rewrite.
+    pub async fn detach_provider(&self, provider_id: i64) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM attempts WHERE provider_id = ? ORDER BY id LIMIT ?")
+                .bind(provider_id)
+                .bind(DELETION_BATCH)
+                .fetch_all(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !ids.is_empty() {
+            detach_rows(
+                &mut tx,
+                "attempts",
+                "provider_id",
+                provider_id,
+                &ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if ids.len() as i64 >= DELETION_BATCH {
+            tokio::time::sleep(DELETION_PAUSE).await;
+            return Box::pin(self.detach_provider(provider_id)).await;
+        }
+        Ok(())
+    }
+    /// Removes a staged channel once nothing refers to it: its keys, models
+    /// and addresses cascade.
+    pub async fn finish_delete_provider(&self, provider_id: i64) -> Result<bool, String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let removed = sqlx::query("DELETE FROM providers WHERE id = ?")
             .bind(provider_id)
             .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?
             .rows_affected()
             > 0;
-        if deleted {
-            let policies = sqlx::query("SELECT client_key_id, excluded_providers FROM client_key_policies WHERE excluded_providers <> '[]'")
-                .fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
-            for row in policies {
-                let mut excluded: Vec<i64> = serde_json::from_str(row.get("excluded_providers"))
-                    .map_err(|e| e.to_string())?;
-                let count = excluded.len();
-                excluded.retain(|id| *id != provider_id);
-                if excluded.len() != count {
-                    sqlx::query("UPDATE client_key_policies SET excluded_providers = ? WHERE client_key_id = ?")
-                        .bind(serde_json::to_string(&excluded).map_err(|e| e.to_string())?)
-                        .bind(row.get::<i64,_>("client_key_id")).execute(&mut tx).await.map_err(|e| e.to_string())?;
-                }
-            }
-        }
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(deleted)
+        Ok(removed)
     }
     pub async fn provider_keys(&self, provider_id: i64) -> Result<Vec<ProviderKeyInfo>, String> {
         let rows = sqlx::query("SELECT id, models, endpoint_id FROM provider_keys WHERE provider_id = ? AND disabled = 0 ORDER BY id").bind(provider_id).fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
@@ -3209,7 +3330,7 @@ impl Store {
         Ok(updated)
     }
     pub async fn authenticate_client(&self, token: &str) -> Result<Option<ClientKey>, String> {
-        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys WHERE token_hash = ? AND enabled = 1").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
+        let Some(row) = sqlx::query("SELECT id, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys WHERE token_hash = ? AND enabled = 1 AND deleting_at IS NULL").bind(token_hash(token)).fetch_optional(&self.pool).await.map_err(|e| e.to_string())? else { return Ok(None); };
         if row
             .get::<Option<String>, _>("expires_at")
             .map(|v| DateTime::parse_from_rfc3339(&v).map(|d| d < Utc::now()))
@@ -3254,21 +3375,87 @@ impl Store {
         Ok(())
     }
     /// Hard delete: removes the key and its policy/quota usage. Request
-    /// history keeps its rows with a NULL key reference; open reservations
-    /// are cleared first (no CASCADE) so in-flight settlements simply find
-    /// no reservation instead of blocking the delete on a foreign key.
+    /// history keeps its rows with a NULL key reference. Runs every stage in
+    /// the caller's task (`begin_delete_client_key` explains them).
     pub async fn delete_client_key(&self, id: i64) -> Result<bool, String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        if !self.begin_delete_client_key(id).await? {
+            return Ok(false);
+        }
+        self.detach_client_key(id).await?;
+        self.finish_delete_client_key(id).await
+    }
+    /// Stage one of a key removal, in one short transaction: open
+    /// reservations are cleared (no CASCADE, so an in-flight settlement finds
+    /// none), requests still running lose their key reference at once, and the
+    /// key is disabled and stamped. The finished history is detached
+    /// afterwards in small batches (`detach_client_key`) because rewriting
+    /// every request of a long-lived key inside one transaction held the
+    /// write lock for minutes (issue #23); the row is removed last
+    /// (`finish_delete_client_key`). A key already being removed answers
+    /// `true` again.
+    pub async fn begin_delete_client_key(&self, id: i64) -> Result<bool, String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if staged_delete(&mut tx, "client_keys", id).await?.is_none() {
+            drop(tx);
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM quota_reservations WHERE client_key_id = ?")
             .bind(id)
             .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        // requests.client_key_id has no ON DELETE rule; detach history rows
-        // explicitly so the delete is not blocked and records survive.
-        sqlx::query("UPDATE requests SET client_key_id = NULL WHERE client_key_id = ?")
+        // An admitted request whose reservation is gone may only skip
+        // settlement when its key reference is already NULL.
+        sqlx::query("UPDATE requests SET client_key_id = NULL WHERE status IN ('pending', 'routing') AND client_key_id = ?")
             .bind(id)
             .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE client_keys SET enabled = 0, deleting_at = ? WHERE id = ?")
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+    /// Detaches every finished request of a staged key in batches, each its
+    /// own short transaction, so inference writes interleave with the rewrite.
+    pub async fn detach_client_key(&self, id: i64) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM requests WHERE client_key_id = ? ORDER BY id LIMIT ?",
+        )
+        .bind(id)
+        .bind(DELETION_BATCH)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if !ids.is_empty() {
+            detach_rows(&mut tx, "requests", "client_key_id", id, &ids).await?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if ids.len() as i64 >= DELETION_BATCH {
+            tokio::time::sleep(DELETION_PAUSE).await;
+            return Box::pin(self.detach_client_key(id)).await;
+        }
+        Ok(())
+    }
+    /// Removes a staged key once no request refers to it: policy and quota
+    /// usage cascade.
+    pub async fn finish_delete_client_key(&self, id: i64) -> Result<bool, String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
         let removed = sqlx::query("DELETE FROM client_keys WHERE id = ?")
@@ -3280,8 +3467,28 @@ impl Store {
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(removed > 0)
     }
+    /// Removals staged but not finished (the process stopped mid-way).
+    pub async fn pending_deletions(&self) -> Result<Vec<Deletion>, String> {
+        let keys: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM client_keys WHERE deleting_at IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let providers: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM providers WHERE deleting_at IS NOT NULL ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(keys
+            .into_iter()
+            .map(Deletion::ClientKey)
+            .chain(providers.into_iter().map(Deletion::Provider))
+            .collect())
+    }
     pub async fn client_keys(&self) -> Result<Vec<ClientKey>, String> {
-        let rows = sqlx::query("SELECT id, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT id, token_hint, name, models, token_limit, max_amount_micros, rpm, tpm, expires_at, enabled, mcp_enabled, mcp_write, (CASE WHEN client_key_nonce IS NOT NULL AND client_key_ciphertext IS NOT NULL THEN 1 ELSE 0 END) AS copyable FROM client_keys WHERE deleting_at IS NULL ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
         rows.into_iter()
             .map(|row| {
                 Ok(ClientKey {

@@ -150,7 +150,12 @@ fn read_value(
 /// table reflects the same instant while the gateway keeps serving. The
 /// snapshot is a fresh database carrying the shipped SQLite schema; rows are
 /// streamed one at a time, so large bodies are never held in memory.
-pub async fn snapshot_from_store(source: &Store, destination: &Path) -> Result<(), String> {
+/// `include_bodies == false` leaves the snapshot's `request_bodies` empty.
+pub async fn snapshot_from_store(
+    source: &Store,
+    destination: &Path,
+    include_bodies: bool,
+) -> Result<(), String> {
     if destination.exists() {
         return Err("snapshot already exists".into());
     }
@@ -215,6 +220,10 @@ pub async fn snapshot_from_store(source: &Store, destination: &Path) -> Result<(
             .map_err(|_| "snapshot write transaction failed".to_string())?;
         let mut write = write;
         for table in IMPORT_TABLE_ORDER {
+            // An archive without request bodies never reads them (issue #28).
+            if !include_bodies && *table == "request_bodies" {
+                continue;
+            }
             let columns = &layout[table];
             // Each identifier is quoted for the database that reads it: the
             // source follows its own dialect, the snapshot is always SQLite.

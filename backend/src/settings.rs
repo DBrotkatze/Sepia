@@ -1491,10 +1491,11 @@ impl Store {
         let now = Utc::now();
         let day = now.format("%Y%m%d").to_string();
         let minute_period = now.format("%Y%m%d%H%M").to_string();
-        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM client_keys ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM client_keys WHERE deleting_at IS NULL ORDER BY id")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
         // One grouped scan of the window for every key: a per-key query each
         // scanned the window once more and took a minute per key on a large
         // gateway.

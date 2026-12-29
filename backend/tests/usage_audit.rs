@@ -424,8 +424,23 @@ async fn retained_logs_page_and_filter_before_limiting() {
     ids.sort();
     for (path, id) in [("requests", json!(ids[0])), ("audit", json!(1))] {
         let url = format!("{base}/api/v1/{path}");
+        let first_page: Value = get_as(&client, format!("{url}?page=1&page_size=1"), &admin)
+            .await
+            .json()
+            .await
+            .unwrap();
+        if path == "requests" {
+            assert_eq!(first_page["has_more"], true, "page 1 of 2 must report more");
+        }
         let page: Value = get_as(&client, format!("{url}?page=2&page_size=1&from=2020-01-01T01:00:00.500%2B01:00&to=2020-01-01T00:00:00.500Z"), &admin).await.json().await.unwrap();
-        assert_eq!(page["total"], 2);
+        // The request log answers `has_more` instead of an exact count
+        // (issue #24); the audit log still counts.
+        if path == "requests" {
+            assert!(page["total"].is_null());
+            assert_eq!(page["has_more"], false);
+        } else {
+            assert_eq!(page["total"], 2);
+        }
         assert_eq!(page["page"], 2);
         assert_eq!(page["page_size"], 1);
         assert_eq!(page["items"].as_array().unwrap().len(), 1);
@@ -439,7 +454,11 @@ async fn retained_logs_page_and_filter_before_limiting() {
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(empty["total"], 0);
+            if path == "requests" {
+                assert_eq!(empty["has_more"], false);
+            } else {
+                assert_eq!(empty["total"], 0);
+            }
             assert_eq!(empty["items"], json!([]));
         }
         for bad in [
@@ -467,7 +486,7 @@ async fn retained_logs_page_and_filter_before_limiting() {
     .json()
     .await
     .unwrap();
-    assert_eq!(requests["total"], 1);
+    assert_eq!(requests["items"].as_array().unwrap().len(), 1);
     assert_eq!(requests["items"][0]["id"], first);
     let detail: Value = get_as(&client, format!("{base}/api/v1/requests/{first}"), &admin)
         .await
@@ -2306,4 +2325,105 @@ async fn all_time_reads_are_cached_for_the_ttl_while_windowed_reads_stay_exact()
         usage_refreshed.json::<Value>().await.unwrap()["totals"]["requests"],
         2
     );
+}
+
+/// `provider` matches only the provider that finally served a request;
+/// `provider_attempted=1` also matches requests that tried the provider and
+/// failed there, which is how a failing channel is located (issue #25).
+#[tokio::test]
+async fn request_provider_filter_can_include_attempted_providers() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let key = store.create_client_key(key_input("ops")).await.unwrap();
+    let alpha = seed_provider(&store, "alpha", &["m"]).await;
+    let beta = seed_provider(&store, "beta", &["m"]).await;
+    let mut ids = Vec::new();
+    // alpha failed with no fallback; alpha failed and beta served; alpha served.
+    for (tried, served) in [
+        (Some(alpha), None),
+        (Some(alpha), Some(beta)),
+        (Some(alpha), Some(alpha)),
+    ] {
+        let request = store
+            .begin_request(key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+        if let Some(tried) = tried {
+            store
+                .record_attempt(NewAttempt {
+                    request_id: &request,
+                    provider_id: Some(tried),
+                    provider_key_id: None,
+                    model: "m",
+                    status: "retry",
+                    error: Some("upstream HTTP 500 (chat)"),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    latency_ms: 3,
+                })
+                .await
+                .unwrap();
+        }
+        match served {
+            None => store
+                .finish_request(&request, "failed", 0, 0, 3)
+                .await
+                .unwrap(),
+            Some(provider) => {
+                store
+                    .record_attempt(NewAttempt {
+                        request_id: &request,
+                        provider_id: Some(provider),
+                        provider_key_id: None,
+                        model: "m",
+                        status: "success",
+                        error: None,
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        latency_ms: 9,
+                    })
+                    .await
+                    .unwrap();
+                store
+                    .finish_request_with_cost(&request, "success", 1, 1, None, 9)
+                    .await
+                    .unwrap();
+            }
+        }
+        ids.push(request);
+    }
+    for (query, expected) in [
+        ("provider=alpha", vec![ids[2].as_str()]),
+        (
+            "provider=alpha&provider_attempted=1",
+            vec![ids[0].as_str(), ids[1].as_str(), ids[2].as_str()],
+        ),
+        ("provider=beta&provider_attempted=1", vec![ids[1].as_str()]),
+        (
+            "provider=alpha&provider_attempted=1&status=failed",
+            vec![ids[0].as_str()],
+        ),
+        ("provider=alpha&status=failed", vec![]),
+    ] {
+        let page: Value = get_as(
+            &client,
+            format!("{base}/api/v1/requests?page=1&page_size=25&{query}"),
+            &admin,
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+        let mut got: Vec<&str> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        got.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(got, expected, "{query}");
+    }
 }

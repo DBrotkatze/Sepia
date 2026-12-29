@@ -360,6 +360,7 @@ fn start_background(state: &AppState) {
             .events
             .attach_redis(&url, state.store.clone(), state.snapshots.clone());
     }
+    sepia_gateway::deletion::resume(state.clone());
     let store = state.store.clone();
     let events = state.events.clone();
     tokio::spawn(async move {

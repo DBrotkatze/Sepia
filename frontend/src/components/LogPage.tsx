@@ -3,7 +3,9 @@ import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { useTranslation } from '../workspace'
 import { useLiveRead } from '../use-live-read'
 
-type Page = { total: number; items: unknown[] }
+// `total` is null when the gateway answers `has_more` instead of an exact
+// count (the request log, issue #24); the audit log still counts.
+type Page = { total: number | null; has_more?: boolean; items: unknown[] }
 
 export function useLogPage<Result extends Page>(path: string, pageSize: number, filters: Record<string, string>, revision: unknown) {
   const [page, setPage] = useState(1)
@@ -16,10 +18,15 @@ export function useLogPage<Result extends Page>(path: string, pageSize: number, 
   if (to) params.set('to', new Date(to).toISOString())
   const { data, failed, loading } = useLiveRead<Result>(invalid ? null : path + '?' + params, revision, 180)
   const result = data && Array.isArray(data.items) ? data : undefined
-  const total = result?.total ?? 0
-  const pages = Math.max(1, Math.ceil(total / pageSize))
+  const total = result?.total ?? null
+  const pages = total === null ? null : Math.max(1, Math.ceil(total / pageSize))
+  const hasMore = result?.has_more ?? (total !== null && page * pageSize < total)
   useEffect(() => {
-    if (result && page > pages) setPage(pages)
+    if (!result) return
+    if (pages !== null && page > pages) setPage(pages)
+    // Without a count, a page that no longer has rows (history was pruned)
+    // steps back to the last page that does.
+    if (pages === null && page > 1 && result.items.length === 0) setPage(page - 1)
   }, [result, page, pages])
   const t = useTranslation()
   const timeFields = <>
@@ -33,13 +40,14 @@ export function useLogPage<Result extends Page>(path: string, pageSize: number, 
     </label>
     {invalid && <span role="alert">{t('logTimeInvalid')}</span>}
   </>
+  const shown = result ? Math.min(result.items.length, pageSize) : 0
   const pagination = result && (
     <div className="table-pagination tabular">
-      <span>{total ? (page - 1) * pageSize + 1 : 0}–{Math.min(page * pageSize, total)} / {total}</span>
+      <span>{shown ? `${(page - 1) * pageSize + 1}–${(page - 1) * pageSize + shown}` : '0'}{total !== null && ` / ${total}`}</span>
       <div>
         <button type="button" className="icon-button" disabled={page === 1 || loading} onClick={() => setPage(page - 1)} aria-label={t('previousPage')}><ChevronLeft size={15} /></button>
-        <span>{page} / {pages}</span>
-        <button type="button" className="icon-button" disabled={page >= pages || loading} onClick={() => setPage(page + 1)} aria-label={t('nextPage')}><ChevronRight size={15} /></button>
+        <span>{page}{pages !== null && ` / ${pages}`}</span>
+        <button type="button" className="icon-button" disabled={!hasMore || loading} onClick={() => setPage(page + 1)} aria-label={t('nextPage')}><ChevronRight size={15} /></button>
       </div>
     </div>
   )

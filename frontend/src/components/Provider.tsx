@@ -9,6 +9,7 @@ import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
 import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
+import { copyText } from '../clipboard'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
 
@@ -685,7 +686,7 @@ export function CopyButton({ value, onCopy }: { value: string; onCopy: () => voi
   const t = useTranslation()
   const [copied, setCopied] = useState(false)
   const copy = async () => {
-    try { await navigator.clipboard.writeText(value) } catch { const input = document.createElement('textarea'); input.value = value; document.body.appendChild(input); input.select(); document.execCommand('copy'); input.remove() }
+    await copyText(value)
     setCopied(true); onCopy(); setTimeout(() => setCopied(false), 1800)
   }
   return <button className="icon-button" onClick={copy} aria-label={t('copyClipboard')}>{copied ? <Check size={15} /> : <Copy size={15} />}</button>

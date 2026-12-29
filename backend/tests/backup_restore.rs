@@ -405,7 +405,7 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
         .await
         .unwrap();
     let snapshot = empty.path().join("snapshot.db");
-    backup::sqlite_snapshot(&empty.path().join("sepia.db"), &snapshot)
+    backup::sqlite_snapshot(&empty.path().join("sepia.db"), &snapshot, true)
         .await
         .unwrap();
     let replacement = empty.path().join("replacement.sepia");
@@ -450,7 +450,7 @@ async fn the_engine_generic_copy_round_trips_through_sqlite() {
     let state = state_for(store, source.path(), KeyStore::testing()).await;
     seed(&state.store, &state.keys, "Generic").await;
     let snapshot = source.path().join("generic-snapshot.db");
-    restore::snapshot_from_store(&state.store, &snapshot)
+    restore::snapshot_from_store(&state.store, &snapshot, true)
         .await
         .unwrap();
 

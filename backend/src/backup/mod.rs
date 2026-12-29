@@ -962,9 +962,23 @@ pub fn list(directory: &Path) -> Vec<BackupRecord> {
     out
 }
 
-pub async fn sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), String> {
+/// Copies the live SQLite database into `destination`. With
+/// `include_bodies` this is `VACUUM INTO`, a whole-file copy. Without it the
+/// captured request bodies are never read or written (issue #28): copying
+/// them first and dropping them afterwards needed as much temporary space
+/// as the whole database. Instead the snapshot gets the shipped schema and
+/// every table but `request_bodies`, copied set-at-a-time inside one read
+/// transaction on the source.
+pub async fn sqlite_snapshot(
+    source: &Path,
+    destination: &Path,
+    include_bodies: bool,
+) -> Result<(), String> {
     if destination.exists() {
         return Err("snapshot already exists".into());
+    }
+    if !include_bodies {
+        return sqlite_snapshot_without_bodies(source, destination).await;
     }
     let opts = SqliteConnectOptions::new()
         .filename(source)
@@ -978,6 +992,70 @@ pub async fn sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), St
         .await;
     let close = conn.close().await;
     if result.is_err() || close.is_err() {
+        let _ = fs::remove_file(destination);
+        return Err("consistent SQLite snapshot failed".into());
+    }
+    Ok(())
+}
+async fn sqlite_snapshot_without_bodies(source: &Path, destination: &Path) -> Result<(), String> {
+    let target = sqlx::sqlite::SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(destination)
+            .create_if_missing(true),
+    )
+    .await
+    .map_err(|_| "snapshot database could not be created".to_string())?;
+    // The same entry point the gateway starts with, so the snapshot schema is
+    // the one a restore expects and its columns match the source's order.
+    crate::MIGRATIONS
+        .run(&target)
+        .await
+        .map_err(|_| "snapshot schema initialization failed".to_string())?;
+    target.close().await;
+    // Foreign keys stay off on this connection only: rows arrive in the
+    // source's own (consistent) order, not in parent-before-child order.
+    let opts = SqliteConnectOptions::new()
+        .filename(source)
+        .create_if_missing(false)
+        .foreign_keys(false);
+    let mut conn = SqliteConnection::connect_with(&opts)
+        .await
+        .map_err(|_| "SQLite source unavailable")?;
+    let attached = destination.to_string_lossy().to_string();
+    let copy = async {
+        sqlx::query("ATTACH DATABASE ? AS snapshot")
+            .bind(&attached)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("BEGIN").execute(&mut conn).await.map_err(|e| e.to_string())?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .map_err(|e| e.to_string())?;
+        for table in tables.iter().filter(|table| table.as_str() != "request_bodies") {
+            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+            for statement in [
+                format!("DELETE FROM snapshot.{quoted}"),
+                format!("INSERT INTO snapshot.{quoted} SELECT * FROM main.{quoted}"),
+            ] {
+                sqlx::query(&statement)
+                    .execute(&mut conn)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        sqlx::query("COMMIT").execute(&mut conn).await.map_err(|e| e.to_string())?;
+        sqlx::query("DETACH DATABASE snapshot")
+            .execute(&mut conn)
+            .await
+            .map_err(|e| e.to_string())
+    }
+    .await;
+    if let Err(message) = copy {
+        eprintln!("SQLite snapshot without bodies failed: {message}");
         let _ = fs::remove_file(destination);
         return Err("consistent SQLite snapshot failed".into());
     }
@@ -1046,28 +1124,16 @@ async fn run_backup(
     if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
         let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
         let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
-        sqlite_snapshot(&crate::db_settings::sqlite_path(&url)?, &snapshot).await?;
+        sqlite_snapshot(
+            &crate::db_settings::sqlite_path(&url)?,
+            &snapshot,
+            include_bodies,
+        )
+        .await?;
     } else {
         // Server engines are read in one consistent snapshot and written to
         // a portable SQLite file, so every archive restores into any engine.
-        crate::restore::snapshot_from_store(&state.store, &snapshot).await?;
-    }
-    if !include_bodies {
-        let opts = SqliteConnectOptions::new().filename(&snapshot);
-        let mut conn = SqliteConnection::connect_with(&opts)
-            .await
-            .map_err(|_| "snapshot open failed")?;
-        sqlx::query("DELETE FROM request_bodies")
-            .execute(&mut conn)
-            .await
-            .map_err(|_| "snapshot body exclusion failed")?;
-        // DELETE only frees the pages: rebuilt, the file neither carries the
-        // bodies nor the space they took.
-        sqlx::query("VACUUM")
-            .execute(&mut conn)
-            .await
-            .map_err(|_| "snapshot body exclusion failed")?;
-        conn.close().await.map_err(|_| "snapshot close failed")?
+        crate::restore::snapshot_from_store(&state.store, &snapshot, include_bodies).await?;
     }
     let salt: [u8; SALT_LEN] = recovery[..SALT_LEN].try_into().unwrap();
     let key: [u8; KEY_LEN] = recovery[SALT_LEN..].try_into().unwrap();

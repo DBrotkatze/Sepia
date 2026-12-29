@@ -991,3 +991,115 @@ async fn anthropic_stop_sequence_and_refusal_streams_complete_successfully() {
         assert_eq!(requests[0].status, "success", "{stop_reason}");
     }
 }
+
+/// A non-streaming reply that carries reasoning but no text, tool call or
+/// other content fails over under `retry_empty_stream` (issue #31), exactly
+/// like a stream that ends before any usable output. Off, the reply is the
+/// client's, delivered as a success.
+#[tokio::test]
+async fn reasoning_only_reply_fails_over_under_retry_empty_stream() {
+    let reasoning = serve(Router::new().fallback(post(|| async {
+        axum::Json(json!({"id":"think-1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"thinking only"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":9,"total_tokens":13,"completion_tokens_details":{"reasoning_tokens":9}}}))
+    })))
+    .await;
+    let success = serve(Router::new().fallback(post(|| async {
+        axum::Json(json!({"id":"answer-1","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"fallback answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}))
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("reasoning-only.db"))
+        .await
+        .unwrap();
+    store
+        .set_setting("retry_empty_stream", &json!(true))
+        .await
+        .unwrap();
+    let first = provider(&store, "reasoning", ProviderProtocol::OpenAI, reasoning).await;
+    let second = provider(&store, "fallback", ProviderProtocol::OpenAI, success).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: first,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![
+                (first, "upstream-model".into()),
+                (second, "upstream-model".into()),
+            ],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    // A new first user message starts a new conversation, so the sticky
+    // strategy does not carry the previous request's candidate over.
+    let send = |message: &str| {
+        reqwest::Client::new()
+            .post(format!("http://{address}/v1/chat/completions"))
+            .bearer_auth(&key)
+            .json(&json!({"model":"chat","messages":[{"role":"user","content":message}]}))
+            .send()
+    };
+    let response = send("Hello").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "fallback answer");
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "success");
+    assert!(requests[0].errors.is_empty());
+    // The first candidate was tried on both of its legs: its Responses leg
+    // cannot decode the chat body, its Chat leg answers reasoning only.
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 3);
+    let reasoning: Vec<_> = attempts
+        .iter()
+        .filter(|attempt| {
+            attempt
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("only reasoning")
+        })
+        .collect();
+    assert_eq!(reasoning.len(), 1, "{attempts:?}");
+    assert_eq!(reasoning[0].status, "retry");
+    assert_eq!(reasoning[0].output_tokens, 9);
+    assert_eq!(attempts[2].status, "success");
+
+    // Off: the reasoning-only reply is delivered unchanged.
+    store
+        .set_setting("retry_empty_stream", &json!(false))
+        .await
+        .unwrap();
+    state.snapshots.refresh(&store).await.unwrap();
+    let response = send("Hello again").await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "");
+    assert_eq!(
+        body["choices"][0]["message"]["reasoning_content"],
+        "thinking only"
+    );
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "success");
+    assert_eq!(store.attempts(&requests[0].id).await.unwrap().len(), 1);
+}
