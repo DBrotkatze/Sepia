@@ -352,6 +352,66 @@ async fn permanent_provider_delete_cleans_configuration_and_preserves_history() 
     pool.close().await;
 }
 
+#[tokio::test]
+async fn provider_delete_preserves_ended_realtime_sessions_and_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("realtime.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    // Realtime requests can have session history without any attempts.
+    sqlx::raw_sql(
+        "INSERT INTO providers (id, name, protocol, endpoint) VALUES
+           (1, 'removed', 'openai', 'http://127.0.0.1:9'),
+           (2, 'kept', 'openai', 'http://127.0.0.1:10');
+         INSERT INTO requests (id, protocol, model, status, created_at) VALUES
+           ('r1', 'openai', 'm', 'success', '2026-12-09T00:00:00Z'),
+           ('r2', 'openai', 'm', 'success', '2026-12-09T00:00:00Z');
+         INSERT INTO realtime_sessions
+           (id, request_id, transport, protocol, model, provider_id, status, started_at, ended_at) VALUES
+           ('s1', 'r1', 'websocket', 'generic', 'm', 1, 'success', '2026-12-09T00:00:00Z', '2026-12-09T00:00:01Z'),
+           ('s2', 'r2', 'websocket', 'generic', 'm', 2, 'success', '2026-12-09T00:00:00Z', '2026-12-09T00:00:01Z');
+         INSERT INTO realtime_events (session_id, sequence, direction, frame_type, event_type, created_at) VALUES
+           ('s1', 1, 'client_to_upstream', 'text', 'response.create', '2026-12-09T00:00:00Z'),
+           ('s1', 2, 'upstream_to_client', 'text', 'response.done', '2026-12-09T00:00:01Z');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let state = AppState::for_testing(store.clone()).await;
+    assert!(store.begin_delete_provider(1).await.unwrap());
+    sepia_gateway::deletion::finish(&state, sepia_gateway::store::Deletion::Provider(1))
+        .await
+        .unwrap();
+
+    assert!(store.pending_deletions().await.unwrap().is_empty());
+    let providers: Vec<i64> = sqlx::query_scalar("SELECT id FROM providers")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(providers, [2]);
+    let sessions: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT id, provider_id FROM realtime_sessions
+         WHERE status = 'success' AND ended_at IS NOT NULL ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(sessions, [("s1".into(), None), ("s2".into(), Some(2))]);
+    let events: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT sequence, event_type FROM realtime_events WHERE session_id = 's1' ORDER BY sequence",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        [(1, "response.create".into()), (2, "response.done".into())]
+    );
+}
+
 /// A staged removal frees the channel's name and its channel group at once:
 /// the staged row is hidden from every list, so nothing the operator can see
 /// still holds them.

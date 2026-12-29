@@ -2190,12 +2190,17 @@ impl Store {
         }
         self.refresh_rollup_hours(&hours).await
     }
-    /// Removes a staged channel once nothing refers to it: its keys, models
-    /// and addresses cascade.
+    /// Detaches realtime sessions and removes the staged channel in one
+    /// transaction. Its keys, models and addresses cascade.
     pub async fn finish_delete_provider(&self, provider_id: i64) -> Result<bool, String> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE realtime_sessions SET provider_id = NULL WHERE provider_id = ?")
+            .bind(provider_id)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         let removed = sqlx::query("DELETE FROM providers WHERE id = ?")
