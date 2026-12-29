@@ -425,6 +425,75 @@ async fn deepseek_responses_reasoning_streams_as_chat_reasoning_without_duplicat
 }
 
 #[tokio::test]
+async fn anthropic_fake_stream_preserves_parallel_tool_calls_in_chat_sse() {
+    use axum::Json;
+    let upstream = serve(Router::new().route(
+        "/v1/messages",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["stream"], false);
+            Json(json!({
+                "id":"msg_1","model":"upstream-model","role":"assistant","type":"message",
+                "content":[
+                    {"type":"tool_use","id":"a","name":"first","input":{"x":1}},
+                    {"type":"text","text":"Also checking the second item."},
+                    {"type":"tool_use","id":"b","name":"second","input":{"x":2}}
+                ],
+                "stop_reason":"tool_use","usage":{"input_tokens":2,"output_tokens":1}
+            }))
+        }),
+    ))
+    .await;
+    let (store, key, _directory) =
+        store_with_route("fake-stream.db", ProviderProtocol::Anthropic, upstream).await;
+    store
+        .set_setting("anthropic_fake_stream", &json!(true))
+        .await
+        .unwrap();
+    let address = gateway(&store).await;
+    let body = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Check both"}]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let mut tool_indices = Vec::new();
+    let mut calls = Vec::new();
+    for tool in frames
+        .iter()
+        .filter_map(|frame| frame["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+    {
+        let function = &tool["function"];
+        tool_indices.push(tool["index"].as_u64().unwrap());
+        calls.push((
+            tool["id"].as_str().unwrap(),
+            function["name"].as_str().unwrap(),
+            serde_json::from_str::<Value>(function["arguments"].as_str().unwrap()).unwrap(),
+        ));
+    }
+    assert_eq!(tool_indices, [0, 1]);
+    assert_eq!(
+        calls,
+        [
+            ("a", "first", json!({"x":1})),
+            ("b", "second", json!({"x":2}))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn chat_request_retries_to_responses_on_responses_only_upstream() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) =

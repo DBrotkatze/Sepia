@@ -644,7 +644,10 @@ pub fn encode_response(response: &ChatResponse) -> Value {
     }
     json!({"id":response.id,"object":"chat.completion","created":0,"model":response.model,"choices":[{"index":0,"message":message,"finish_reason":openai_finish(response.finish_reason)}],"usage":{"prompt_tokens":response.input_tokens,"completion_tokens":response.output_tokens,"total_tokens":response.input_tokens.saturating_add(response.output_tokens)}})
 }
-pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
+pub fn encode_sse(
+    events: &[StreamEvent],
+    next_tool_index: &mut usize,
+) -> Vec<(Option<&'static str>, Value)> {
     events.iter().flat_map(|event| {
         let chunk = |delta, finish_reason| json!({"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]});
         match event {
@@ -652,7 +655,11 @@ pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> 
             StreamEvent::Delta(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
             StreamEvent::Content(block) => match block {
                 ContentBlock::Text(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
-                ContentBlock::ToolCall { id, name, arguments } => vec![(None, chunk(json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))],
+                ContentBlock::ToolCall { id, name, arguments } => {
+                    let index = *next_tool_index;
+                    *next_tool_index += 1;
+                    vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))]
+                }
                 ContentBlock::AnthropicThinking(_) => Vec::new(),
                 ContentBlock::OpenAIReasoning(text) => vec![(None, chunk(json!({"reasoning_content":text}), Value::Null))],
                 _ => vec![(None, chunk(json!({"content":[content_block_value(block)]}), Value::Null))],
