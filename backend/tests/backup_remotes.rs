@@ -135,6 +135,24 @@ async fn listed_backup(client: &reqwest::Client, base: &str, admin: &str, id: &s
         .unwrap_or(Value::Null)
 }
 
+/// Waits (at most 10 s) for the check of `id` to end and returns the `check`
+/// the listing carries for it; a check the listing shows running until the
+/// deadline fails the caller's assertion on its phase.
+async fn settled_check(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let check = listed_backup(client, base, admin, id).await["check"].clone();
+        if matches!(
+            check["phase"].as_str(),
+            Some("done") | Some("failed") | Some("cancelled")
+        ) || tokio::time::Instant::now() > deadline
+        {
+            return check;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Polls the listed record until `ready` holds on it (at most 10 s) and
 /// returns that record; the last one seen otherwise.
 async fn wait_for_backup(
@@ -479,14 +497,16 @@ async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
     // A backup that only exists on the destination is fetched back and
     // restore-checked from that copy.
     std::fs::remove_file(&archive).unwrap();
-    let checked = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
         .unwrap();
-    assert_eq!(checked.status(), 200);
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    assert_eq!(checked["phase"], "done", "{checked}");
     assert_eq!(std::fs::read(&archive).unwrap(), remote);
 }
 
@@ -707,14 +727,16 @@ async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
     // Only the second destination holds a copy.
     std::fs::remove_file(&archive).unwrap();
     std::fs::remove_file(&first_copy).unwrap();
-    let checked = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
         .unwrap();
-    assert_eq!(checked.status(), 200);
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    assert_eq!(checked["phase"], "done", "{checked}");
     assert_eq!(
         std::fs::read(&archive).unwrap(),
         std::fs::read(&second_copy).unwrap()
@@ -724,20 +746,22 @@ async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
     // failed transfer.
     std::fs::remove_file(&archive).unwrap();
     std::fs::remove_file(&second_copy).unwrap();
-    let checked = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
         .unwrap();
-    assert_eq!(checked.status(), 400);
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, &backup_id).await;
+    assert_eq!(checked["phase"], "failed", "{checked}");
     assert!(
-        checked
-            .text()
-            .await
-            .unwrap()
-            .contains("remote backup not found")
+        checked["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("remote backup not found"),
+        "{checked}"
     );
 }
 

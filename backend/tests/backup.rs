@@ -423,39 +423,48 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
         std::fs::read(&current_out).unwrap()
     );
 
-    let verified: Value = client
+    // The checks run as jobs: the request answers at once and the listing
+    // carries their outcome.
+    let started = client
         .post(format!("{base}/api/v1/backups/{id}/verify"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(verified["verified"], true);
+    assert_eq!(started.status(), 202);
+    let verified = settled_check(&client, &base, &admin, &id).await;
+    assert_eq!(verified["phase"], "done", "{verified}");
+    assert_eq!(verified["result"]["verified"], true);
 
-    let wrong = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{id}/verify"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": "another phrase"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong.status(), 400);
+    assert_eq!(started.status(), 202);
+    let wrong = settled_check(&client, &base, &admin, &id).await;
+    assert_eq!(wrong["phase"], "failed", "{wrong}");
+    assert!(
+        wrong["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{wrong}"
+    );
 
-    let checked: Value = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{id}/restore-check"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    assert_eq!(checked["key_compatible"], true);
-    assert_eq!(checked["restore_supported"], true);
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, &id).await;
+    assert_eq!(checked["phase"], "done", "{checked}");
+    assert_eq!(checked["kind"], "restore-check");
+    assert_eq!(checked["result"]["key_compatible"], true);
+    assert_eq!(checked["result"]["restore_supported"], true);
 
     // Only one verified backup exists: it is protected.
     let protected = client
@@ -626,6 +635,65 @@ async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Val
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+}
+
+/// Waits for the check of `id` to end and returns its final `check` value
+/// from the status listing; a check the listing never shows ending within
+/// ten seconds fails the test.
+async fn settled_check(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let check = listed_check(client, base, admin, id).await;
+        if matches!(
+            check["phase"].as_str(),
+            Some("done") | Some("failed") | Some("cancelled")
+        ) || tokio::time::Instant::now() > deadline
+        {
+            return check;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// The `check` the status listing carries for `id`, `null` when this process
+/// ran none.
+async fn listed_check(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    status["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .map(|record| record["check"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// The listing's record of `id`.
+async fn listed_record(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    status["backups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 /// A minimal S3-compatible endpoint that re-derives the SigV4 signature
@@ -836,14 +904,25 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
 
     // A backup that only exists remotely is fetched and verified from the remote copy.
     std::fs::remove_file(directory.path().join("backups").join(format!("{id}.sepia"))).unwrap();
-    let checked = client
+    let started = client
         .post(format!("{base}/api/v1/backups/{id}/restore-check"))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
         .unwrap();
-    assert_eq!(checked.status(), 200);
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, id).await;
+    assert_eq!(checked["phase"], "done", "{checked}");
+    assert_eq!(checked["result"]["verified"], true);
+    // The fetched copy stays available locally.
+    assert!(
+        directory
+            .path()
+            .join("backups")
+            .join(format!("{id}.sepia"))
+            .exists()
+    );
 
     // Editing the destination with a blank secret keeps the stored credential.
     let edited = client
@@ -877,6 +956,126 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
             .unwrap()
             .contains("backup-secret")
     );
+}
+
+#[tokio::test]
+async fn verify_runs_as_a_job_and_reports_progress() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    client
+        .post(format!("{base}/api/v1/backups/recovery"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    let created = create_backup(&client, &base, &admin).await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // Cancelling is only possible while a check runs.
+    let refused = client
+        .delete(format!("{base}/api/v1/backups/{id}/check"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("no backup check in progress")
+    );
+
+    // The listing's `verified` flag is what the check sets: start from a
+    // record nobody has verified.
+    let record_path = directory.path().join("backups").join(format!("{id}.json"));
+    let mut stored: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(stored["verified"], true);
+    stored["verified"] = Value::Bool(false);
+    std::fs::write(&record_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+
+    let started = tokio::time::Instant::now();
+    let answer = client
+        .post(format!("{base}/api/v1/backups/{id}/verify"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 202);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the verify request must answer without waiting for the archive"
+    );
+    let answer: Value = answer.json().await.unwrap();
+    let job = &answer["check"];
+    assert_eq!(job["kind"], "verify");
+    assert!(job["started_at"].as_str().is_some_and(|s| !s.is_empty()));
+
+    // The listing follows the job: the decrypt reports its progress against
+    // the archive's size, the checks after it only their phase.
+    let check = listed_check(&client, &base, &admin, &id).await;
+    assert!(
+        matches!(
+            check["phase"].as_str(),
+            Some("decrypting") | Some("checking") | Some("done")
+        ),
+        "an unexpected phase: {check}"
+    );
+    if check["phase"] == "decrypting" {
+        assert_eq!(check["bytes_total"], created["bytes"]);
+        assert!(check["bytes_done"].as_u64().unwrap() <= created["bytes"].as_u64().unwrap());
+        assert_eq!(check["result"], Value::Null);
+    }
+
+    let done = settled_check(&client, &base, &admin, &id).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    assert_eq!(done["kind"], "verify");
+    assert_eq!(done["result"]["verified"], true);
+    assert_eq!(done["result"]["id"], id.as_str());
+    assert_eq!(
+        done["error"],
+        Value::Null,
+        "a check that ended well has no error"
+    );
+    assert_eq!(
+        listed_record(&client, &base, &admin, &id).await["verified"],
+        true
+    );
+
+    // A check that fails keeps its reason for the console to show; the
+    // record is left as it was.
+    let answer = client
+        .post(format!("{base}/api/v1/backups/{id}/verify"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": "another phrase"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 202);
+    let failed = settled_check(&client, &base, &admin, &id).await;
+    assert_eq!(failed["phase"], "failed", "{failed}");
+    assert_eq!(failed["result"], Value::Null);
+    assert!(
+        failed["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{failed}"
+    );
+    assert_eq!(
+        listed_record(&client, &base, &admin, &id).await["verified"],
+        true
+    );
+
+    let refused = client
+        .delete(format!("{base}/api/v1/backups/{id}/check"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
 }
 
 #[tokio::test]

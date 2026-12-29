@@ -1034,9 +1034,13 @@ async fn backup_verify(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::verify_archive(&state.data_directory, &id, &input.recovery_password).await
-    {
-        Ok(record) => Json(record).into_response(),
+    match crate::backup::start_check(
+        &state,
+        &id,
+        crate::backup::CheckKind::Verify,
+        &input.recovery_password,
+    ) {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"check": job.snapshot()}))).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1143,7 +1147,7 @@ async fn start_restore(
     })?;
     let snapshot = backups.join(format!(".{backup_id}.restore.db"));
     let _ = std::fs::remove_file(&snapshot);
-    let metadata = crate::backup::decrypt_on_worker(&archive, &snapshot, recovery_password)
+    let metadata = crate::backup::decrypt_on_worker(&archive, &snapshot, recovery_password, None)
         .await
         .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
     // A rejected restore leaves no decrypted snapshot behind.
@@ -1358,6 +1362,11 @@ async fn backup_delete(
     if state.backup_jobs.is_running(&id) {
         return error(StatusCode::CONFLICT, "remote copy in progress");
     }
+    // A check is still reading the archive in this process; deleting it
+    // now would fail that check on a missing file.
+    if state.backup_jobs.running_check(&id).is_some() {
+        return error(StatusCode::CONFLICT, "check in progress");
+    }
     match crate::backup::delete(&state.data_directory, &id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
@@ -1414,9 +1423,33 @@ async fn backup_restore_check(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::restore_preflight(&state, &id, &input.recovery_password).await {
-        Ok(value) => Json(value).into_response(),
+    match crate::backup::start_check(
+        &state,
+        &id,
+        crate::backup::CheckKind::RestoreCheck,
+        &input.recovery_password,
+    ) {
+        Ok(job) => (StatusCode::ACCEPTED, Json(json!({"check": job.snapshot()}))).into_response(),
         Err(e) => error(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// Cancels the running check of one record: the decrypt stops between two
+/// chunks, nothing is left behind and the record stays as it was.
+async fn backup_check_cancel(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
+    match state.backup_jobs.running_check(&id) {
+        Some(job) => {
+            job.cancel();
+            (StatusCode::ACCEPTED, Json(json!({"check": job.snapshot()}))).into_response()
+        }
+        None => error(StatusCode::CONFLICT, "no backup check in progress"),
     }
 }
 
@@ -4442,6 +4475,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/backups/remotes/{id}/enabled", post(backup_remote_enabled))
         .route("/backups/{id}/verify", post(backup_verify))
         .route("/backups/{id}/restore-check", post(backup_restore_check))
+        .route(
+            "/backups/{id}/check",
+            axum::routing::delete(backup_check_cancel),
+        )
         .route("/backups/{id}/restore", post(backup_restore))
         .route("/backups/{id}/download", get(backup_download))
         .route("/backups/{id}", axum::routing::delete(backup_delete))

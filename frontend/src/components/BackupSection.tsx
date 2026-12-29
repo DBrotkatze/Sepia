@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
-import { api } from '../api'
+import { Check, CircleStop, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
+import { ApiError, api } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import {
+  activeChecks,
   backupActionPath,
   backupConfigRequest,
   backupDownloadPath,
   backupPath,
   backupRemotePath,
   canDeleteBackup,
+  checkActive,
+  checkPhaseKey,
   errorNotice,
+  finishedChecks,
   finishedUploads,
   formatBackupSize,
   parseBackupStatus,
@@ -32,6 +36,7 @@ import {
   type BackupScheduleDraft,
   type BackupStatus,
   type RemoteDraft,
+  type WatchedCheck,
 } from '../backup'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { Dropdown } from './Dropdown'
@@ -67,6 +72,9 @@ export function BackupSection() {
   // Backups created in this session whose remote copies were still running
   // when the create request answered; their outcome is reported once they end.
   const watchedUploads = useRef<string[]>([])
+  // Archive checks started in this session; the gateway runs them in the
+  // background and the status listing reports how each one ends.
+  const watchedChecks = useRef<WatchedCheck[]>([])
 
   // `keepDrafts` re-reads the list after an action without discarding edits the
   // operator typed into the schedule or destination forms.
@@ -76,6 +84,7 @@ export function BackupSection() {
       const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
       setStatus(next)
       watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
+      watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
       if (!keepDrafts) setDraft(scheduleDraft(next.config))
       setStatusError('')
     } catch (cause) {
@@ -90,12 +99,13 @@ export function BackupSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // While any record's copies are uploading the list is re-read every two
-  // seconds. The next read is scheduled only after the previous one has
-  // landed (each read replaces `status`), so reads never overlap and the
-  // polling stops by itself, and on unmount, when nothing is pending.
+  // While any record's copies are uploading, or a check is running, the list
+  // is re-read every two seconds. The next read is scheduled only after the
+  // previous one has landed (each read replaces `status`), so reads never
+  // overlap and the polling stops by itself, and on unmount, when nothing
+  // is pending.
   useEffect(() => {
-    if (!status || pendingBackups(status.backups).length === 0) return
+    if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0)) return
     const timer = window.setTimeout(() => void loadStatus(true), 2000)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -243,11 +253,52 @@ export function BackupSection() {
       await loadStatus(true)
     })
 
-  const checkRecord = (record: BackupRecord, action: 'verify' | 'restore-check') =>
-    run(`${action}:${record.id}`, async () => {
-      if (!verifyPhrase.trim()) return
-      await api(backupActionPath(record.id, action), { method: 'POST', body: JSON.stringify({ recovery_password: verifyPhrase }) })
-      setResults((previous) => ({ ...previous, [record.id]: action === 'verify' ? t('backupVerified') : t('backupRestoreChecked') }))
+  // Reports the watched checks that have ended, each with its outcome, and
+  // keeps only the ones the listing has not shown ending yet; the polling
+  // above reports how they end.
+  const settleChecks = (watched: WatchedCheck[], records: BackupRecord[]) => {
+    for (const { record, check } of finishedChecks(watched, records)) {
+      if (check.phase === 'done') setResults((previous) => ({ ...previous, [record.id]: check.kind === 'verify' ? t('backupVerified') : t('backupRestoreChecked') }))
+      else {
+        // The row's "intact" note of an earlier check no longer holds.
+        setResults((previous) => ({ ...previous, [record.id]: '' }))
+        notify(check.phase === 'failed' ? check.error : t('backupCheckCancelled'))
+      }
+    }
+    return watched.filter((watch) => {
+      const listed = records.find((record) => record.id === watch.id)?.check
+      // A record gone from the list cannot report anything any more; a check
+      // is kept until the listing shows THIS check (same start) ended.
+      return listed !== undefined && !(listed?.started_at === watch.started_at && !checkActive(listed))
+    })
+  }
+
+  // The request only starts (or joins) the check; the row shows the job's
+  // own phase and progress, and its outcome is reported by `settleChecks`.
+  const checkRecord = (record: BackupRecord, action: 'verify' | 'restore-check') => {
+    if (!verifyPhrase.trim()) return
+    void (async () => {
+      try {
+        const answer = await api<{ check?: { started_at?: string } }>(backupActionPath(record.id, action), { method: 'POST', body: JSON.stringify({ recovery_password: verifyPhrase }) })
+        if (answer.check?.started_at) watchedChecks.current = [...watchedChecks.current, { id: record.id, started_at: answer.check.started_at }]
+        // The outcome note of an earlier check no longer says anything about the one now running.
+        setResults((previous) => ({ ...previous, [record.id]: '' }))
+      } catch (cause) {
+        notify(errorText(cause))
+      }
+      await loadStatus(true)
+    })()
+  }
+
+  const cancelCheck = (record: BackupRecord) =>
+    run(`cancel:${record.id}`, async () => {
+      try {
+        await api(`${backupPath()}/${encodeURIComponent(record.id)}/check`, { method: 'DELETE' })
+      } catch (cause) {
+        // The check ended before the cancel reached the gateway: the listing
+        // reports that outcome.
+        if (!(cause instanceof ApiError && cause.status === 409)) throw cause
+      }
       await loadStatus(true)
     })
 
@@ -481,6 +532,10 @@ export function BackupSection() {
                     {status.backups.map((record) => {
                       // The archive is still being copied away by the gateway.
                       const uploading = record.remote === 'pending'
+                      // A verify or restore check is running on this archive;
+                      // its phase and decrypt progress come from the listing.
+                      const check = checkActive(record.check) ? record.check : null
+                      const percent = uploadProgress(record.check?.bytes_done ?? 0, record.check?.bytes_total ?? 0)
                       return (
                       <tr key={record.id}>
                         <td>
@@ -517,15 +572,33 @@ export function BackupSection() {
                               })
                             : record.error && <span className="database-error backup-id" title={record.error}>{record.error}</span>}
                           {results[record.id] && <span className="backup-result"><Check size={13} /> {results[record.id]}</span>}
+                          {check && (
+                            <span className="backup-upload" role="status">
+                              {check.phase === 'decrypting' && (
+                                <>
+                                  <span className="update-progress-track backup-upload-track">
+                                    <span className="update-progress-fill" style={{ width: `${percent}%` }} />
+                                  </span>
+                                  {t('backupCheckDecryptPercent', { percent })}
+                                </>
+                              )}
+                              <span className="backup-check-phase">{t(checkPhaseKey(check.phase))}</span>
+                            </span>
+                          )}
                         </td>
                         <td className="management-actions">
                           <div className="row-actions">
-                            <button type="button" className="icon-button" title={t('backupVerify')} disabled={locked || !verifyPhrase.trim()} onClick={() => void checkRecord(record, 'verify')}>
-                              {busy === `verify:${record.id}` ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />}
+                            <button type="button" className="icon-button" title={t('backupVerify')} disabled={locked || !!check || !verifyPhrase.trim()} onClick={() => void checkRecord(record, 'verify')}>
+                              {check ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />}
                             </button>
-                            <button type="button" className="icon-button" title={t('backupRestoreCheck')} disabled={locked || !verifyPhrase.trim()} onClick={() => void checkRecord(record, 'restore-check')}>
-                              {busy === `restore-check:${record.id}` ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}
+                            <button type="button" className="icon-button" title={t('backupRestoreCheck')} disabled={locked || !!check || !verifyPhrase.trim()} onClick={() => void checkRecord(record, 'restore-check')}>
+                              {check ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}
                             </button>
+                            {check && (
+                              <button type="button" className="icon-button" title={t('backupCheckCancel')} disabled={locked} onClick={() => void cancelCheck(record)}>
+                                <CircleStop size={15} />
+                              </button>
+                            )}
                             <a className="icon-button" title={t('backupDownload')} href={backupDownloadPath(record.id)} download={`${record.id}.sepia`} aria-label={t('backupDownload')}>
                               <Download size={15} />
                             </a>
@@ -535,8 +608,8 @@ export function BackupSection() {
                             <button
                               type="button"
                               className="icon-button danger-icon"
-                              title={uploading ? t('backupDeleteUploading') : canDeleteBackup(record, status.backups) ? t('backupDelete') : t('backupProtected')}
-                              disabled={locked || uploading || !canDeleteBackup(record, status.backups)}
+                              title={uploading ? t('backupDeleteUploading') : check ? t('backupDeleteChecking') : canDeleteBackup(record, status.backups) ? t('backupDelete') : t('backupProtected')}
+                              disabled={locked || uploading || !!check || !canDeleteBackup(record, status.backups)}
                               onClick={() => setPendingDelete(record)}
                             >
                               <Trash2 size={15} />

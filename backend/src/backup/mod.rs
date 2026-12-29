@@ -20,11 +20,11 @@ use sqlx::{
 };
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
 use tokio::task::JoinHandle;
@@ -149,20 +149,98 @@ impl Default for BackupRecord {
         }
     }
 }
-/// The remote uploads running in this process, one job per backup record.
+/// The remote uploads and the archive checks running in this process, at
+/// most one of each per backup record.
 ///
 /// The record on disk stays the source of truth for each destination's
-/// outcome; this only adds what a copy is doing right now, which is never
-/// persisted: the destination being uploaded to and the bytes of the archive
-/// read for it so far in the current attempt.
+/// outcome and for whether the archive verified; this only adds what this
+/// process is doing right now, which is never persisted.
 #[derive(Clone, Default)]
-pub struct BackupJobs(Arc<Mutex<Vec<BackupJob>>>);
+pub struct BackupJobs(Arc<Mutex<JobRegistry>>);
+
+#[derive(Default)]
+struct JobRegistry {
+    uploads: Vec<BackupJob>,
+    checks: Vec<Arc<CheckJob>>,
+}
 
 struct BackupJob {
     record: String,
     destination: String,
     sent: Arc<AtomicU64>,
 }
+
+/// The newest check (`verify` or `restore-check`) of one record run by this
+/// process, running or finished.
+pub struct CheckJob {
+    record: String,
+    kind: CheckKind,
+    started_at: String,
+    state: Mutex<CheckState>,
+    /// Set by the operator; the decrypt reads it between chunks.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Default for CheckPhase {
+    fn default() -> Self {
+        Self::Downloading
+    }
+}
+
+/// Which of the two archive checks a job runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    Verify,
+    RestoreCheck,
+}
+
+impl CheckKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Verify => "verify",
+            Self::RestoreCheck => "restore-check",
+        }
+    }
+}
+
+/// Where a check has got: fetching a remote-only archive, decrypting it,
+/// running the integrity and key checks, or ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckPhase {
+    Downloading,
+    Decrypting,
+    Checking,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl CheckPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Downloading => "downloading",
+            Self::Decrypting => "decrypting",
+            Self::Checking => "checking",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Default)]
+struct CheckState {
+    phase: CheckPhase,
+    /// Archive bytes decrypted so far, and the archive's size; both `0`
+    /// outside the decrypt.
+    bytes_done: u64,
+    bytes_total: u64,
+    outcome: Option<Result<serde_json::Value, String>>,
+}
+
+/// The sentence a cancelled check ends with, in the place a failure's reason
+/// would be.
+const CANCELLED: &str = "backup check cancelled";
 
 impl BackupJobs {
     /// Marks `destination` as the one being uploaded for `record` and returns
@@ -171,8 +249,8 @@ impl BackupJobs {
     fn begin(&self, record: &str, destination: &str) -> Arc<AtomicU64> {
         let sent = Arc::new(AtomicU64::new(0));
         let mut jobs = self.0.lock().unwrap();
-        jobs.retain(|job| job.record != record);
-        jobs.push(BackupJob {
+        jobs.uploads.retain(|job| job.record != record);
+        jobs.uploads.push(BackupJob {
             record: record.to_string(),
             destination: destination.to_string(),
             sent: sent.clone(),
@@ -182,7 +260,11 @@ impl BackupJobs {
 
     /// Forgets `record`'s job once its last destination has answered.
     fn finish(&self, record: &str) {
-        self.0.lock().unwrap().retain(|job| job.record != record);
+        self.0
+            .lock()
+            .unwrap()
+            .uploads
+            .retain(|job| job.record != record);
     }
 
     /// Whether `record`'s uploads are still running in this process.
@@ -190,6 +272,7 @@ impl BackupJobs {
         self.0
             .lock()
             .unwrap()
+            .uploads
             .iter()
             .any(|job| job.record == record)
     }
@@ -200,22 +283,132 @@ impl BackupJobs {
         self.0
             .lock()
             .unwrap()
+            .uploads
             .iter()
             .find(|job| job.record == record && job.destination == destination)
             .map(|job| job.sent.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
+
+    /// The check of `record` still running in this process.
+    pub fn running_check(&self, record: &str) -> Option<Arc<CheckJob>> {
+        self.check(record).filter(|job| job.is_running())
+    }
+
+    /// The newest check of `record` in this process, running or finished.
+    pub fn check(&self, record: &str) -> Option<Arc<CheckJob>> {
+        self.0
+            .lock()
+            .unwrap()
+            .checks
+            .iter()
+            .find(|job| job.record == record)
+            .cloned()
+    }
+
+    /// Tracks `job` as `record`'s newest check, replacing the one before.
+    fn track_check(&self, job: Arc<CheckJob>) -> Arc<CheckJob> {
+        let mut jobs = self.0.lock().unwrap();
+        jobs.checks.retain(|known| known.record != job.record);
+        jobs.checks.push(job.clone());
+        job
+    }
+}
+
+impl CheckJob {
+    /// A check whose archive is already at hand (`archive_bytes`) starts in
+    /// the decrypt with the archive's size known; one that must first be
+    /// fetched starts in the download.
+    fn new(record: &str, kind: CheckKind, archive_bytes: Option<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            record: record.to_string(),
+            kind,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            state: Mutex::new(CheckState {
+                phase: if archive_bytes.is_some() {
+                    CheckPhase::Decrypting
+                } else {
+                    CheckPhase::Downloading
+                },
+                bytes_total: archive_bytes.unwrap_or(0),
+                ..CheckState::default()
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    fn set_phase(&self, phase: CheckPhase) {
+        self.state.lock().unwrap().phase = phase;
+    }
+
+    /// Records the decrypt's total and the archive position reached so far.
+    fn decrypt_progress(&self, bytes_done: u64, bytes_total: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.phase = CheckPhase::Decrypting;
+        state.bytes_done = bytes_done;
+        state.bytes_total = bytes_total;
+    }
+
+    fn end(&self, phase: CheckPhase, outcome: Result<serde_json::Value, String>) {
+        let mut state = self.state.lock().unwrap();
+        state.phase = phase;
+        state.outcome = Some(outcome);
+    }
+
+    fn is_running(&self) -> bool {
+        self.state.lock().unwrap().outcome.is_none()
+    }
+
+    /// Stops the check at the next boundary: before an archive is fetched,
+    /// between two decrypted chunks, or before the result is recorded.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the operator asked for the check to stop.
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Ends a check the operator cancelled, leaving the record untouched.
+    fn end_cancelled(&self) {
+        self.end(CheckPhase::Cancelled, Err(CANCELLED.to_string()));
+    }
+
+    /// The job as the status listing and the check endpoints carry it.
+    pub fn snapshot(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        let (result, error) = match &state.outcome {
+            Some(Ok(value)) => (value.clone(), serde_json::Value::Null),
+            Some(Err(message)) => (
+                serde_json::Value::Null,
+                serde_json::Value::from(message.as_str()),
+            ),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        let decrypting = state.phase == CheckPhase::Decrypting;
+        serde_json::json!({
+            "started_at": self.started_at,
+            "kind": self.kind.as_str(),
+            "phase": state.phase.as_str(),
+            "bytes_done": if decrypting { state.bytes_done } else { 0 },
+            "bytes_total": if decrypting { state.bytes_total } else { 0 },
+            "result": result,
+            "error": error,
+        })
+    }
 }
 
 /// The records of `directory` as the status endpoint lists them, each
-/// remote entry carrying the live `sent_bytes` of its upload.
+/// remote entry carrying the live `sent_bytes` of its upload and the record
+/// the newest check this process ran for it.
 pub(crate) fn status_backups(directory: &Path, jobs: &BackupJobs) -> Vec<serde_json::Value> {
     overlay_progress(&list(directory), jobs)
 }
 
-/// Puts each record's live upload progress onto its remote entries. The
-/// persisted `RemoteResult` is unchanged; the console reads `sent_bytes` off
-/// the listing only.
+/// Puts each record's live upload progress onto its remote entries and its
+/// newest check beside it. The persisted `RemoteResult` and record are
+/// unchanged; the console reads both off the listing only.
 fn overlay_progress(records: &[BackupRecord], jobs: &BackupJobs) -> Vec<serde_json::Value> {
     records
         .iter()
@@ -226,6 +419,10 @@ fn overlay_progress(records: &[BackupRecord], jobs: &BackupJobs) -> Vec<serde_js
                 let sent = jobs.sent_bytes(&record.id, id);
                 entry["sent_bytes"] = serde_json::Value::from(sent);
             }
+            value["check"] = jobs
+                .check(&record.id)
+                .map(|job| job.snapshot())
+                .unwrap_or(serde_json::Value::Null);
             value
         })
         .collect()
@@ -336,15 +533,17 @@ pub(super) async fn blocking<T: Send + 'static>(
     }
 }
 
-/// Decrypts an archive on a blocking thread; see [`blocking`].
+/// Decrypts an archive on a blocking thread; see [`blocking`]. A check job
+/// (`job`) follows the decrypt's progress and can stop it between chunks.
 pub(crate) async fn decrypt_on_worker(
     archive: &Path,
     destination: &Path,
     recovery_password: &str,
+    job: Option<Arc<CheckJob>>,
 ) -> Result<ArchiveMetadata, String> {
     let (archive, destination) = (archive.to_path_buf(), destination.to_path_buf());
     let phrase = recovery_password.to_string();
-    blocking(move || decrypt_archive(&archive, &destination, &phrase)).await
+    blocking(move || decrypt_archive_watched(&archive, &destination, &phrase, job.as_deref())).await
 }
 
 /// SHA-256 of a whole file, for the signed payload hash of an upload.
@@ -545,7 +744,7 @@ fn encrypt_with_key(
         .map_err(|_| "backup final write failed")?;
     drop(output);
     let verify = staging.with_extension("verify");
-    let metadata = decrypt_inner(&staging, &verify, wrap_key)?;
+    let metadata = decrypt_inner(&staging, &verify, wrap_key, None)?;
     let _ = fs::remove_file(verify);
     if metadata.bytes != size
         || metadata.sha256 != hex::encode(hash)
@@ -562,6 +761,18 @@ pub fn decrypt_archive(
     destination: &Path,
     password: &str,
 ) -> Result<ArchiveMetadata, String> {
+    decrypt_archive_watched(archive, destination, password, None)
+}
+
+/// Decrypts an archive, reporting its progress to a check job and stopping
+/// with [`CANCELLED`] when the job was cancelled; see [`decrypt_archive`]
+/// for a decrypt nobody follows.
+fn decrypt_archive_watched(
+    archive: &Path,
+    destination: &Path,
+    password: &str,
+    job: Option<&CheckJob>,
+) -> Result<ArchiveMetadata, String> {
     let mut file = File::open(archive).map_err(|_| "backup archive unavailable")?;
     let mut magic = [0; 8];
     let mut salt = [0; SALT_LEN];
@@ -572,13 +783,24 @@ pub fn decrypt_archive(
         return Err("backup format unsupported".into());
     }
     let key = kdf(password, &salt)?;
-    decrypt_inner(archive, destination, &key)
+    decrypt_inner(archive, destination, &key, job)
 }
+
+/// Length of one chunk's framing ahead of its ciphertext: the chunk length,
+/// the sequence number and the nonce.
+const CHUNK_HEADER_LEN: u64 = 20;
+
 fn decrypt_inner(
     archive: &Path,
     destination: &Path,
     wrap_key: &[u8; KEY_LEN],
+    job: Option<&CheckJob>,
 ) -> Result<ArchiveMetadata, String> {
+    // Checked before anything is created, so a cancelled check leaves no
+    // staging file behind.
+    if job.is_some_and(CheckJob::is_cancelled) {
+        return Err(CANCELLED.into());
+    }
     if destination.exists() {
         return Err("restore destination already exists".into());
     }
@@ -615,6 +837,19 @@ fn decrypt_inner(
     if settings_length > SETTINGS_LIMIT + TAG_LEN {
         return Err("backup settings block invalid".into());
     }
+    // The archive position the chunk loop has read up to; a check reports it
+    // against the archive's size.
+    let (total, mut consumed) = match job {
+        Some(job) => {
+            let total = fs::metadata(archive)
+                .map_err(|_| "backup unavailable")?
+                .len();
+            let consumed = input.stream_position().unwrap_or(0);
+            job.decrypt_progress(consumed, total);
+            (Some(total), consumed)
+        }
+        None => (None, 0),
+    };
     let data_bytes = cipher(wrap_key)
         .decrypt(
             Nonce::from_slice(&data_nonce),
@@ -659,6 +894,12 @@ fn decrypt_inner(
     let mut size = 0u64;
     let mut expected = 0u32;
     loop {
+        if let Some(job) = job {
+            if job.is_cancelled() {
+                return Err(CANCELLED.into());
+            }
+            job.decrypt_progress(consumed, total.unwrap_or(0));
+        }
         let mut nbuf = [0; 4];
         let mut sbuf = [0; 4];
         let mut iv = [0; NONCE_LEN];
@@ -727,6 +968,7 @@ fn decrypt_inner(
             .map_err(|_| "restore staging write failed")?;
         digest.update(&plain);
         size += n as u64;
+        consumed += CHUNK_HEADER_LEN + n as u64 + TAG_LEN as u64;
         expected += 1
     }
     output
@@ -889,7 +1131,7 @@ pub async fn import_archive(
     fs::rename(upload, &archive).map_err(|_| "uploaded backup could not be stored")?;
     let check = dir.join(format!(".{id}.import-check.db"));
     let guard = Cleanup(Some(check.clone()));
-    let outcome = decrypt_on_worker(&archive, &check, recovery_password)
+    let outcome = decrypt_on_worker(&archive, &check, recovery_password, None)
         .await
         .map(|_| ());
     drop(guard);
@@ -1388,10 +1630,67 @@ async fn upload_remote_copies(
     jobs.finish(&record.id);
     record
 }
+/// Starts (or joins) the check of one record and returns at once: the archive
+/// is decrypted and inspected in the background and the console follows the
+/// job through the status listing. A check already running for the record is
+/// returned instead of a second one, whatever its kind or phrase.
+pub fn start_check(
+    state: &crate::server::AppState,
+    id: &str,
+    kind: CheckKind,
+    recovery_password: &str,
+) -> Result<Arc<CheckJob>, String> {
+    validate_id(id)?;
+    if let Some(job) = state.backup_jobs.running_check(id) {
+        return Ok(job);
+    }
+    let directory = &state.data_directory;
+    list(directory)
+        .into_iter()
+        .find(|record| record.id == id)
+        .ok_or("backup not found")?;
+    let archive = directory.join("backups").join(format!("{id}.sepia"));
+    let archive_bytes = fs::metadata(&archive).ok().map(|meta| meta.len());
+    let job = CheckJob::new(id, kind, archive_bytes);
+    state.backup_jobs.track_check(job.clone());
+    let (task_state, task_job) = (state.clone(), job.clone());
+    let (id, phrase) = (id.to_string(), recovery_password.to_string());
+    tokio::spawn(async move {
+        let outcome = match task_job.kind {
+            CheckKind::Verify => {
+                verify_archive_checked(&task_state.data_directory, &id, &phrase, Some(&task_job))
+                    .await
+                    .map(|record| serde_json::to_value(record).expect("a backup record serializes"))
+            }
+            CheckKind::RestoreCheck => {
+                restore_preflight_checked(&task_state, &id, &phrase, Some(&task_job)).await
+            }
+        };
+        match outcome {
+            Ok(value) => task_job.end(CheckPhase::Done, Ok(value)),
+            Err(message) if message == CANCELLED => task_job.end_cancelled(),
+            Err(message) => task_job.end(CheckPhase::Failed, Err(message)),
+        }
+    });
+    Ok(job)
+}
+
 pub async fn restore_preflight(
     state: &crate::server::AppState,
     id: &str,
     recovery_password: &str,
+) -> Result<serde_json::Value, String> {
+    restore_preflight_checked(state, id, recovery_password, None).await
+}
+
+/// Decrypts the archive of `id` and runs the checks a restore runs; see
+/// [`restore_preflight`]. A check job (`job`) is told how far the check has
+/// got and stops it when the operator cancels.
+async fn restore_preflight_checked(
+    state: &crate::server::AppState,
+    id: &str,
+    recovery_password: &str,
+    job: Option<&Arc<CheckJob>>,
 ) -> Result<serde_json::Value, String> {
     let directory = &state.data_directory;
     validate_id(id)?;
@@ -1400,11 +1699,22 @@ pub async fn restore_preflight(
         .find(|record| record.id == id)
         .ok_or("backup not found")?;
     let archive = download_remote(directory, &state.keys, id, &record).await?;
+    if let Some(job) = job {
+        // A fetch cannot be cut short; a cancel is honoured once it has left
+        // a local copy of the archive.
+        if job.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        job.set_phase(CheckPhase::Decrypting);
+    }
     let temp = directory
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, recovery_password).await?;
+    let metadata = decrypt_on_worker(&archive, &temp, recovery_password, job.cloned()).await?;
+    if let Some(job) = job {
+        job.set_phase(CheckPhase::Checking);
+    }
     let opts = SqliteConnectOptions::new()
         .filename(&temp)
         .read_only(true)
@@ -1445,6 +1755,11 @@ pub async fn restore_preflight(
         return Err(message);
     }
     drop(guard);
+    if let Some(job) = job
+        && job.is_cancelled()
+    {
+        return Err(CANCELLED.into());
+    }
     Ok(
         serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":true}),
     )
@@ -1554,6 +1869,18 @@ pub async fn verify_archive(
     id: &str,
     password: &str,
 ) -> Result<BackupRecord, String> {
+    verify_archive_checked(directory, id, password, None).await
+}
+
+/// Decrypts the archive of `id` and checks it; see [`verify_archive`]. A
+/// check job (`job`) is told how far the check has got and stops it when the
+/// operator cancels, before the record is touched.
+async fn verify_archive_checked(
+    directory: &Path,
+    id: &str,
+    password: &str,
+    job: Option<&Arc<CheckJob>>,
+) -> Result<BackupRecord, String> {
     validate_id(id)?;
     let mut record = list(directory)
         .into_iter()
@@ -1562,7 +1889,10 @@ pub async fn verify_archive(
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, password).await?;
+    let metadata = decrypt_on_worker(&archive, &temp, password, job.cloned()).await?;
+    if let Some(job) = job {
+        job.set_phase(CheckPhase::Checking);
+    }
     let opts = SqliteConnectOptions::new()
         .filename(&temp)
         .read_only(true)
@@ -1596,6 +1926,11 @@ pub async fn verify_archive(
         .await
         .map_err(|_| "backup verify close failed")?;
     drop(guard);
+    if let Some(job) = job
+        && job.is_cancelled()
+    {
+        return Err(CANCELLED.into());
+    }
     record.verified = true;
     record.error.clear();
     write_record(directory, &record)?;
@@ -1887,5 +2222,138 @@ mod tests {
         b.truncate(b.len() - 5);
         fs::write(&trunc, b).unwrap();
         assert!(decrypt_archive(&trunc, &d.path().join("trunc-out"), "recovery phrase").is_err());
+    }
+
+    #[test]
+    fn the_status_listing_carries_the_newest_check_of_a_record_only() {
+        let jobs = BackupJobs::default();
+        let checked = BackupRecord {
+            id: "20260101T000000Z-0123456789ab".into(),
+            ..BackupRecord::default()
+        };
+        let untouched = BackupRecord {
+            id: "20260102T000000Z-0123456789ab".into(),
+            ..BackupRecord::default()
+        };
+        let listing =
+            |jobs: &BackupJobs| overlay_progress(&[checked.clone(), untouched.clone()], jobs);
+        assert_eq!(
+            listing(&jobs)[0]["check"],
+            serde_json::Value::Null,
+            "this process ran no check for the record"
+        );
+
+        let job = jobs.track_check(CheckJob::new(&checked.id, CheckKind::Verify, Some(4000)));
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["kind"], "verify");
+        assert_eq!(check["phase"], "decrypting");
+        assert!(check["started_at"].as_str().is_some_and(|s| !s.is_empty()));
+        // The archive's size is known from the start; nothing is decrypted yet.
+        assert_eq!(check["bytes_done"], 0);
+        assert_eq!(check["bytes_total"], 4000);
+        assert_eq!(check["result"], serde_json::Value::Null);
+        assert_eq!(check["error"], serde_json::Value::Null);
+        assert_eq!(listing(&jobs)[1]["check"], serde_json::Value::Null);
+
+        job.decrypt_progress(1000, 4000);
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["phase"], "decrypting");
+        assert_eq!(check["bytes_done"], 1000);
+        assert_eq!(check["bytes_total"], 4000);
+        assert!(jobs.running_check(&checked.id).is_some());
+        assert!(jobs.running_check(&untouched.id).is_none());
+
+        job.set_phase(CheckPhase::Checking);
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["phase"], "checking");
+        assert_eq!(check["bytes_done"], 0, "only the decrypt counts bytes");
+        assert_eq!(check["bytes_total"], 0);
+
+        job.end(
+            CheckPhase::Done,
+            Ok(serde_json::json!({"id": checked.id, "verified": true})),
+        );
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["phase"], "done");
+        assert_eq!(check["result"]["verified"], true);
+        assert_eq!(check["error"], serde_json::Value::Null);
+        assert!(jobs.running_check(&checked.id).is_none());
+        // The ended job stays listed until a newer check replaces it.
+        assert_eq!(
+            jobs.check(&checked.id)
+                .map(|job| job.snapshot()["phase"].clone()),
+            Some("done".into())
+        );
+
+        let failed = jobs.track_check(CheckJob::new(&checked.id, CheckKind::RestoreCheck, None));
+        assert_eq!(listing(&jobs)[0]["check"]["phase"], "downloading");
+        assert_eq!(listing(&jobs)[0]["check"]["kind"], "restore-check");
+        failed.end(
+            CheckPhase::Failed,
+            Err("wrong recovery password or backup authentication failed".into()),
+        );
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["phase"], "failed");
+        assert_eq!(
+            check["error"],
+            "wrong recovery password or backup authentication failed"
+        );
+        assert_eq!(check["result"], serde_json::Value::Null);
+
+        let cancelled = jobs.track_check(CheckJob::new(&checked.id, CheckKind::Verify, Some(4000)));
+        cancelled.cancel();
+        cancelled.end_cancelled();
+        let check = &listing(&jobs)[0]["check"];
+        assert_eq!(check["phase"], "cancelled");
+        assert_eq!(check["error"], CANCELLED);
+        assert_eq!(check["result"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_decrypt_cancelled_before_it_starts_writes_nothing_and_an_uncancelled_one_reports_progress()
+    {
+        let d = tempfile::tempdir().unwrap();
+        let source = d.path().join("source");
+        let archive = d.path().join("backup");
+        fs::write(&source, vec![42; CHUNK_LEN + 17]).unwrap();
+        encrypt_archive(&source, &archive, "recovery phrase", &[9; KEY_LEN]).unwrap();
+
+        let jobs = BackupJobs::default();
+        let job = jobs.track_check(CheckJob::new(
+            "20260101T000000Z-0123456789ab",
+            CheckKind::Verify,
+            None,
+        ));
+        job.cancel();
+        let out = d.path().join("out");
+        assert_eq!(
+            decrypt_archive_watched(&archive, &out, "recovery phrase", Some(&job)).unwrap_err(),
+            CANCELLED
+        );
+        assert!(!out.exists());
+        let left: Vec<String> = fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".out"))
+            .collect();
+        assert!(left.is_empty(), "no staging file may be left: {left:?}");
+
+        // A check nobody cancelled follows the decrypt to the archive's end;
+        // the decrypt reports the size it was not told.
+        let job = jobs.track_check(CheckJob::new(
+            "20260101T000000Z-0123456789ab",
+            CheckKind::Verify,
+            None,
+        ));
+        let size = fs::metadata(&archive).unwrap().len();
+        let made = decrypt_archive_watched(&archive, &out, "recovery phrase", Some(&job)).unwrap();
+        assert_eq!(made.bytes, CHUNK_LEN as u64 + 17);
+        let check = job.snapshot();
+        assert_eq!(check["phase"], "decrypting");
+        assert_eq!(check["bytes_total"], size);
+        let done = check["bytes_done"].as_u64().unwrap();
+        assert!(done > 0 && done <= size, "{check}");
+        assert!(!job.is_cancelled());
     }
 }

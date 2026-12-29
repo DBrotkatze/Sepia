@@ -5,10 +5,15 @@ const { ApiError } = await import('./api.ts')
 const {
   backupConfigRequest,
   canDeleteBackup,
+  activeChecks,
+  checkActive,
+  checkPhaseKey,
   errorNotice,
+  finishedChecks,
   finishedUploads,
   formatBackupSize,
   parseBackupStatus,
+  parseBackupRecord,
   pendingBackups,
   recoveryPhraseIssue,
   uploadProgress,
@@ -144,6 +149,58 @@ test('status parsing tolerates missing fields and sorts newest first', () => {
   assert.deepEqual(parsed.remotes[1], { id: 'c3', name: 'Server', enabled: false, target: { kind: 'sftp', host: 'nas', port: 22, path: '/srv', auth: 'key', hostKey: fingerprint } })
   assert.deepEqual(parsed.remotes[2].target, { kind: 'local', directory: '/mnt/usb' })
   assert.deepEqual(parsed.remotes[3].target, { kind: 'webdav', url: 'https://cloud.example.com/dav' })
+})
+
+test('a record carries the gateway check as it ran, or none', () => {
+  const check = {
+    started_at: '2026-12-30T00:00:00+00:00',
+    kind: 'restore-check',
+    phase: 'decrypting',
+    bytes_done: 1000,
+    bytes_total: 4000,
+    result: null,
+    error: '',
+  }
+  const parsed = parseBackupRecord({ id: 'b1', check })
+  assert.deepEqual(parsed.check, check)
+  // A failed check keeps its reason and has no result.
+  const failed = parseBackupRecord({ id: 'b1', check: { ...check, phase: 'failed', error: 'wrong recovery password', result: 'not an object' } })
+  assert.equal(failed.check.error, 'wrong recovery password')
+  assert.equal(failed.check.result, null)
+  const done = parseBackupRecord({ id: 'b1', check: { ...check, phase: 'done', bytes_done: 0, bytes_total: 0, result: { verified: true } } })
+  assert.deepEqual(done.check.result, { verified: true })
+  // No check this process ran, or one without a start time, reads as none.
+  assert.equal(parseBackupRecord({ id: 'b1' }).check, null)
+  assert.equal(parseBackupRecord({ id: 'b1', check: { kind: 'verify', phase: 'done' } }).check, null)
+})
+
+test('a check is active until it ends, and only the one the console started is reported as finished', () => {
+  const running = (id, started_at, phase) => record({ id, check: { started_at, kind: 'verify', phase, bytes_done: 0, bytes_total: 0, result: null, error: '' } })
+  const b1 = running('b1', 't1', 'decrypting')
+  const b2 = running('b2', 't2', 'checking')
+  assert.equal(checkActive(b1.check), true)
+  assert.equal(checkActive(null), false)
+  for (const phase of ['downloading', 'decrypting', 'checking']) assert.equal(checkActive(running('b1', 't1', phase).check), true, phase)
+  for (const phase of ['done', 'failed', 'cancelled']) assert.equal(checkActive(running('b1', 't1', phase).check), false, phase)
+
+  const ended = record({ id: 'b1', check: { started_at: 't1', kind: 'verify', phase: 'done', bytes_done: 0, bytes_total: 0, result: { verified: true }, error: '' } })
+  const records = [ended, b2, record({ id: 'b3' })]
+  assert.deepEqual(activeChecks([b1, ...records]).map((item) => item.id), ['b1', 'b2'])
+  assert.deepEqual(activeChecks(records).map((item) => item.id), ['b2'])
+
+  const watched = [{ id: 'b1', started_at: 't1' }, { id: 'b2', started_at: 't2' }, { id: 'b3', started_at: 't3' }, { id: 'gone', started_at: 't4' }]
+  const finished = finishedChecks(watched, records)
+  // The record's check is the one started at t1; the t1 watch ended, the
+  // b2 watch is still running, b3 and the missing record have no check.
+  assert.deepEqual(finished.map(({ record, check }) => [record.id, check.phase, check.result]), [['b1', 'done', { verified: true }]])
+  // A record whose newest check is a later one than the watch never settles it.
+  assert.deepEqual(finishedChecks([{ id: 'b1', started_at: 't0' }], records), [])
+  // A cancelled check is a finished one.
+  const cancelled = [{ ...b1, check: { ...b1.check, phase: 'cancelled', error: 'backup check cancelled' } }]
+  assert.deepEqual(finishedChecks(watched, cancelled).map(({ check }) => [check.phase, check.error]), [['cancelled', 'backup check cancelled']])
+  assert.equal(checkPhaseKey('downloading'), 'backupCheckDownloading')
+  assert.equal(checkPhaseKey('decrypting'), 'backupCheckDecrypting')
+  assert.equal(checkPhaseKey('checking'), 'backupCheckChecking')
 })
 
 test('a destination draft starts empty for a new destination and prefills a saved one without its secrets', () => {

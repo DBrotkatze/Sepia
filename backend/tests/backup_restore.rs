@@ -416,18 +416,41 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
     // archive is intact, but it cannot be restored here.
     let base = serve(state.clone()).await;
     let admin = login(&base, "admin").await;
-    let checked = reqwest::Client::new()
+    let started = reqwest::Client::new()
         .post(format!("{base}/api/v1/backups/{}/restore-check", record.id))
         .header("cookie", &admin)
         .json(&json!({"recovery_password": RECOVERY_PHRASE}))
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        checked.status(),
-        400,
-        "an archive without an administrator is not restorable"
-    );
+    assert_eq!(started.status(), 202);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let checked = loop {
+        let status: Value = reqwest::Client::new()
+            .get(format!("{base}/api/v1/backups"))
+            .header("cookie", &admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let check = status["backups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == record.id)
+            .map(|entry| entry["check"].clone())
+            .unwrap_or(Value::Null);
+        if matches!(
+            check["phase"].as_str(),
+            Some("done") | Some("failed") | Some("cancelled")
+        ) || tokio::time::Instant::now() > deadline
+        {
+            break check;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
 
     // The endpoint's preflight refuses it before any row is touched.
     let staged = directory
@@ -437,6 +460,16 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
     backup::decrypt_archive(&archive, &staged, RECOVERY_PHRASE).unwrap();
     let refused = restore::validate_restore_target(&staged, &state.store).await;
     assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(
+        checked["phase"], "failed",
+        "an archive without an administrator is not restorable: {checked}"
+    );
+    assert_eq!(
+        checked["error"],
+        refused.clone().unwrap_err(),
+        "the check reports the restore's own refusal"
+    );
+    assert_eq!(checked["result"], Value::Null);
     assert_seeded(&state.store, &state.keys, "Original").await;
 }
 

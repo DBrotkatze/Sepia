@@ -41,7 +41,30 @@ export type BackupRecord = {
    *  backup ran, in the gateway's file order. */
   remotes: RemoteResult[]
   error: string
+  /** The newest archive check (verify or restore-check) the gateway process
+   *  ran for this record, running or ended; `null` when it ran none. */
+  check: BackupCheck | null
 }
+
+export type BackupCheck = {
+  started_at: string
+  kind: 'verify' | 'restore-check' | string
+  /** `downloading`, `decrypting` and `checking` while it runs; `done`,
+   *  `failed` or `cancelled` once it has ended. */
+  phase: 'downloading' | 'decrypting' | 'checking' | 'done' | 'failed' | 'cancelled' | string
+  /** Archive bytes decrypted so far and the archive's size; both `0`
+   *  outside `decrypting`. */
+  bytes_done: number
+  bytes_total: number
+  /** The updated record (`verify`) or the restore check's answer
+   *  (`restore-check`), once the check ended well. */
+  result: Record<string, unknown> | null
+  /** Why the check ended without a result, the gateway's sentence. */
+  error: string
+}
+
+/** A check the console started and has not yet seen end. */
+export type WatchedCheck = { id: string; started_at: string }
 
 export type BackupSchedule = { last_success_date: string; last_attempt_date: string; attempts: number; last_error: string }
 export type BackupRemoteKind = 's3' | 'webdav' | 'sftp' | 'local'
@@ -141,7 +164,27 @@ export function parseBackupRecord(raw: unknown): BackupRecord | null {
     remote: text(raw, 'remote') || 'not_configured',
     remotes: parseRemoteResults(fields(raw).remotes),
     error: text(raw, 'error'),
+    check: parseBackupCheck(fields(raw).check),
   }
+}
+
+function parseBackupCheck(raw: unknown): BackupCheck | null {
+  const started_at = text(raw, 'started_at')
+  if (!started_at) return null
+  return {
+    started_at,
+    kind: text(raw, 'kind'),
+    phase: text(raw, 'phase'),
+    bytes_done: record(raw, 'bytes_done', 0),
+    bytes_total: record(raw, 'bytes_total', 0),
+    result: objectField(raw, 'result'),
+    error: text(raw, 'error'),
+  }
+}
+
+function objectField(value: unknown, key: string): Record<string, unknown> | null {
+  const field = fields(value)[key]
+  return field !== null && typeof field === 'object' && !Array.isArray(field) ? (field as Record<string, unknown>) : null
 }
 
 function parseRemoteResults(raw: unknown): RemoteResult[] {
@@ -543,6 +586,44 @@ export function finishedUploads(watched: string[], records: BackupRecord[]): Bac
 export function uploadProgress(sent: number, bytes: number): number {
   if (!(bytes > 0) || !(sent > 0)) return 0
   return Math.min(100, Math.floor((sent / bytes) * 100))
+}
+
+/** Whether a record's check is still running. */
+export function checkActive(check: BackupCheck | null): check is BackupCheck {
+  return !!check && !['done', 'failed', 'cancelled'].includes(check.phase)
+}
+
+/** The records whose check is still running: their progress is what keeps
+ *  the status polling alive. */
+export function activeChecks(records: BackupRecord[]): BackupRecord[] {
+  return records.filter((record) => checkActive(record.check))
+}
+
+/** The console's wording for one phase of a check. */
+export function checkPhaseKey(phase: string): TranslationKey {
+  switch (phase) {
+    case 'decrypting': return 'backupCheckDecrypting'
+    case 'checking': return 'backupCheckChecking'
+    default: return 'backupCheckDownloading'
+  }
+}
+
+/** Among the checks the console started (`watched`), the ones the listing
+ *  shows as ended, with the check that ended. A check is recognised by the
+ *  `started_at` the gateway answered with, so an earlier check of the same
+ *  record, or a later one started elsewhere, is never taken for it. A
+ *  watched check whose record is gone from the listing is not reported. */
+export function finishedChecks(
+  watched: WatchedCheck[],
+  records: BackupRecord[],
+): { record: BackupRecord; check: BackupCheck }[] {
+  const ended: { record: BackupRecord; check: BackupCheck }[] = []
+  for (const { id, started_at } of watched) {
+    const record = records.find((item) => item.id === id)
+    const check = record?.check
+    if (check && check.started_at === started_at && !checkActive(check)) ended.push({ record, check })
+  }
+  return ended
 }
 
 export function canDeleteBackup(record: BackupRecord, records: BackupRecord[]): boolean {
