@@ -120,7 +120,11 @@ pub async fn discover_models(
                 else {
                     continue;
                 };
-                let name = name.strip_prefix("models/").unwrap_or(name).to_string();
+                let name = match protocol {
+                    Protocol::Gemini => name.strip_prefix("models/").unwrap_or(name),
+                    Protocol::OpenAI | Protocol::OpenAIResponses | Protocol::Anthropic => name,
+                }
+                .to_string();
                 if seen_models.insert(name.clone()) {
                     models.push(name);
                 }
@@ -173,4 +177,55 @@ pub async fn discover_models(
     }
     .await;
     (result, proxy_health)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ProviderProtocol;
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn only_gemini_strips_the_models_prefix() {
+        let catalog = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"models/alpha"},{"id":"alpha"}]})) }),
+            )
+            .route(
+                "/v1beta/models",
+                get(|| async { Json(json!({"models":[{"name":"models/gemini-one"}]})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, catalog).into_future());
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut provider = Provider {
+            id: 1,
+            name: "test".into(),
+            protocol: ProviderProtocol::Gemini,
+            endpoint: format!("http://{address}"),
+            models: vec![],
+            key_count: 1,
+            group_id: "official".into(),
+            enabled: true,
+            plugin_id: None,
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        };
+        let (result, _) = discover_models(&client, &provider, "secret").await;
+        assert_eq!(result.unwrap(), ["gemini-one"]);
+
+        for protocol in [
+            ProviderProtocol::OpenAI,
+            ProviderProtocol::OpenAIResponses,
+            ProviderProtocol::Anthropic,
+        ] {
+            provider.protocol = protocol;
+            let (result, _) = discover_models(&client, &provider, "secret").await;
+            assert_eq!(result.unwrap(), ["models/alpha", "alpha"], "{protocol:?}");
+        }
+    }
 }
