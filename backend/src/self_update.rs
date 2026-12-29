@@ -26,9 +26,12 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// The child waits for the parent to exit before binding the listen port, so
 /// the handoff cannot lose a bind race against the process it replaces.
 pub const HANDOFF_PARENT_PID_ENV: &str = "SEPIA_HANDOFF_PARENT_PID";
-/// Longest silence allowed inside the archive transfer. A stalled route
-/// fails the attempt instead of holding the update open indefinitely.
-const DOWNLOAD_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum wait for the archive response headers or the next body chunk.
+const DOWNLOAD_IDLE: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(250)
+} else {
+    std::time::Duration::from_secs(30)
+};
 /// Archive transfers per update: dropped and stalled connections are common
 /// on slow routes, and none of them is a verdict on the release itself.
 const DOWNLOAD_ATTEMPTS: usize = 3;
@@ -721,7 +724,14 @@ async fn download_archive(
     destination: &Path,
     progress: &(dyn Fn(u64, Option<u64>) + Sync),
 ) -> (Result<String, DownloadFailure>, Option<bool>) {
-    let sent = client.get(url).send().await;
+    let Ok(sent) = tokio::time::timeout(DOWNLOAD_IDLE, client.get(url).send()).await else {
+        return (
+            Err(DownloadFailure::retryable(format!(
+                "update download stalled: no response headers for {DOWNLOAD_IDLE:?}"
+            ))),
+            None,
+        );
+    };
     let proxy_health = match &sent {
         Ok(response) => Some(response.status().as_u16() != 407),
         Err(error) => error.is_connect().then_some(false),
@@ -1245,6 +1255,67 @@ mod tests {
         )
         .await;
         (result, reported.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn stalled_archive_headers_retry_then_release_the_maintenance_operation() {
+        use axum::{Router, routing::get};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("update.db"))
+            .await
+            .unwrap();
+        let mut state = AppState::for_testing(store).await;
+        state.data_directory = directory.path().to_owned();
+        let maintenance = state.maintenance().clone();
+        let (attempts, locked) = std::sync::mpsc::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/checksum", get(|| async { "0".repeat(64) }))
+            .route(
+                "/archive",
+                get(move || {
+                    attempts.send(maintenance.try_operation().is_err()).unwrap();
+                    // Accept the request but never send response headers.
+                    std::future::pending::<()>()
+                }),
+            );
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let name = format!("sepia-1.2.3-{}.tar.gz", platform_artifact().unwrap());
+        let release = parse_release(&json!({
+            "tag_name": "v1.2.3",
+            "assets": [
+                {"name": name, "browser_download_url": format!("{base}/archive")},
+                {"name": format!("{name}.sha256"), "browser_download_url": format!("{base}/checksum")}
+            ]
+        }))
+        .unwrap();
+        let client = crate::proxy::Selection::direct(github_client().unwrap());
+        let operation = state.maintenance().try_operation().unwrap();
+        assert!(state.self_update.begin(&release.version.to_string()));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            install_update(state.clone(), client, release, operation),
+        )
+        .await
+        .expect("stalled response headers must exhaust the download retries");
+        server.abort();
+
+        assert_eq!(
+            locked.try_iter().collect::<Vec<_>>(),
+            vec![true; DOWNLOAD_ATTEMPTS]
+        );
+        let job = state.self_update.snapshot();
+        assert_eq!(job.phase, UpdatePhase::Failed);
+        assert_eq!(job.downloaded_bytes, 0);
+        let error = job.error.unwrap();
+        assert!(
+            error.contains("stalled") && error.contains("response headers"),
+            "{error}"
+        );
+        assert!(state.maintenance().try_operation().is_ok());
+        assert!(read_marker(directory.path()).is_none());
     }
 
     // A silent source must fail the transfer: the old loop awaited the next
