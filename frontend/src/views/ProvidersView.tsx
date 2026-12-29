@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
-import { api, providerInput, providerMonitorInput, type ProviderKeyDraft } from '../api'
+import { api, providerInput, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { ChannelGroupsDialog } from '../components/ChannelGroupsDialog'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
@@ -56,19 +56,12 @@ export function ProvidersView() {
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     const existing = providers.some((item) => item.id === provider.id)
     const input = providerInput(provider, keys, existing ? removedKeyIds : undefined)
-    const result = await run(() =>
+    await run(() =>
       api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
         method: existing ? 'PUT' : 'POST',
         body: JSON.stringify(input),
       }), ['providers', 'routes'],
     )
-    const monitorId = existing ? provider.id : (result as { id?: number }).id
-    if (monitorId) {
-      await run(() => api(`/api/v1/providers/${monitorId}/monitor`, {
-        method: 'PUT',
-        body: JSON.stringify(providerMonitorInput(provider)),
-      }), ['providers', 'routes'])
-    }
     setDialogOpen(false)
     setEditing(null)
     notify(

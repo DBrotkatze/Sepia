@@ -1422,9 +1422,35 @@ impl Store {
         if exists.is_none() {
             return Err("provider not found".into());
         }
+        Self::upsert_provider_monitor_tx(
+            &mut tx,
+            provider_id,
+            enabled,
+            interval_seconds,
+            timeout_seconds,
+            failure_threshold,
+            recovery_threshold,
+        )
+        .await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        self.provider_monitor(provider_id).await
+    }
+    /// Upserts one provider's monitor row inside the caller's transaction. A
+    /// monitor switched on or off, or a row that did not exist, restarts from
+    /// `unknown` with cleared counters; an unchanged `enabled` keeps the check
+    /// history so changing the interval does not hide a known outage.
+    async fn upsert_provider_monitor_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        enabled: bool,
+        interval_seconds: i64,
+        timeout_seconds: i64,
+        failure_threshold: i64,
+        recovery_threshold: i64,
+    ) -> Result<(), String> {
         let old = sqlx::query("SELECT enabled, status, consecutive_failures, consecutive_successes, last_checked_at, last_success_at, last_error, last_latency_ms FROM provider_monitor WHERE provider_id = ?")
             .bind(provider_id)
-            .fetch_optional(&mut tx)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
         let reset = !enabled
@@ -1468,11 +1494,51 @@ impl Store {
             .bind(success_at)
             .bind(error)
             .bind(latency)
-            .execute(&mut tx)
+            .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
-        self.provider_monitor(provider_id).await
+        Ok(())
+    }
+    /// Writes a provider save's monitor toggle without touching its policy: a
+    /// stored row keeps its interval, timeout and thresholds, and a missing
+    /// row is created with the defaults `provider_monitor` reports, so the
+    /// result matches `update_provider_monitor` with every option omitted.
+    async fn set_provider_monitor_enabled_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        provider_id: i64,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let stored = sqlx::query("SELECT interval_seconds, timeout_seconds, failure_threshold, recovery_threshold FROM provider_monitor WHERE provider_id = ?")
+            .bind(provider_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        let defaults = Self::default_provider_monitor(provider_id);
+        let (interval_seconds, timeout_seconds, failure_threshold, recovery_threshold) =
+            match stored {
+                Some(row) => (
+                    row.get("interval_seconds"),
+                    row.get("timeout_seconds"),
+                    row.get("failure_threshold"),
+                    row.get("recovery_threshold"),
+                ),
+                None => (
+                    defaults.interval_seconds,
+                    defaults.timeout_seconds,
+                    defaults.failure_threshold,
+                    defaults.recovery_threshold,
+                ),
+            };
+        Self::upsert_provider_monitor_tx(
+            tx,
+            provider_id,
+            enabled,
+            interval_seconds,
+            timeout_seconds,
+            failure_threshold,
+            recovery_threshold,
+        )
+        .await
     }
     pub async fn record_provider_monitor_check(
         &self,
@@ -1709,8 +1775,9 @@ impl Store {
             .collect())
     }
 
-    /// Metadata, address reconciliation and key changes form one save. A
-    /// rejected save must never change the address or remove stored secrets.
+    /// Metadata, address reconciliation, key changes and the health monitor
+    /// toggle form one save. A rejected save must never change the address,
+    /// remove stored secrets or move the monitor row.
     #[allow(clippy::too_many_arguments)]
     pub async fn save_provider_configuration(
         &self,
@@ -1720,6 +1787,7 @@ impl Store {
         key_updates: &[(i64, Option<Vec<String>>)],
         replacements: &[ProviderKeyReplacement],
         removed_key_ids: &[i64],
+        monitor_enabled: Option<bool>,
         key_store: &KeyStore,
     ) -> Result<(), String> {
         let id = input.id;
@@ -1857,6 +1925,9 @@ impl Store {
                 .execute(&mut tx)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(enabled) = monitor_enabled {
+            Self::set_provider_monitor_enabled_tx(&mut tx, id, enabled).await?;
         }
         tx.commit().await.map_err(|e| e.to_string())
     }

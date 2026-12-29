@@ -1108,6 +1108,7 @@ async fn provider_backed_service_pairs_first_address_with_its_own_key() {
             &[],
             &[],
             &[],
+            None,
             &keys,
         )
         .await

@@ -1104,6 +1104,119 @@ async fn provider_model_removal_prunes_route_candidates_and_empty_routes() {
 }
 
 #[tokio::test]
+async fn provider_save_carries_the_monitor_toggle_and_omission_preserves_it() {
+    // Issue #62: the console used to follow every provider save with a second
+    // monitor PUT, rebuilding the runtime twice. The toggle now rides on the
+    // save itself; a save that omits it must leave the monitor row alone.
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("provider-monitor-save.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("http://{address}{path}");
+    client
+        .post(url("/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"admin","password":"correct horse","token":"test"}))
+        .send()
+        .await
+        .unwrap();
+    let login = client
+        .post(url("/api/v1/auth/login"))
+        .json(&json!({"username":"admin","password":"correct horse"}))
+        .send()
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    // Created the way callers that predate the field do: no monitor toggle.
+    let created = client
+        .post(url("/api/v1/providers"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"Monitored","protocol":"openai","endpoint":"http://127.0.0.1:9/v1","models":["m"],"secret":"upstream-secret","group_id":"official","enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 200, "{}", created.text().await.unwrap());
+    let provider_id: i64 = store.providers().await.unwrap()[0].id;
+    let monitor_enabled = || async {
+        let providers: Value = client
+            .get(url("/api/v1/providers"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        providers
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == provider_id)
+            .unwrap()["monitor"]["enabled"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!monitor_enabled().await, "monitor starts off");
+    async fn save(
+        client: &reqwest::Client,
+        cookie: &str,
+        url: String,
+        name: &str,
+        monitor: Option<bool>,
+    ) -> reqwest::Response {
+        let mut body = json!({"name":name,"protocol":"openai","endpoint":"http://127.0.0.1:9/v1","models":["m"],"secret":"","group_id":"official","enabled":true});
+        if let Some(enabled) = monitor {
+            body["monitor"] = json!(enabled);
+        }
+        client
+            .put(url)
+            .header("cookie", cookie)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+    }
+    let save_url = || url(&format!("/api/v1/providers/{provider_id}"));
+    let enabled = save(&client, &cookie, save_url(), "Monitored", Some(true)).await;
+    assert_eq!(enabled.status(), 200, "{}", enabled.text().await.unwrap());
+    assert!(monitor_enabled().await, "the save turned the monitor on");
+    // Omitted toggle: the provider changes, the monitor row does not.
+    let omitted = save(&client, &cookie, save_url(), "Renamed", None).await;
+    assert_eq!(omitted.status(), 200, "{}", omitted.text().await.unwrap());
+    assert!(
+        monitor_enabled().await,
+        "an omitted toggle keeps the monitor on"
+    );
+    assert_eq!(
+        store.providers().await.unwrap()[0].name,
+        "Renamed",
+        "the omission still saved the provider"
+    );
+    let disabled = save(&client, &cookie, save_url(), "Monitored", Some(false)).await;
+    assert_eq!(disabled.status(), 200, "{}", disabled.text().await.unwrap());
+    assert!(!monitor_enabled().await, "the save turned the monitor off");
+}
+
+#[tokio::test]
 async fn client_key_update_edits_metadata_and_preserves_secret() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("key-edit.db"))

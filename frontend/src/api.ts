@@ -186,9 +186,6 @@ export function mapProvider(provider: ApiProvider): Provider {
   const monitor = provider.monitor
   return { id: provider.id, name: provider.name, short: provider.name.charAt(0).toUpperCase(), type: provider.protocol, models: provider.models.length, latency: 0, success: '—', requests: '0', attempts: '0', color: color[provider.id % color.length], enabled: provider.enabled, endpoint: provider.endpoint, autoSyncModels: provider.auto_sync_models ?? false, modelSyncLastAttemptAt: provider.model_sync_last_attempt_at ?? null, modelSyncLastError: provider.model_sync_last_error ?? '', modelSyncStatus: modelSyncStatusOf(provider.model_sync_status), pluginId: provider.plugin_id ?? undefined, proxyPoolId: provider.proxy_pool_id ?? null, mode: provider.mode === 'unified' ? 'unified' : 'single', endpoints: (provider.endpoints || []).map((entry) => ({ id: entry.id, endpoint: entry.endpoint, keys: (entry.keys || []).map((key) => ({ id: key.id, models: key.models, endpointId: entry.id })) })), group: provider.group_id, modelsList: provider.models, keyCount: provider.key_count, keyScopes: provider.keys?.map((key) => ({ id: key.id, models: key.models, endpointId: key.endpoint_id ?? undefined })), headers: provider.headers || [], paramReplace: provider.param_replace || [], promptReplace: provider.prompt_replace || [], paramDefaults: provider.param_defaults || [], monitor: monitor ? { providerId: monitor.provider_id, enabled: monitor.enabled, intervalSeconds: monitor.interval_seconds, timeoutSeconds: monitor.timeout_seconds, failureThreshold: monitor.failure_threshold, recoveryThreshold: monitor.recovery_threshold, status: monitor.status, consecutiveFailures: monitor.consecutive_failures, consecutiveSuccesses: monitor.consecutive_successes, lastCheckedAt: monitor.last_checked_at, lastSuccessAt: monitor.last_success_at, lastError: monitor.last_error, lastLatencyMs: monitor.last_latency_ms } : undefined }
 }
-export function providerMonitorInput(provider: Provider) {
-  return { enabled: provider.monitor?.enabled ?? false }
-}
 export function mapRoute(route: ApiRoute, providers: Provider[]): RouteRule {
   const candidates = route.candidates.map(([provider, model], index) => ({
     id: `${route.id}-${index}`,
@@ -287,6 +284,10 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
     enabled: provider.enabled,
     mode: provider.mode,
     proxy_pool_id: provider.proxyPoolId ?? null,
+    // The health monitor toggle rides on the same write, so one save is one
+    // request and one runtime refresh; the gateway keeps the stored monitor
+    // policy (interval, timeouts, thresholds) and only moves `enabled`.
+    monitor: provider.monitor?.enabled ?? false,
     ...(provider.pluginId !== undefined ? { plugin_id: provider.pluginId } : {}),
     ...rewriteWire(provider),
     ...(removedKeyIds !== undefined || replacements.length

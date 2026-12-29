@@ -218,6 +218,11 @@ pub struct ProviderInput {
     prompt_replace: Vec<crate::rewrite::PromptReplaceRule>,
     #[serde(default)]
     param_defaults: Vec<crate::rewrite::ParamDefaultRule>,
+    /// Health monitor toggle, folded into the save so one user action is one
+    /// write and one runtime refresh. Omitted leaves the stored monitor row
+    /// untouched, so callers that predate it never move the monitor.
+    #[serde(default)]
+    monitor: Option<bool>,
 }
 #[derive(Deserialize)]
 pub struct ProviderPreviewInput {
@@ -2035,6 +2040,7 @@ async fn create_provider(
         param_replace,
         prompt_replace,
         param_defaults,
+        monitor,
     } = input;
     let plugin_id = plugin_id.flatten();
     if !key_updates.is_empty() || !removed_key_ids.is_empty() || !key_replacements.is_empty() {
@@ -2248,6 +2254,11 @@ async fn create_provider(
         .await
     {
         Ok((provider_id, key_count)) => {
+            if let Some(enabled) = monitor
+                && let Err(message) = create_provider_monitor(&state, provider_id, enabled).await
+            {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+            }
             if let Some(response) =
                 refresh_runtime_after_write(&state, &["providers", "routes"]).await
             {
@@ -2281,6 +2292,29 @@ async fn routes(
     }
 }
 
+/// A created provider has no monitor row yet: the save's toggle is applied
+/// with the policy defaults, the same row `set_provider_monitor` writes when
+/// every option is omitted. The update path folds this into
+/// `save_provider_configuration` instead.
+async fn create_provider_monitor(
+    state: &AppState,
+    provider_id: i64,
+    enabled: bool,
+) -> Result<(), String> {
+    let current = state.store.provider_monitor(provider_id).await?;
+    state
+        .store
+        .update_provider_monitor(
+            provider_id,
+            enabled,
+            current.interval_seconds,
+            current.timeout_seconds,
+            current.failure_threshold,
+            current.recovery_threshold,
+        )
+        .await
+        .map(|_| ())
+}
 async fn refresh_runtime_after_write(
     state: &AppState,
     domains: &[&'static str],
@@ -2505,6 +2539,7 @@ async fn update_provider(
             &key_updates,
             &input.key_replacements,
             &input.removed_key_ids,
+            input.monitor,
             &state.keys,
         )
         .await
