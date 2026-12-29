@@ -81,7 +81,7 @@ test('resumedUpdatePhase keeps following a job the page found already running', 
 
 // Drives followUpdate over scripted ticks: each entry is one read of the
 // gateway. `null` means the status request failed (gateway unreachable).
-function ticks(entries) {
+function ticks(entries, initialStatus) {
   let clock = 0
   let calls = 0
   const seen = []
@@ -90,6 +90,7 @@ function ticks(entries) {
     calls += 1
     return entry
   }, {
+    initialStatus,
     sleep: async (ms) => { clock += ms },
     now: () => clock,
     intervalMs: 1000,
@@ -132,6 +133,52 @@ test('followUpdate gives up only when the restart or an unreachable gateway exce
   const run = ticks([{ status: null, version: '' }])
   assert.deepEqual(await run.result, { kind: 'timeout' })
   assert.ok(run.clock() >= 5000)
+})
+
+const idle = { status: status({ phase: 'idle', version: null }), version: '0.1.0' }
+// Bound the tests even if the restart deadline is lost.
+const updated = { status: null, version: '0.2.0' }
+
+for (const [scenario, next] of [
+  ['the old version returns idle', idle],
+  ['only the status request fails', { status: null, version: '0.1.0' }],
+  ['only the version request fails', { status: idle.status, version: '' }],
+]) {
+  test(`followUpdate keeps the restart deadline when ${scenario}`, async () => {
+    const run = ticks([
+      { status: status({ phase: 'restarting' }), version: '0.1.0' },
+      next, idle, idle, idle, idle, updated,
+    ])
+    assert.deepEqual(await run.result, { kind: 'timeout' })
+    assert.equal(run.clock(), 6000)
+  })
+}
+
+test('followUpdate starts the deadline before the first poll when the page resumes during restart', async () => {
+  const run = ticks([idle, idle, idle, idle, idle, updated], status({ phase: 'restarting' }))
+  assert.deepEqual(await run.result, { kind: 'timeout' })
+  assert.equal(run.clock(), 5000)
+})
+
+for (const phase of ['downloading', 'verifying']) {
+  test(`followUpdate clears the restart deadline when the job returns to ${phase}`, async () => {
+    const run = ticks([
+      { status: status({ phase: 'restarting' }), version: '0.1.0' },
+      { status: status({ phase }), version: '0.1.0' },
+      { status: null, version: '' },
+      idle, idle, idle, idle, idle, updated,
+    ])
+    assert.deepEqual(await run.result, { kind: 'restarted' })
+  })
+}
+
+test('followUpdate clears a transient outage deadline when idle before any restart', async () => {
+  const run = ticks([
+    { status: null, version: '' },
+    idle, idle, idle, idle, idle,
+    { status: null, version: '0.2.0' },
+  ])
+  assert.deepEqual(await run.result, { kind: 'restarted' })
 })
 
 test('followUpdate tolerates reads that fail while the gateway restarts', async () => {
