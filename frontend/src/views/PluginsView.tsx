@@ -12,6 +12,7 @@ import {
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { api } from '../api'
+import { pluginConfigRequest } from '../plugin-config'
 import { pluginRpcPath } from '../plugin-rpc'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
 
@@ -74,36 +75,18 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
   const [saving, setSaving] = useState(false)
 
   const save = async () => {
-    const config: Record<string, unknown> = {}
-    for (const [key, property] of Object.entries(properties)) {
-      const raw = (draft[key] || '').trim()
-      if (!raw) continue
-      if (property.type === 'number' || property.type === 'integer') {
-        const parsed = Number(raw)
-        if (!Number.isFinite(parsed)) {
-          notify(t('pluginConfigInvalid'))
-          return
-        }
-        config[key] = property.type === 'integer' ? Math.round(parsed) : parsed
-      } else if (property.type === 'boolean') {
-        config[key] = raw === 'true'
-      } else if (property.type === 'array' || property.type === 'object') {
-        try {
-          config[key] = JSON.parse(raw)
-        } catch {
-          notify(t('pluginConfigInvalid'))
-          return
-        }
-      } else {
-        config[key] = raw
-      }
+    const outcome = pluginConfigRequest(plugin.config, properties, draft)
+    if (!outcome) return
+    if ('issue' in outcome) {
+      notify(t(outcome.issue))
+      return
     }
     setSaving(true)
     try {
       await run(() =>
         api(`/api/v1/plugins/${plugin.id}/config`, {
           method: 'PUT',
-          body: JSON.stringify(config),
+          body: JSON.stringify(outcome.request),
         }), ['plugins'],
       )
       notify(t('pluginConfigSaved'))
@@ -134,7 +117,7 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
           hint={properties[key].description}
         />
       ))}
-      <DialogActions onClose={onClose} label={t('saveChanges')} disabled={saving} />
+      <DialogActions onClose={onClose} label={t('saveChanges')} disabled={saving || keys.length === 0} />
     </form>
   )
 }
