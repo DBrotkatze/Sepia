@@ -1832,7 +1832,22 @@ async fn download_remote(
         .await;
         match fetched {
             Ok(()) => {
-                // `cleanup` removes the staging file if the publish fails.
+                // A clean EOF can still leave a short copy. Keep cleanup
+                // armed until a complete archive has been published.
+                if record.bytes > 0 {
+                    let Ok(metadata) = fs::metadata(&staging) else {
+                        last_error = Some("backup staging file size unavailable".into());
+                        continue;
+                    };
+                    if metadata.len() != record.bytes {
+                        last_error = Some(format!(
+                            "remote backup size mismatch: expected {} bytes, got {}",
+                            record.bytes,
+                            metadata.len()
+                        ));
+                        continue;
+                    }
+                }
                 fs::rename(&staging, &path).map_err(|_| "remote download publish failed")?;
                 cleanup.disarm();
                 return Ok(path);
