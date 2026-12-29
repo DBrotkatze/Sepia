@@ -323,6 +323,57 @@ async fn backup_api_is_admin_only_and_refuses_to_enable_without_recovery() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_deletes_keep_two_verified_backups() {
+    use sepia_gateway::backup;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let (state, base) = test_app(path).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let delete = |id: &str| {
+        client
+            .delete(format!("{base}/api/v1/backups/{id}"))
+            .header("cookie", &admin)
+            .send()
+    };
+
+    backup::configure_recovery(path, &state.keys, RECOVERY_PHRASE).unwrap();
+    let mut ids = Vec::new();
+    let mut originals = Vec::new();
+    for _ in 0..3 {
+        let record = backup::create_backup(&state, true).await.unwrap();
+        assert!(record.verified);
+        for ext in ["json", "sepia"] {
+            let file = path.join("backups").join(format!("{}.{ext}", record.id));
+            originals.push((file.clone(), std::fs::read(file).unwrap()));
+        }
+        ids.push(record.id);
+    }
+
+    // Replay the same three backups to exercise different request interleavings.
+    for _ in 0..16 {
+        for (file, bytes) in &originals {
+            std::fs::write(file, bytes).unwrap();
+        }
+        let (a, b) = tokio::try_join!(delete(&ids[0]), delete(&ids[1])).unwrap();
+        let mut statuses = [a.status().as_u16(), b.status().as_u16()];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [204, 409]);
+
+        let remaining = backup::list(path);
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|r| r.verified));
+        for id in &ids {
+            assert_eq!(
+                path.join("backups").join(format!("{id}.sepia")).is_file(),
+                remaining.iter().any(|r| r.id == *id)
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     let directory = tempdir().unwrap();

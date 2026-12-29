@@ -19,10 +19,11 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteConnection},
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
@@ -1960,8 +1961,28 @@ async fn verify_archive_checked(
     write_record(directory, &record)?;
     Ok(record)
 }
+
+/// Manual deletion and retention share a lock per backup directory from
+/// listing through removal. Drop the registry guard before waiting on the
+/// directory lock. Neither caller holds a job mutex while taking it.
+fn removal_lock(directory: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    let backups = directory.join("backups");
+    let key = backups.canonicalize().unwrap_or(backups);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
     validate_id(id)?;
+    let lock = removal_lock(directory);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let records = list(directory);
     let rec = records
         .iter()
@@ -1976,6 +1997,8 @@ pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), String> {
+    let lock = removal_lock(directory);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let records = list(directory);
     let mut keep = std::collections::HashSet::new();
     for r in records.iter().take(2) {
