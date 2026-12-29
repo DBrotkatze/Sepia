@@ -1,8 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
+use futures_util::StreamExt;
 use serde::Serialize;
+use tokio::sync::watch;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ModelSyncResult {
     pub added_models: usize,
     pub removed_models: usize,
@@ -19,7 +22,7 @@ pub struct ModelSyncResult {
 }
 
 /// One discovery key that failed while the other keys still produced a catalog.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct KeySyncError {
     /// 1-based position among the provider's enabled first-address keys.
     pub key_index: usize,
@@ -40,6 +43,8 @@ pub enum SyncStatus {
         total: usize,
         failed: Vec<usize>,
     },
+    /// The operator cancelled the sync before a catalog was applied.
+    Cancelled,
 }
 
 impl SyncStatus {
@@ -47,6 +52,7 @@ impl SyncStatus {
     fn stored_text(&self) -> String {
         match self {
             Self::Failed => "model discovery failed".to_string(),
+            Self::Cancelled => "model sync cancelled".to_string(),
             Self::Partial {
                 answered,
                 total,
@@ -67,6 +73,9 @@ impl SyncStatus {
         if stored == "model discovery failed" {
             return Some(Self::Failed);
         }
+        if stored == "model sync cancelled" {
+            return Some(Self::Cancelled);
+        }
         let rest = stored.strip_prefix("synced from ")?;
         let (answered, rest) = rest.split_once(" of ")?;
         let (total, rest) = rest.split_once(" keys; ")?;
@@ -83,16 +92,432 @@ impl SyncStatus {
     }
 }
 
+/// How many keys are probed at once. A provider with many keys, or with a
+/// slow one, finishes in about one discovery timeout instead of one per key;
+/// the bound keeps a large key set from opening every upstream connection at
+/// the same moment.
+const KEY_PROBE_CONCURRENCY: usize = 4;
+
+/// One key of one provider's first address that discovery probes.
+struct KeyProbe {
+    /// 1-based position among the provider's enabled first-address keys.
+    key_index: usize,
+    /// Position in the job's progress list.
+    position: usize,
+    secret: String,
+}
+
+/// What the keys of one provider reported, folded in key order.
+#[derive(Default)]
+struct Discoveries {
+    models: Vec<String>,
+    keys_checked: usize,
+    key_errors: Vec<KeySyncError>,
+}
+
+/// The model sync jobs of this process: the newest job of every provider
+/// that was synced here, running or finished. Progress lives here only — the
+/// durable outcome stays in the provider's model list and sync status.
+#[derive(Clone, Default)]
+pub struct ModelSyncJobs(Arc<Mutex<HashMap<i64, Arc<SyncJob>>>>);
+
+type JobOutcome = Result<ModelSyncResult, String>;
+
+pub struct SyncJob {
+    provider_id: i64,
+    started_at: String,
+    progress: Mutex<JobProgress>,
+    /// Set when the operator cancels; a probe still waiting ends at once.
+    cancel: watch::Sender<bool>,
+    /// The job's outcome, once it has ended.
+    finished: watch::Sender<Option<JobOutcome>>,
+}
+
+#[derive(Default)]
+struct JobProgress {
+    phase: &'static str,
+    keys: Vec<KeyProgress>,
+}
+
+/// What became of one key's discovery so far, for the console.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyProgress {
+    /// 1-based position among the provider's enabled first-address keys.
+    pub key_index: usize,
+    /// `pending`, `running`, `answered`, `failed` or `cancelled`.
+    pub state: &'static str,
+    /// Models this key reported; 0 until it answered.
+    pub models: usize,
+    /// Why the key failed, in the words discovery reported.
+    pub error: Option<String>,
+}
+
+/// One sync job as the console follows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncJobSnapshot {
+    pub provider_id: i64,
+    pub started_at: String,
+    /// `running`, `cancelled` or `done`.
+    pub phase: &'static str,
+    pub keys: Vec<KeyProgress>,
+    /// The applied outcome, when the job ended with a catalog applied.
+    pub result: Option<ModelSyncResult>,
+    /// Why nothing was applied, when the job ended without one.
+    pub error: Option<String>,
+}
+
+impl SyncJob {
+    fn new(provider_id: i64, key_indexes: impl Iterator<Item = usize>) -> Arc<Self> {
+        Arc::new(Self {
+            provider_id,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            progress: Mutex::new(JobProgress {
+                phase: "running",
+                keys: key_indexes
+                    .map(|key_index| KeyProgress {
+                        key_index,
+                        state: "pending",
+                        models: 0,
+                        error: None,
+                    })
+                    .collect(),
+            }),
+            cancel: watch::channel(false).0,
+            finished: watch::channel(None).0,
+        })
+    }
+
+    pub fn snapshot(&self) -> SyncJobSnapshot {
+        let progress = self.progress.lock().unwrap();
+        let (result, error) = match self.finished.borrow().as_ref() {
+            Some(Ok(result)) => (Some(result.clone()), None),
+            Some(Err(message)) => (None, Some(message.clone())),
+            None => (None, None),
+        };
+        SyncJobSnapshot {
+            provider_id: self.provider_id,
+            started_at: self.started_at.clone(),
+            phase: progress.phase,
+            keys: progress.keys.clone(),
+            result,
+            error,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.finished.borrow().is_none()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    fn set_key(&self, position: usize, state: &'static str, models: usize, error: Option<String>) {
+        let mut progress = self.progress.lock().unwrap();
+        if let Some(key) = progress.keys.get_mut(position) {
+            key.state = state;
+            key.models = models;
+            key.error = error;
+        }
+    }
+
+    /// Marks every key that has not answered yet as cancelled.
+    fn mark_unfinished_cancelled(&self) {
+        let mut progress = self.progress.lock().unwrap();
+        for key in &mut progress.keys {
+            if matches!(key.state, "pending" | "running") {
+                key.state = "cancelled";
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        // `send_replace` records the flag even when no probe is waiting on it.
+        self.cancel.send_replace(true);
+    }
+
+    /// Resolves once the job has been cancelled.
+    async fn wait_for_cancel(&self) {
+        let mut cancelled = self.cancel.subscribe();
+        loop {
+            if *cancelled.borrow() {
+                return;
+            }
+            if cancelled.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn end(&self, phase: &'static str, outcome: JobOutcome) {
+        self.progress.lock().unwrap().phase = phase;
+        // `send_replace` keeps the outcome even when nobody is waiting for it.
+        self.finished.send_replace(Some(outcome));
+    }
+
+    /// The job's outcome, waiting for it when the job is still running.
+    async fn wait(&self) -> JobOutcome {
+        let mut finished = self.finished.subscribe();
+        loop {
+            if let Some(outcome) = finished.borrow().clone() {
+                return outcome;
+            }
+            if finished.changed().await.is_err() {
+                return Err("model sync job was dropped".into());
+            }
+        }
+    }
+}
+
+impl ModelSyncJobs {
+    /// The job still running for `provider_id`.
+    pub fn running(&self, provider_id: i64) -> Option<Arc<SyncJob>> {
+        self.get(provider_id).filter(|job| job.is_running())
+    }
+
+    /// The newest job of `provider_id`, running or finished.
+    pub fn get(&self, provider_id: i64) -> Option<Arc<SyncJob>> {
+        self.0.lock().unwrap().get(&provider_id).cloned()
+    }
+
+    fn insert(&self, job: Arc<SyncJob>) -> Arc<SyncJob> {
+        self.0.lock().unwrap().insert(job.provider_id, job.clone());
+        job
+    }
+}
+
 /// Discover one provider's current catalog from every saved key on its first
 /// address, then merge the results and repair matching route candidates. A key
 /// that fails discovery (revoked, rate-limited, unreachable) is skipped and
-/// reported; the sync fails only when no key answers.
+/// reported; the sync fails only when no key answers. The caller waits for the
+/// whole job; the console starts the same job through [`start_sync`] and
+/// follows its progress instead.
 pub async fn sync_provider(
     state: &crate::server::AppState,
     provider_id: i64,
 ) -> Result<ModelSyncResult, String> {
+    start_sync(state, provider_id).await?.wait().await
+}
+
+/// Starts (or joins) the model sync job of one provider and returns at once:
+/// the keys are probed in the background, a few at a time, and the catalog is
+/// applied once every key has answered. A job already running for the
+/// provider is returned instead of a second one.
+pub async fn start_sync(
+    state: &crate::server::AppState,
+    provider_id: i64,
+) -> Result<Arc<SyncJob>, String> {
+    if let Some(job) = state.model_sync_jobs.running(provider_id) {
+        return Ok(job);
+    }
     state.store.begin_provider_model_sync(provider_id).await?;
-    let result = discover_and_apply(state, provider_id).await;
+    let plan = match discovery_plan(state, provider_id).await {
+        Ok(plan) => plan,
+        Err(message) => {
+            let _ = state
+                .store
+                .finish_provider_model_sync(provider_id, Some(&SyncStatus::Failed.stored_text()))
+                .await;
+            return Err(message);
+        }
+    };
+    let ProviderDiscoveryPlan {
+        provider,
+        expected_config,
+        probes,
+    } = plan;
+    let job = state.model_sync_jobs.insert(SyncJob::new(
+        provider_id,
+        probes.iter().map(|probe| probe.key_index),
+    ));
+    let task_state = state.clone();
+    let task_job = job.clone();
+    tokio::spawn(async move {
+        run_job(&task_state, task_job, provider, probes, expected_config).await;
+    });
+    Ok(job)
+}
+
+/// What one sync needs before it can probe: the provider as it is right now,
+/// the configuration its result must still match, and the distinct keys.
+struct ProviderDiscoveryPlan {
+    provider: crate::store::Provider,
+    expected_config: crate::store::ProviderDiscoveryConfig,
+    probes: Vec<KeyProbe>,
+}
+
+async fn discovery_plan(
+    state: &crate::server::AppState,
+    provider_id: i64,
+) -> Result<ProviderDiscoveryPlan, String> {
+    let snapshot = state
+        .store
+        .provider_discovery_snapshot(provider_id, &state.keys)
+        .await?;
+    let provider = snapshot.provider;
+    if provider.endpoint.trim().is_empty() && provider.plugin_id.is_none() {
+        return Err("provider has no discovery endpoint".into());
+    }
+    // The same secret saved twice is probed once, at its first position.
+    let mut seen_keys = HashSet::new();
+    let mut probes = Vec::new();
+    for (index, (_, secret, _scope)) in snapshot.credentials.iter().enumerate() {
+        if !seen_keys.insert(secret.clone()) {
+            continue;
+        }
+        probes.push(KeyProbe {
+            key_index: index + 1,
+            position: probes.len(),
+            secret: secret.clone(),
+        });
+    }
+    if probes.is_empty() {
+        return Err("provider has no enabled key on its first address".into());
+    }
+    Ok(ProviderDiscoveryPlan {
+        provider,
+        expected_config: snapshot.config,
+        probes,
+    })
+}
+
+/// Probes every key, a few at a time, recording each key's progress as it
+/// lands, and folds what the keys reported in key order.
+async fn discover_keys(
+    state: &crate::server::AppState,
+    job: &Arc<SyncJob>,
+    provider: &crate::store::Provider,
+    probes: Vec<KeyProbe>,
+) -> Discoveries {
+    let mut stream = futures_util::stream::iter(probes)
+        .map(|probe| {
+            let (state, job, provider) = (state.clone(), Arc::clone(job), provider.clone());
+            async move { probe_key(&state, &job, &provider, probe).await }
+        })
+        .buffer_unordered(KEY_PROBE_CONCURRENCY);
+    let mut outcomes: Vec<(usize, Result<Vec<String>, String>)> = Vec::new();
+    while let Some(outcome) = stream.next().await {
+        if let Some(outcome) = outcome {
+            outcomes.push(outcome);
+        }
+    }
+    outcomes.sort_by_key(|(key_index, _)| *key_index);
+    let mut discoveries = Discoveries {
+        keys_checked: outcomes.len(),
+        ..Discoveries::default()
+    };
+    for (key_index, outcome) in outcomes {
+        match outcome {
+            Ok(models) => {
+                for model in models {
+                    if !discoveries.models.contains(&model) {
+                        discoveries.models.push(model);
+                    }
+                }
+            }
+            Err(message) => discoveries
+                .key_errors
+                .push(KeySyncError { key_index, message }),
+        }
+    }
+    discoveries
+}
+
+/// Reads one key's catalog and records how it went; `None` when the job was
+/// cancelled while this key was still being probed.
+async fn probe_key(
+    state: &crate::server::AppState,
+    job: &SyncJob,
+    provider: &crate::store::Provider,
+    probe: KeyProbe,
+) -> Option<(usize, Result<Vec<String>, String>)> {
+    job.set_key(probe.position, "running", 0, None);
+    let outcome = tokio::select! {
+        _ = job.wait_for_cancel() => return None,
+        outcome = discover_with_key(state, provider, &probe.secret) => outcome,
+    };
+    match &outcome {
+        Ok(models) => job.set_key(probe.position, "answered", models.len(), None),
+        Err(message) => job.set_key(probe.position, "failed", 0, Some(message.clone())),
+    }
+    Some((probe.key_index, outcome))
+}
+
+async fn discover_with_key(
+    state: &crate::server::AppState,
+    provider: &crate::store::Provider,
+    secret: &str,
+) -> Result<Vec<String>, String> {
+    let snapshot = state.snapshots.get();
+    let selection = state
+        .proxies
+        .select(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+            snapshot.connect_timeout_seconds,
+            state.http(),
+        )
+        .await;
+    let (result, proxy_health) = if provider.plugin_id.is_some() {
+        crate::plugin::provider_models(state, provider, secret, &selection).await
+    } else {
+        crate::discovery::discover_models(&selection.client, provider, secret).await
+    };
+    if let Some(healthy) = proxy_health {
+        state
+            .proxies
+            .record(
+                &state.store,
+                &selection,
+                healthy,
+                0,
+                "provider model sync discovery failed",
+            )
+            .await;
+    }
+    result
+}
+
+/// The second half of a sync job: apply what the keys reported once they have
+/// all answered, or nothing at all when the job was cancelled first.
+async fn run_job(
+    state: &crate::server::AppState,
+    job: Arc<SyncJob>,
+    provider: crate::store::Provider,
+    probes: Vec<KeyProbe>,
+    expected_config: crate::store::ProviderDiscoveryConfig,
+) {
+    if !job.is_cancelled() {
+        let discoveries = discover_keys(state, &job, &provider, probes).await;
+        if !job.is_cancelled() {
+            let outcome = complete_sync(state, job.provider_id, discoveries, expected_config).await;
+            job.end("done", outcome);
+            return;
+        }
+    }
+    // Cancelled before the catalog was applied: nothing changes, and the
+    // keys that had not answered yet say so.
+    job.mark_unfinished_cancelled();
+    let cancelled = SyncStatus::Cancelled.stored_text();
+    let _ = state
+        .store
+        .finish_provider_model_sync(job.provider_id, Some(&cancelled))
+        .await;
+    job.end("cancelled", Err(cancelled));
+}
+
+/// Applies the keys' catalog, then records the status, refreshes the runtime
+/// snapshot and publishes the change — the steps every sync ends with,
+/// whichever caller started it.
+async fn complete_sync(
+    state: &crate::server::AppState,
+    provider_id: i64,
+    discoveries: Discoveries,
+    expected_config: crate::store::ProviderDiscoveryConfig,
+) -> Result<ModelSyncResult, String> {
+    let result = apply_discoveries(state, provider_id, discoveries, expected_config).await;
     // The stored status is readable by every console role and through MCP, so
     // it names the failing keys but never echoes the upstream message.
     let status = match &result {
@@ -128,77 +553,18 @@ pub async fn sync_provider(
     Ok(result)
 }
 
-async fn discover_and_apply(
+/// Applies what the keys reported, in key order, as the provider's catalog.
+async fn apply_discoveries(
     state: &crate::server::AppState,
     provider_id: i64,
+    discoveries: Discoveries,
+    expected_config: crate::store::ProviderDiscoveryConfig,
 ) -> Result<ModelSyncResult, String> {
-    let snapshot = state
-        .store
-        .provider_discovery_snapshot(provider_id, &state.keys)
-        .await?;
-    let provider = snapshot.provider;
-    let credentials = snapshot.credentials;
-    let expected_config = snapshot.config;
-    if provider.endpoint.trim().is_empty() && provider.plugin_id.is_none() {
-        return Err("provider has no discovery endpoint".into());
-    }
-    if credentials.is_empty() {
-        return Err("provider has no enabled key on its first address".into());
-    }
-    let mut seen_keys = HashSet::new();
-    let mut models = Vec::new();
-    let mut keys_checked = 0usize;
-    let mut key_errors = Vec::new();
-    for (index, (_, secret, _scope)) in credentials.iter().enumerate() {
-        if !seen_keys.insert(secret.clone()) {
-            continue;
-        }
-        keys_checked += 1;
-        let snapshot = state.snapshots.get();
-        let selection = state
-            .proxies
-            .select(
-                &state.store,
-                &state.keys,
-                provider.proxy_pool_id,
-                snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
-                state.http(),
-            )
-            .await;
-        let (result, proxy_health) = if provider.plugin_id.is_some() {
-            crate::plugin::provider_models(state, &provider, secret, &selection).await
-        } else {
-            crate::discovery::discover_models(&selection.client, &provider, secret).await
-        };
-        if let Some(healthy) = proxy_health {
-            state
-                .proxies
-                .record(
-                    &state.store,
-                    &selection,
-                    healthy,
-                    0,
-                    "provider model sync discovery failed",
-                )
-                .await;
-        }
-        match result {
-            Ok(discovered) => {
-                for model in discovered {
-                    if !models.contains(&model) {
-                        models.push(model);
-                    }
-                }
-            }
-            Err(message) => {
-                key_errors.push(KeySyncError {
-                    key_index: index + 1,
-                    message,
-                });
-            }
-        }
-    }
+    let Discoveries {
+        models,
+        keys_checked,
+        key_errors,
+    } = discoveries;
     // One failing key must not block the catalog the other keys report. Only
     // when no key answers is there nothing to apply, and then the catalog is
     // left untouched.
@@ -233,6 +599,7 @@ mod tests {
     fn sync_status_round_trips_through_the_stored_sentence() {
         for status in [
             SyncStatus::Failed,
+            SyncStatus::Cancelled,
             SyncStatus::Partial {
                 answered: 2,
                 total: 3,
@@ -253,5 +620,67 @@ mod tests {
         );
         assert_eq!(SyncStatus::parse(""), None);
         assert_eq!(SyncStatus::parse("upstream timed out"), None);
+    }
+
+    #[test]
+    fn a_job_reports_each_key_and_its_outcome() {
+        let job = super::SyncJob::new(7, [1, 2, 3].into_iter());
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "running");
+        assert_eq!(
+            snapshot
+                .keys
+                .iter()
+                .map(|key| key.state)
+                .collect::<Vec<_>>(),
+            ["pending", "pending", "pending"]
+        );
+        assert!(snapshot.result.is_none() && snapshot.error.is_none());
+        assert!(job.is_running());
+        assert!(super::ModelSyncJobs::default().running(7).is_none());
+
+        job.set_key(1, "answered", 4, None);
+        job.set_key(
+            2,
+            "failed",
+            0,
+            Some("provider returned HTTP 401 Unauthorized".into()),
+        );
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.keys[1].models, 4);
+        assert_eq!(snapshot.keys[2].state, "failed");
+        assert_eq!(snapshot.keys[0].state, "pending");
+
+        job.mark_unfinished_cancelled();
+        job.end("cancelled", Err(super::SyncStatus::Cancelled.stored_text()));
+        let snapshot = job.snapshot();
+        assert_eq!(snapshot.phase, "cancelled");
+        assert_eq!(snapshot.keys[0].state, "cancelled");
+        assert_eq!(snapshot.keys[1].state, "answered");
+        assert_eq!(snapshot.keys[2].state, "failed");
+        assert_eq!(snapshot.error.as_deref(), Some("model sync cancelled"));
+        assert!(!job.is_running());
+
+        // A finished job reports its applied result and ends the same phase.
+        let done = super::SyncJob::new(8, [1].into_iter());
+        done.end(
+            "done",
+            Ok(super::ModelSyncResult {
+                added_models: 1,
+                removed_models: 0,
+                added_candidates: 0,
+                removed_candidates: 0,
+                models: vec!["m".into()],
+                keys_checked: 1,
+                key_errors: Vec::new(),
+                status: None,
+            }),
+        );
+        let snapshot = done.snapshot();
+        assert_eq!(snapshot.phase, "done");
+        assert_eq!(
+            snapshot.result.as_ref().map(|result| result.models.len()),
+            Some(1)
+        );
     }
 }

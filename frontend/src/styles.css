@@ -1415,6 +1415,18 @@ kbd { font-family: var(--font-mono); }
   line-height: 1.4;
 }
 
+/* Per-key progress of a running model sync job. */
+.provider-model-sync-progress {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 2px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .channel-dialog .channel-connections, .channel-dialog .model-manager { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 8px; }
 .channel-connection-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.12fr); gap: 16px; }
 .channel-connection-fields > .form-field .field-label { min-height: 40px; margin: 0; }

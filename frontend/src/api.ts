@@ -148,8 +148,37 @@ const color = ['#dcf1d2', '#e8cdb7', '#c5d9ef', '#c8c5ee']
 // or unrecognized one leaves that sentence to be shown as-is.
 export function modelSyncStatusOf(status: ProviderModelSyncStatus | null | undefined): ProviderModelSyncStatus | null {
   if (status?.kind === 'failed') return { kind: 'failed' }
+  if (status?.kind === 'cancelled') return { kind: 'cancelled' }
   if (status?.kind === 'partial') return { kind: 'partial', answered: status.answered, total: status.total, failed: status.failed }
   return null
+}
+/** One key's discovery progress in a provider model sync job, as the gateway reports it. */
+export type ApiModelSyncKey = { key_index: number; state: 'pending' | 'running' | 'answered' | 'failed' | 'cancelled'; models: number; error: string | null }
+export type ApiModelSyncResult = { added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[]; key_errors: { key_index: number; message: string }[]; status: ProviderModelSyncStatus | null }
+/** A provider model sync job (`/api/v1/providers/:id/models/sync`): what each key has reported so far and, once the job ends, what was applied or why nothing was. */
+export type ApiModelSyncJob = { provider_id: number; started_at: string; phase: 'running' | 'cancelled' | 'done'; keys: ApiModelSyncKey[]; result: ApiModelSyncResult | null; error: string | null }
+export type ModelSyncKeyProgress = { index: number; state: ApiModelSyncKey['state']; models: number; error: string }
+export type ModelSyncOutcome = { addedModels: number; removedModels: number; addedCandidates: number; removedCandidates: number; models: string[]; keyErrors: { index: number; message: string }[]; status: ProviderModelSyncStatus | null }
+export type ModelSyncJob = { providerId: number; startedAt: string; phase: ApiModelSyncJob['phase']; keys: ModelSyncKeyProgress[]; result: ModelSyncOutcome | null; error: string }
+export function mapModelSyncJob(raw: ApiModelSyncJob): ModelSyncJob {
+  return {
+    providerId: raw.provider_id,
+    startedAt: raw.started_at,
+    phase: raw.phase,
+    keys: (raw.keys ?? []).map((key) => ({ index: key.key_index, state: key.state, models: key.models ?? 0, error: key.error ?? '' })),
+    result: raw.result
+      ? {
+          addedModels: raw.result.added_models,
+          removedModels: raw.result.removed_models,
+          addedCandidates: raw.result.added_candidates,
+          removedCandidates: raw.result.removed_candidates,
+          models: raw.result.models ?? [],
+          keyErrors: (raw.result.key_errors ?? []).map((item) => ({ index: item.key_index, message: item.message })),
+          status: modelSyncStatusOf(raw.result.status),
+        }
+      : null,
+    error: raw.error ?? '',
+  }
 }
 export function mapProvider(provider: ApiProvider): Provider {
   const monitor = provider.monitor

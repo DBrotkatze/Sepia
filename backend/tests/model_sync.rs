@@ -131,34 +131,32 @@ async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
     let client = reqwest::Client::new();
     let cookie = admin(&client, address).await;
-    let response = client
-        .post(format!(
-            "http://{address}/api/v1/providers/{}/models/sync",
-            provider.id
-        ))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(status, 200, "{body}");
+    let sync_url = format!(
+        "http://{address}/api/v1/providers/{}/models/sync",
+        provider.id
+    );
+    // The manual sync is a job: the request answers at once and the console
+    // follows it until it ends.
+    let body = sync_and_wait(&client, &sync_url, &cookie).await;
     // One revoked key must not block the catalog the other keys report: the
     // union of the keys that answer replaces the catalog, and the failed key
     // is named in the result.
-    assert_eq!(body["added_models"], 2);
-    assert_eq!(body["removed_models"], 1);
+    assert_eq!(body["result"]["added_models"], 2);
+    assert_eq!(body["result"]["removed_models"], 1);
     assert_eq!(
-        body["key_errors"],
+        body["result"]["key_errors"],
         json!([{
             "key_index": 1,
             "message": "provider returned HTTP 401 Unauthorized: invalid api key"
         }])
     );
-    assert_eq!(body["models"], json!(["claude-new", "gpt-new", "shared"]));
+    assert_eq!(
+        body["result"]["models"],
+        json!(["claude-new", "gpt-new", "shared"])
+    );
     // The response carries the status the console translates for this sync.
     assert_eq!(
-        body["status"],
+        body["result"]["status"],
         json!({"kind":"partial","answered":2,"total":3,"failed":[1]})
     );
     assert_eq!(
@@ -198,16 +196,14 @@ async fn provider_model_sync_merges_the_keys_that_answer_and_reports_failed_keys
 
     // When no key answers at all the catalog stays untouched, as before.
     failing_all.store(true, Ordering::SeqCst);
-    let response = client
-        .post(format!(
-            "http://{address}/api/v1/providers/{}/models/sync",
-            provider.id
-        ))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    let job = sync_and_wait(&client, &sync_url, &cookie).await;
+    // No key answered: the job ended without applying anything and says why.
+    assert_eq!(job["phase"], "done");
+    assert_eq!(job["result"], Value::Null);
+    assert_eq!(
+        job["error"],
+        "provider returned HTTP 500 Internal Server Error: temporary failure"
+    );
     assert_eq!(
         store.provider(provider.id).await.unwrap().models,
         ["claude-new", "gpt-new", "shared"]
@@ -350,20 +346,14 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
         vec![provider.id]
     );
 
-    let synced = client
-        .post(format!("{base}/models/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(synced.status(), 200);
-    let sync_result: Value = synced.json().await.unwrap();
-    assert_eq!(sync_result["key_errors"], json!([]));
-    assert_eq!(sync_result["status"], Value::Null);
-    assert_eq!(sync_result["added_models"], 2);
-    assert_eq!(sync_result["removed_models"], 1);
-    assert_eq!(sync_result["added_candidates"], 4);
-    assert_eq!(sync_result["removed_candidates"], 1);
+    let sync_result = sync_and_wait(&client, &format!("{base}/models/sync"), &cookie).await;
+    assert_eq!(sync_result["phase"], "done");
+    assert_eq!(sync_result["result"]["key_errors"], json!([]));
+    assert_eq!(sync_result["result"]["status"], Value::Null);
+    assert_eq!(sync_result["result"]["added_models"], 2);
+    assert_eq!(sync_result["result"]["removed_models"], 1);
+    assert_eq!(sync_result["result"]["added_candidates"], 4);
+    assert_eq!(sync_result["result"]["removed_candidates"], 1);
     let provider_after = store.provider(provider.id).await.unwrap();
     assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(
@@ -405,18 +395,11 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
         [(provider.id, "existing".into())]
     );
 
-    let repeated = client
-        .post(format!("{base}/models/sync"))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(repeated.status(), 200);
-    let repeated_result: Value = repeated.json().await.unwrap();
-    assert_eq!(repeated_result["added_models"], 0);
-    assert_eq!(repeated_result["removed_models"], 0);
-    assert_eq!(repeated_result["added_candidates"], 0);
-    assert_eq!(repeated_result["removed_candidates"], 0);
+    let repeated_result = sync_and_wait(&client, &format!("{base}/models/sync"), &cookie).await;
+    assert_eq!(repeated_result["result"]["added_models"], 0);
+    assert_eq!(repeated_result["result"]["removed_models"], 0);
+    assert_eq!(repeated_result["result"]["added_candidates"], 0);
+    assert_eq!(repeated_result["result"]["removed_candidates"], 0);
     let routes = store.routes().await.unwrap();
     let manual = routes.iter().find(|route| route.slug == "manual").unwrap();
     assert!(manual.patterns.is_empty());
@@ -785,13 +768,15 @@ async fn provider_model_sync_discards_result_when_configuration_changes_during_d
     );
     let sync_client = client.clone();
     let sync_cookie = cookie.clone();
-    let sync_task = tokio::spawn(async move {
-        sync_client
-            .post(sync_url)
+    let task_sync_url = sync_url.clone();
+    tokio::spawn(async move {
+        let started = sync_client
+            .post(task_sync_url)
             .header("cookie", sync_cookie)
             .send()
             .await
-            .unwrap()
+            .unwrap();
+        assert_eq!(started.status(), axum::http::StatusCode::ACCEPTED);
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
         .await
@@ -831,8 +816,13 @@ async fn provider_model_sync_discards_result_when_configuration_changes_during_d
         .await
         .unwrap();
     release.notify_one();
-    let sync_response = sync_task.await.unwrap();
-    assert_eq!(sync_response.status(), axum::http::StatusCode::BAD_GATEWAY);
+    // The job notices the provider moved on and applies nothing.
+    let job = wait_for_job(&client, &sync_url, &cookie, |job| job["phase"] == "done").await;
+    assert_eq!(job["result"], Value::Null);
+    assert_eq!(
+        job["error"],
+        "provider configuration changed during model discovery"
+    );
     let stored_provider = store.provider(provider.id).await.unwrap();
     assert_eq!(stored_provider.models, ["new-model"]);
     assert_eq!(
@@ -859,4 +849,243 @@ async fn provider_model_sync_discards_result_when_configuration_changes_during_d
             .candidates,
         [(provider.id, "new-model".into())]
     );
+}
+
+/// Waits until the provider's model sync job satisfies `ready` and returns it.
+async fn wait_for_job(
+    client: &reqwest::Client,
+    url: &str,
+    cookie: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..200 {
+        let job: Value = client
+            .get(url)
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if ready(&job) {
+            return job;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the model sync job did not reach the expected state");
+}
+
+/// Starts a manual sync and follows the job until it ends.
+async fn sync_and_wait(client: &reqwest::Client, url: &str, cookie: &str) -> Value {
+    let response = client
+        .post(url)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{body}");
+    wait_for_job(client, url, cookie, |job| job["phase"] != "running").await
+}
+
+/// The manual sync is a job: the request answers at once, the per-key
+/// progress is readable while a slow key is still waiting (the other keys
+/// are probed at the same time), a second request attaches to the same job,
+/// and cancelling ends it without touching the catalog.
+#[tokio::test]
+async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    let release = Arc::new(Notify::new());
+    let upstream_release = release.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| {
+            let release = upstream_release.clone();
+            async move {
+                match headers.get("authorization").unwrap().to_str().unwrap() {
+                    "Bearer slow-key" => {
+                        release.notified().await;
+                        Json(json!({"data":[{"id":"slow-model"}]})).into_response()
+                    }
+                    "Bearer bad-key" => (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        Json(json!({"error":"invalid api key"})),
+                    )
+                        .into_response(),
+                    _ => Json(json!({"data":[{"id":"fast-model"}]})).into_response(),
+                }
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("model-sync-job.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "job sync".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["old-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "slow-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .add_provider_key(provider.id, "fast-key", None, None, &KeyStore::testing())
+        .await
+        .unwrap();
+    store
+        .add_provider_key(provider.id, "bad-key", None, None, &KeyStore::testing())
+        .await
+        .unwrap();
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let client = reqwest::Client::new();
+    let cookie = admin(&client, address).await;
+    let url = format!(
+        "http://{address}/api/v1/providers/{}/models/sync",
+        provider.id
+    );
+
+    // Before this process synced the provider there is no job to report.
+    let idle: Value = client
+        .get(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(idle, Value::Null);
+
+    let response = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let started: Value = response.json().await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{started}");
+    assert_eq!(started["phase"], "running");
+    assert_eq!(started["keys"].as_array().unwrap().len(), 3);
+    assert_eq!(started["keys"][0]["key_index"], 1);
+    assert_eq!(started["result"], Value::Null);
+
+    // The fast and the revoked key are probed while the slow key still waits.
+    let job = wait_for_job(&client, &url, &cookie, |job| {
+        job["keys"][1]["state"] == "answered" && job["keys"][2]["state"] == "failed"
+    })
+    .await;
+    assert_eq!(job["phase"], "running");
+    assert_eq!(job["keys"][0]["state"], "running");
+    assert_eq!(job["keys"][1]["models"], 1);
+    assert_eq!(
+        job["keys"][2]["error"],
+        "provider returned HTTP 401 Unauthorized: invalid api key"
+    );
+
+    // A second request attaches to the running job instead of starting another.
+    let again = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), axum::http::StatusCode::ACCEPTED);
+    let again: Value = again.json().await.unwrap();
+    assert_eq!(again["started_at"], started["started_at"]);
+
+    // Cancelling ends the job and leaves the catalog untouched.
+    let cancelled = client
+        .delete(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), axum::http::StatusCode::ACCEPTED);
+    let job = wait_for_job(&client, &url, &cookie, |job| job["phase"] != "running").await;
+    assert_eq!(job["phase"], "cancelled");
+    assert_eq!(job["keys"][0]["state"], "cancelled");
+    assert_eq!(job["result"], Value::Null);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["old-model"]
+    );
+    assert_eq!(
+        store
+            .provider_model_sync_state(provider.id)
+            .await
+            .unwrap()
+            .2,
+        "model sync cancelled"
+    );
+    // Nothing is running any more: there is nothing left to cancel.
+    let again = client
+        .delete(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), axum::http::StatusCode::CONFLICT);
+    release.notify_one();
+
+    // Left to finish, the job applies the union of the keys that answered.
+    let response = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let second: Value = response.json().await.unwrap();
+    assert_ne!(second["started_at"], started["started_at"]);
+    wait_for_job(&client, &url, &cookie, |job| {
+        job["keys"][1]["state"] == "answered"
+    })
+    .await;
+    release.notify_one();
+    let job = wait_for_job(&client, &url, &cookie, |job| job["phase"] == "done").await;
+    assert_eq!(job["error"], Value::Null);
+    assert_eq!(job["keys"][0]["state"], "answered");
+    assert_eq!(job["result"]["added_models"], 2);
+    assert_eq!(job["result"]["removed_models"], 1);
+    assert_eq!(job["result"]["keys_checked"], 3);
+    assert_eq!(
+        job["result"]["key_errors"],
+        json!([{
+            "key_index": 3,
+            "message": "provider returned HTTP 401 Unauthorized: invalid api key"
+        }])
+    );
+    assert_eq!(
+        job["result"]["status"],
+        json!({"kind":"partial","answered":2,"total":3,"failed":[3]})
+    );
+    let mut stored = store.provider(provider.id).await.unwrap().models;
+    stored.sort();
+    assert_eq!(stored, ["fast-model", "slow-model"]);
+    // The finished job stays readable.
+    let finished: Value = client
+        .get(&url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(finished["phase"], "done");
 }

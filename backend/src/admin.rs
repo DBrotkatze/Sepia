@@ -1605,13 +1605,37 @@ async fn set_provider_model_sync(
     }
 }
 
+/// Starts the provider's model sync as a job and answers at once with its
+/// progress: the keys are probed in the background and the console follows
+/// them through the GET below. A job already running for the provider is
+/// returned instead of a second one. (MCP and the hourly sweep start the same
+/// job and wait for it.)
 async fn sync_provider_models(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match crate::model_sync::sync_provider(&state, id).await {
-        Ok(result) => Json(
-            json!({"added_models":result.added_models,"removed_models":result.removed_models,"added_candidates":result.added_candidates,"removed_candidates":result.removed_candidates,"models":result.models,"key_errors":result.key_errors,"status":result.status}),
-        )
-        .into_response(),
+    match crate::model_sync::start_sync(&state, id).await {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job.snapshot())).into_response(),
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+/// The provider's newest model sync job of this process, running or finished;
+/// `null` when this process has not synced the provider.
+async fn provider_model_sync_job(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.model_sync_jobs.get(id) {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => Json(Value::Null).into_response(),
+    }
+}
+/// Cancels the provider's running model sync job: the keys still waiting are
+/// released at once and no catalog is applied.
+async fn cancel_provider_model_sync(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.model_sync_jobs.running(id) {
+        Some(job) => {
+            job.cancel();
+            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+        }
+        None => error(StatusCode::CONFLICT, "no model sync in progress"),
     }
 }
 
@@ -4424,7 +4448,12 @@ pub fn router(state: AppState) -> Router<AppState> {
             axum::routing::put(set_provider_monitor),
         )
         .route("/providers/monitor/history", get(provider_monitor_history))
-        .route("/providers/{id}/models/sync", post(sync_provider_models))
+        .route(
+            "/providers/{id}/models/sync",
+            post(sync_provider_models)
+                .get(provider_model_sync_job)
+                .delete(cancel_provider_model_sync),
+        )
         .route("/routes/{id}/test", post(test_route))
         .route(
             "/providers/{id}/keys",

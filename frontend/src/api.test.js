@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapRequest, mapRoute, providerInput, routeInput, keyScopeChanges } from './api.ts'
+import { ApiError, apiClient, keyCreateInput, keyInput, policyInput, mapProvider, mapModelSyncJob, mapRequest, mapRoute, modelSyncStatusOf, providerInput, routeInput, keyScopeChanges } from './api.ts'
 import { scopedModels } from './key-models.ts'
 
 const remoteProvider = { id: 7, name: 'Local OpenAI', protocol: 'openai', endpoint: 'http://127.0.0.1:9000/v1', models: ['local-model'], key_count: 2, enabled: true, group_id: 'official' }
@@ -360,4 +360,41 @@ test('stored provider key edits replace by key id without touching secrets or re
   assert.deepEqual(duplicate.key_replacements, [{ key_id: 11, secret: 'already-stored' }])
   assert.deepEqual(duplicate.removed_key_ids, [])
   assert.deepEqual(duplicate.secrets, [])
+})
+
+test('a model sync job maps per-key progress and its outcome for the provider dialog', () => {
+  const running = mapModelSyncJob({
+    provider_id: 7, started_at: '2026-12-30T00:00:00+00:00', phase: 'running',
+    keys: [
+      { key_index: 1, state: 'answered', models: 4, error: null },
+      { key_index: 2, state: 'failed', models: 0, error: 'provider returned HTTP 401 Unauthorized' },
+      { key_index: 3, state: 'running', models: 0, error: null },
+    ],
+    result: null, error: null,
+  })
+  assert.deepEqual(running, {
+    providerId: 7, startedAt: '2026-12-30T00:00:00+00:00', phase: 'running', error: '',
+    keys: [
+      { index: 1, state: 'answered', models: 4, error: '' },
+      { index: 2, state: 'failed', models: 0, error: 'provider returned HTTP 401 Unauthorized' },
+      { index: 3, state: 'running', models: 0, error: '' },
+    ],
+    result: null,
+  })
+  const finished = mapModelSyncJob({
+    provider_id: 7, started_at: '2026-12-30T00:00:00+00:00', phase: 'done', keys: [],
+    result: { added_models: 2, removed_models: 1, added_candidates: 1, removed_candidates: 0, models: ['a', 'b'], key_errors: [{ key_index: 2, message: 'revoked' }], status: { kind: 'partial', answered: 1, total: 2, failed: [2] } },
+    error: null,
+  })
+  assert.deepEqual(finished.result, {
+    addedModels: 2, removedModels: 1, addedCandidates: 1, removedCandidates: 0, models: ['a', 'b'],
+    keyErrors: [{ index: 2, message: 'revoked' }], status: { kind: 'partial', answered: 1, total: 2, failed: [2] },
+  })
+  // A cancelled job has no outcome to apply and keeps its reason.
+  const cancelled = mapModelSyncJob({ provider_id: 7, started_at: '2026-12-30T00:00:00+00:00', phase: 'cancelled', keys: [], result: null, error: 'model sync cancelled' })
+  assert.equal(cancelled.phase, 'cancelled')
+  assert.equal(cancelled.result, null)
+  assert.equal(cancelled.error, 'model sync cancelled')
+  assert.deepEqual(modelSyncStatusOf({ kind: 'cancelled' }), { kind: 'cancelled' })
+  assert.equal(modelSyncStatusOf(undefined), null)
 })

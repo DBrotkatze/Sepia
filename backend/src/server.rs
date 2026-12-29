@@ -71,6 +71,9 @@ pub struct AppState {
     /// The remote uploads of backups created while this process runs; they
     /// continue after the create request has answered.
     pub backup_jobs: crate::backup::BackupJobs,
+    /// The model sync jobs started in this process; the console follows
+    /// their per-key progress while they run off the sync request.
+    pub model_sync_jobs: crate::model_sync::ModelSyncJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -153,6 +156,7 @@ impl AppState {
             response_tasks: Default::default(),
             self_update: Default::default(),
             backup_jobs: Default::default(),
+            model_sync_jobs: Default::default(),
         }
     }
 }

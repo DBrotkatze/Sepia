@@ -292,6 +292,7 @@ async fn start_gateway(
         response_tasks: Default::default(),
         self_update: Default::default(),
         backup_jobs: Default::default(),
+        model_sync_jobs: Default::default(),
     };
     Ok(Startup {
         listener,
