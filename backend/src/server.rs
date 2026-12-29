@@ -77,6 +77,10 @@ pub struct AppState {
     /// The metadata sync job started in this process; the console follows
     /// its per-source progress while it runs off the sync request.
     pub metadata_sync_jobs: crate::metadata_sync::MetadataSyncJobs,
+    /// The manual proxy subscription refresh jobs started in this process,
+    /// newest per subscription; the console follows their download progress
+    /// and phases while they run off the refresh request.
+    pub proxy_refresh_jobs: crate::proxy_refresh::ProxyRefreshJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -161,6 +165,7 @@ impl AppState {
             backup_jobs: Default::default(),
             model_sync_jobs: Default::default(),
             metadata_sync_jobs: Default::default(),
+            proxy_refresh_jobs: Default::default(),
         }
     }
 }

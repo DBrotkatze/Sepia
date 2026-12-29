@@ -1338,6 +1338,7 @@ kbd { font-family: var(--font-mono); }
 .proxy-entry-row > div > span.proxy-entry-error { color: var(--danger, #d9534f); }
 .proxy-subscriptions { border-bottom: 1px dashed var(--border); margin-bottom: 8px; padding-bottom: 6px; }
 .proxy-subscriptions-title { display: inline-flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: 12px; font-weight: 600; }
+.api-key-row > div > span.proxy-subscription-progress { display: flex; align-items: center; gap: 10px; margin-top: 6px; color: var(--text-secondary); font-size: 12px; }
 .proxy-tunnel-status { display: flex; flex-direction: column; gap: 4px; padding: 8px 0; border-bottom: 1px dashed var(--border); margin-bottom: 8px; color: var(--text-secondary); font-size: 12px; }
 .proxy-tunnel-status .proxy-entry-error { color: var(--danger, #d9534f); }
 .proxy-tunnel-detail { overflow-wrap: anywhere; }

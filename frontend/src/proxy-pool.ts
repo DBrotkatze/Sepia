@@ -1,4 +1,5 @@
-import type { ApiProxyEntry, ApiProxyHealth, ApiProxyPool, ApiProxySubscription } from './api'
+import type { ApiProxyEntry, ApiProxyHealth, ApiProxyPool, ApiProxyRefreshJob, ApiProxySubscription } from './api'
+import type { TranslationKey } from './i18n'
 
 export type ProxyPool = {
   id: number
@@ -168,6 +169,41 @@ export function mapProxyHealth(health: ApiProxyHealth): ProxyHealth {
 
 export function mapProxySubscription(subscription: ApiProxySubscription): ProxySubscription {
   return { id: subscription.id, poolId: subscription.pool_id, urlMasked: subscription.url_masked, format: subscription.format, refreshSeconds: subscription.refresh_seconds, enabled: subscription.enabled, lastRefreshedAt: subscription.last_refreshed_at, lastError: subscription.last_error, lastImported: subscription.last_imported, lastSkipped: subscription.last_skipped }
+}
+
+export type ProxySubscriptionRefresh = {
+  subscriptionId: number
+  poolId: number
+  phase: ApiProxyRefreshJob['phase']
+  bytesDone: number
+  bytesTotal: number
+  result: ApiProxySubscription | null
+  error: string
+}
+
+export function mapProxySubscriptionRefresh(raw: ApiProxyRefreshJob): ProxySubscriptionRefresh {
+  return { subscriptionId: raw.subscription_id, poolId: raw.pool_id, phase: raw.phase, bytesDone: raw.bytes_done, bytesTotal: raw.bytes_total, result: raw.result ?? null, error: raw.error ?? '' }
+}
+
+// A gateway older than the refresh job answers the refresh request with the
+// refreshed subscription itself; it is reported as a job that already ended.
+export function mapProxySubscriptionRefreshAnswer(raw: ApiProxyRefreshJob | ApiProxySubscription): ProxySubscriptionRefresh {
+  if ('phase' in raw) return mapProxySubscriptionRefresh(raw)
+  return { subscriptionId: raw.id, poolId: raw.pool_id, phase: 'done', bytesDone: 0, bytesTotal: 0, result: raw, error: '' }
+}
+
+// A refresh is still running until its nodes were merged, a failure was recorded, or it was cancelled.
+export const proxySubscriptionRefreshRunning = (job: ProxySubscriptionRefresh) => job.phase === 'downloading' || job.phase === 'parsing' || job.phase === 'merging'
+
+// What the subscription row shows while a refresh runs: the phase, with the
+// download percentage once the feed announced its size.
+export function proxySubscriptionRefreshProgress(job: ProxySubscriptionRefresh): { key: TranslationKey; percent?: number } {
+  if (job.phase === 'downloading') {
+    const percent = job.bytesTotal > 0 ? Math.floor((job.bytesDone / job.bytesTotal) * 100) : null
+    return percent === null ? { key: 'proxySubscriptionDownloading' } : { key: 'proxySubscriptionDownloadingPercent', percent }
+  }
+  if (job.phase === 'parsing') return { key: 'proxySubscriptionParsing' }
+  return { key: 'proxySubscriptionMerging' }
 }
 
 export function proxyPoolDraftFrom(pool: ProxyPool): ProxyPoolDraft {

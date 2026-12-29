@@ -93,7 +93,7 @@ async fn stale_subscription_download_cannot_replace_updated_url_or_status() {
     let sub_id = sub.id;
     let old_refresh = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(sub_id, &reqwest::Client::new(), &refresh_keys)
+            .refresh_proxy_subscription(sub_id, &reqwest::Client::new(), &refresh_keys, None)
             .await
     });
     started.await.unwrap();
@@ -110,7 +110,7 @@ async fn stale_subscription_download_cannot_replace_updated_url_or_status() {
         .await
         .unwrap();
     store
-        .refresh_proxy_subscription(sub.id, &reqwest::Client::new(), &keys)
+        .refresh_proxy_subscription(sub.id, &reqwest::Client::new(), &keys, None)
         .await
         .unwrap();
     release.send(()).unwrap();
@@ -162,7 +162,7 @@ async fn stale_subscription_download_cannot_cross_reused_id_or_pool_ownership() 
     let old_id = old.id;
     let old_refresh = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(old_id, &reqwest::Client::new(), &refresh_keys)
+            .refresh_proxy_subscription(old_id, &reqwest::Client::new(), &refresh_keys, None)
             .await
     });
     started.await.unwrap();
@@ -192,7 +192,7 @@ async fn stale_subscription_download_cannot_cross_reused_id_or_pool_ownership() 
             .unwrap();
     assert_ne!(new_generation, old_generation);
     store
-        .refresh_proxy_subscription(replacement.id, &reqwest::Client::new(), &keys)
+        .refresh_proxy_subscription(replacement.id, &reqwest::Client::new(), &keys, None)
         .await
         .unwrap();
 
@@ -1075,7 +1075,7 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
 
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     let refreshed = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap();
     assert_eq!(refreshed.last_imported, 2);
@@ -1105,7 +1105,7 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
     // health; the vanished node is removed; the new node is appended.
     *body.lock().unwrap() = "http://u:p2@127.0.0.1:8080\nsocks5h://127.0.0.1:1081\n".to_string();
     let refreshed = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap();
     assert_eq!(refreshed.last_imported, 2);
@@ -1139,7 +1139,7 @@ async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entrie
     // A failed fetch reports Err (never a false success) and leaves entries
     // untouched; last_error records the URL-free classification.
     let failure = store
-        .refresh_proxy_subscription(dead.id, &client, &keys)
+        .refresh_proxy_subscription(dead.id, &client, &keys, None)
         .await
         .unwrap_err();
     assert!(failure.contains("connection failed"), "{failure}");
@@ -1213,20 +1213,11 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         "wire never exposes the feed token"
     );
 
-    // Manual refresh imports the node and reports counts.
-    let refreshed: Value = client
-        .post(format!(
-            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh"
-        ))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(refreshed["last_imported"], json!(1));
-    assert_eq!(refreshed["last_skipped"], json!(0));
+    // Manual refresh runs as a job; its result imports the node and reports
+    // the counts.
+    let refreshed = refresh_to_end(&client, &base, &cookie, pool_id, sub_id).await;
+    assert_eq!(refreshed["result"]["last_imported"], json!(1));
+    assert_eq!(refreshed["result"]["last_skipped"], json!(0));
 
     // Omitting url on update keeps the stored link; the entry survives.
     client
@@ -1238,19 +1229,9 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
         .send()
         .await
         .unwrap();
-    let refreshed: Value = client
-        .post(format!(
-            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh"
-        ))
-        .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let refreshed = refresh_to_end(&client, &base, &cookie, pool_id, sub_id).await;
     assert_eq!(
-        refreshed["last_imported"],
+        refreshed["result"]["last_imported"],
         json!(1),
         "kept URL still fetches"
     );
@@ -1285,6 +1266,293 @@ async fn subscription_admin_api_round_trips_and_masks_the_url() {
     assert!(entries.as_array().unwrap().is_empty());
 }
 
+/// POSTs the manual refresh and follows its job until it ends (the gateway
+/// answers `202` at once and the job runs off the request); returns the final
+/// snapshot, whose `result` carries the refreshed subscription.
+async fn refresh_to_end(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    pool_id: i64,
+    sub_id: i64,
+) -> Value {
+    let path = format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh");
+    let response = client
+        .post(&path)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        202,
+        "the refresh answers with its job at once"
+    );
+    follow_refresh(client, &path, cookie).await
+}
+
+/// Reads the subscription's newest refresh job until its phase is terminal
+/// (at most 10 s) and returns that snapshot.
+async fn follow_refresh(client: &reqwest::Client, path: &str, cookie: &str) -> Value {
+    for _ in 0..100 {
+        let snapshot: Value = client
+            .get(path)
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !matches!(
+            snapshot["phase"].as_str(),
+            Some("downloading" | "parsing" | "merging")
+        ) {
+            return snapshot;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the refresh job did not end within 10 s");
+}
+
+/// A feed server that sends the first part of its body at once and holds the
+/// rest until released, so a refresh can be caught mid-download with a known
+/// `Content-Length`.
+#[derive(Clone)]
+struct GatedFeed {
+    first: &'static str,
+    rest: &'static str,
+    started: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    release: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+}
+
+async fn gated_feed(
+    first: &'static str,
+    rest: &'static str,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    use axum::body::{Body, Bytes};
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let state = GatedFeed {
+        first,
+        rest,
+        started: Arc::new(Mutex::new(Some(started_tx))),
+        release: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+    };
+    let handler = any(move |State(state): State<GatedFeed>| async move {
+        let length = (state.first.len() + state.rest.len()).to_string();
+        let release = state.release.lock().await.take();
+        let stream = futures_util::stream::unfold(
+            (state, 0u8, release),
+            |(state, step, mut release)| async move {
+                match step {
+                    // The first part lands at once; the rest waits for the release.
+                    0 => {
+                        if let Some(started) = state.started.lock().unwrap().take() {
+                            let _ = started.send(());
+                        }
+                        Some((
+                            Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                                state.first.as_bytes(),
+                            )),
+                            (state, 1, release),
+                        ))
+                    }
+                    1 => {
+                        if let Some(release) = release.as_mut() {
+                            let _ = release.await;
+                        }
+                        Some((
+                            Ok(Bytes::from_static(state.rest.as_bytes())),
+                            (state, 2, None),
+                        ))
+                    }
+                    _ => None,
+                }
+            },
+        );
+        (
+            [
+                (axum::http::header::CONTENT_TYPE, "text/plain".to_string()),
+                (axum::http::header::CONTENT_LENGTH, length),
+            ],
+            Body::from_stream(stream),
+        )
+    });
+    (
+        serve(Router::new().fallback(handler).with_state(state)).await,
+        started_rx,
+        release_tx,
+    )
+}
+
+/// The console's manual refresh is a job: `POST` answers `202` at once while
+/// the feed is slow, `GET` follows the download bytes and phases, and
+/// `DELETE` cancels without touching the subscription's stored state or
+/// entries. A refresh that runs to the end merges the nodes.
+#[tokio::test]
+async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("refresh-job.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let pool: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"edge"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pool_id = pool["id"].as_i64().unwrap();
+    let first = "http://u:p@127.0.0.1:8080\n";
+    let rest = "socks5://127.0.0.1:1080\nvmess://eyJhZGQiOiJ4In0=\n";
+    let (feed, started, release) = gated_feed(first, rest).await;
+    let created: Value = client
+        .post(format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions"))
+        .header("cookie", &cookie)
+        .json(&json!({"url":format!("http://{feed}/sub?token=secret"),"format":"auto","refresh_seconds":3600}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_id = created["id"].as_i64().unwrap();
+    let path = format!("{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}/refresh");
+
+    // Before any manual refresh there is no job and nothing can be cancelled.
+    let none: Value = client
+        .get(&path)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(none.is_null(), "{none}");
+    let conflict = client
+        .delete(&path)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    // A subscription id from another pool never starts a job.
+    let other: Value = client
+        .post(format!("{base}/api/v1/proxy-pools"))
+        .header("cookie", &cookie)
+        .json(&json!({"name":"other"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let foreign = client
+        .post(format!(
+            "{base}/api/v1/proxy-pools/{}/subscriptions/{sub_id}/refresh",
+            other["id"].as_i64().unwrap()
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), 404);
+    assert!(
+        state.proxy_refresh_jobs.get(sub_id).is_none(),
+        "a foreign pool id must not start a job"
+    );
+
+    // POST answers at once while the feed holds the rest of its body.
+    let job: Value = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        client.post(&path).header("cookie", &cookie).send(),
+    )
+    .await
+    .expect("POST must answer while the feed is slow")
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(job["phase"], json!("downloading"), "{job}");
+    assert_eq!(job["subscription_id"], json!(sub_id));
+    assert_eq!(job["pool_id"], json!(pool_id));
+    assert!(job["result"].is_null() && job["error"].is_null());
+    started.await.unwrap();
+    // GET follows the download: the bytes read so far and the known total.
+    let mut snapshot = Value::Null;
+    for _ in 0..50 {
+        snapshot = client
+            .get(&path)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if snapshot["bytes_done"] == json!(first.len()) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(snapshot["phase"], json!("downloading"), "{snapshot}");
+    assert_eq!(snapshot["bytes_done"], json!(first.len()));
+    assert_eq!(snapshot["bytes_total"], json!(first.len() + rest.len()));
+    assert_eq!(snapshot["started_at"], job["started_at"]);
+
+    // DELETE cancels: the job ends cancelled and nothing was stored.
+    let cancelled = client
+        .delete(&path)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status(), 202);
+    let ended = follow_refresh(&client, &path, &cookie).await;
+    assert_eq!(ended["phase"], json!("cancelled"), "{ended}");
+    assert_eq!(
+        ended["error"],
+        json!("proxy subscription refresh cancelled")
+    );
+    assert!(ended["result"].is_null());
+    let subscription = store.proxy_subscription(pool_id, sub_id).await.unwrap();
+    assert_eq!(subscription.last_error, "", "a cancel records no error");
+    assert!(
+        subscription.last_refreshed_at.is_none(),
+        "a cancel does not count as a refresh"
+    );
+    assert!(
+        store.proxy_entries(pool_id).await.unwrap().is_empty(),
+        "a cancelled refresh must not merge"
+    );
+
+    // The cancelled fetch closed the feed side; a second refresh is not held
+    // and ends done with the merged nodes and the counts on its result.
+    drop(release);
+    let done = refresh_to_end(&client, &base, &cookie, pool_id, sub_id).await;
+    assert_eq!(done["phase"], json!("done"), "{done}");
+    assert!(done["error"].is_null());
+    assert_eq!(done["result"]["last_imported"], json!(2));
+    assert_eq!(done["result"]["last_skipped"], json!(1));
+    assert_eq!(done["result"]["last_error"], json!(""));
+    let subscription = store.proxy_subscription(pool_id, sub_id).await.unwrap();
+    assert!(subscription.last_refreshed_at.is_some());
+    assert_eq!(subscription.last_imported, 2);
+    assert_eq!(store.proxy_entries(pool_id).await.unwrap().len(), 2);
+}
 #[tokio::test]
 async fn paste_import_creates_static_nodes_and_is_idempotent() {
     let directory = tempfile::tempdir().unwrap();
@@ -1771,7 +2039,7 @@ async fn subscription_fetch_error_never_leaks_the_url_token() {
         .build()
         .unwrap();
     let failure = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap_err();
     assert!(failure.contains("connection failed"), "{failure}");
@@ -1834,7 +2102,7 @@ async fn deleting_a_subscription_mid_refresh_leaves_no_orphan_entries() {
     let sub_id = subscription.id;
     let handle = tokio::spawn(async move {
         refresh_store
-            .refresh_proxy_subscription(sub_id, &client, &refresh_keys)
+            .refresh_proxy_subscription(sub_id, &client, &refresh_keys, None)
             .await
     });
     // Let the fetch start, then delete the subscription before the merge.
@@ -1871,7 +2139,7 @@ async fn concurrent_subscription_merges_serialize_on_one_snapshot() {
         .unwrap();
     let client = reqwest::Client::new();
     let results = futures_util::future::join_all(
-        (0..8).map(|_| store.refresh_proxy_subscription(sub.id, &client, &keys)),
+        (0..8).map(|_| store.refresh_proxy_subscription(sub.id, &client, &keys, None)),
     )
     .await;
     for result in results {
@@ -1891,7 +2159,7 @@ async fn concurrent_subscription_merges_serialize_on_one_snapshot() {
         .await
         .unwrap();
     let failed = store
-        .refresh_proxy_subscription(sub.id, &client, &keys)
+        .refresh_proxy_subscription(sub.id, &client, &keys, None)
         .await;
     assert!(failed.is_err());
     assert!(
@@ -2230,14 +2498,14 @@ async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
         .unwrap();
     let client = sepia_gateway::proxy_feed::feed_client().unwrap();
     store
-        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap();
     assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
     // The feed now parses but yields zero usable nodes (unsupported scheme).
     *body.lock().unwrap() = "not-a-proxy://x\n".to_string();
     let failure = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys)
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap_err();
     assert!(failure.contains("no usable nodes"), "{failure}");

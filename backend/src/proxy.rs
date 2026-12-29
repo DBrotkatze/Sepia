@@ -1054,17 +1054,24 @@ impl Store {
     /// entry ids and health state; vanished nodes are removed, new nodes are
     /// appended. A failed fetch records `last_error`, leaves entries alone,
     /// and returns Err so callers report failure instead of a false success.
+    ///
+    /// A console job (`Some`) is told the download bytes and the phases as
+    /// they pass, and may be cancelled before the merge: a cancelled refresh
+    /// ends at once with [`crate::proxy_refresh::CANCELLED`], stores nothing
+    /// and leaves the entries untouched. The merge itself is never
+    /// interrupted.
     pub async fn refresh_proxy_subscription(
         &self,
         subscription_id: i64,
         client: &reqwest::Client,
         keys: &crate::KeyStore,
+        job: Option<&crate::proxy_refresh::ProxyRefreshJob>,
     ) -> Result<ProxySubscription, String> {
         let subscription = self
             .subscription_by_id(subscription_id)
             .await?
             .ok_or_else(|| String::from("proxy subscription not found"))?;
-        let outcome = async {
+        let download = async {
             // reqwest's Display embeds the full request URL (with the account
             // token). Only URL-free classifications may reach logs/last_error.
             let response = client.get(&subscription.url).send().await.map_err(|e| {
@@ -1095,6 +1102,9 @@ impl Store {
             {
                 return Err("subscription body exceeds 4 MiB".into());
             }
+            if let Some(job) = job {
+                job.set_bytes_total(response.content_length().unwrap_or(0));
+            }
             let mut response = response;
             let mut bytes: Vec<u8> = Vec::new();
             while let Some(chunk) = response
@@ -1106,12 +1116,40 @@ impl Store {
                     return Err("subscription body exceeds 4 MiB".into());
                 }
                 bytes.extend_from_slice(&chunk);
+                if let Some(job) = job {
+                    job.add_bytes(chunk.len() as u64);
+                }
             }
-            let body = String::from_utf8(bytes)
-                .map_err(|_| "subscription body is not UTF-8".to_string())?;
-            crate::proxy_feed::parse_feed(&subscription.format, &body)
-        }
-        .await;
+            String::from_utf8(bytes).map_err(|_| "subscription body is not UTF-8".to_string())
+        };
+        // A cancelled job stops waiting for the download at once: the fetch
+        // is dropped and nothing has been written.
+        let body = match job {
+            Some(job) => tokio::select! {
+                body = download => body,
+                _ = job.wait_for_cancel() => return Err(crate::proxy_refresh::CANCELLED.to_string()),
+            },
+            None => download.await,
+        };
+        let outcome = match body {
+            Err(message) => Err(message),
+            Ok(body) => {
+                if let Some(job) = job {
+                    job.set_parsing();
+                }
+                crate::proxy_feed::parse_feed(&subscription.format, &body).and_then(|feed| {
+                    // Cancellation stays safe up to the merge: past this point
+                    // the nodes are written in one transaction.
+                    if job.is_some_and(|job| job.is_cancelled()) {
+                        return Err(crate::proxy_refresh::CANCELLED.to_string());
+                    }
+                    if let Some(job) = job {
+                        job.set_merging();
+                    }
+                    Ok(feed)
+                })
+            }
+        };
         let feed = match outcome {
             Ok(feed) if feed.nodes.is_empty() => {
                 // A parsed-but-empty feed (airport outage, unsupported types)
@@ -1120,6 +1158,8 @@ impl Store {
                 Err("subscription returned no usable nodes".to_string())
             }
             Ok(feed) => Ok(feed),
+            // A cancelled refresh stored nothing and records nothing.
+            Err(message) if message == crate::proxy_refresh::CANCELLED => return Err(message),
             Err(message) => Err(message),
         };
         match feed {

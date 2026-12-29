@@ -52,6 +52,8 @@ export type ApiProxyPool = { id: number; name: string; enabled: boolean; strateg
 export type ApiProxyEntry = { id: number; pool_id: number; scheme: string; host: string; port: number; username: string; has_secret: boolean; enabled: boolean; source: string; subscription_id: number | null; position: number; is_tunnel: boolean; local_port: number | null }
 export type ApiProxyHealth = { consecutive_failures: number; cooldown_until: string | null; last_error: string; last_latency_ms: number | null }
 export type ApiProxySubscription = { id: number; pool_id: number; url_masked: string; format: string; refresh_seconds: number; enabled: boolean; last_refreshed_at: string | null; last_error: string; last_imported: number; last_skipped: number }
+/** A proxy subscription refresh job (`…/subscriptions/{id}/refresh`): the download as far as it got and, once the job ends, the refreshed subscription or why nothing was merged. */
+export type ApiProxyRefreshJob = { subscription_id: number; pool_id: number; started_at: string; phase: 'downloading' | 'parsing' | 'merging' | 'done' | 'failed' | 'cancelled'; bytes_done: number; bytes_total: number; result: ApiProxySubscription | null; error: string | null }
 export type ApiTunnelStatus = { state: string; binary_path: string; version: string; error: string; entries: number; ready: number }
 
 /**

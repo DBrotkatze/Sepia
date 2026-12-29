@@ -35,6 +35,7 @@ pub mod protocol;
 pub mod provider_monitor;
 pub mod proxy;
 pub mod proxy_feed;
+pub mod proxy_refresh;
 pub mod quota;
 pub mod realtime;
 pub mod relay;

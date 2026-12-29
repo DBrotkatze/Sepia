@@ -294,6 +294,7 @@ async fn start_gateway(
         backup_jobs: Default::default(),
         model_sync_jobs: Default::default(),
         metadata_sync_jobs: Default::default(),
+        proxy_refresh_jobs: Default::default(),
     };
     Ok(Startup {
         listener,
@@ -405,7 +406,12 @@ fn start_background(state: &AppState) {
                             pool_entry_fingerprint(&proxy_state.store, subscription.pool_id).await;
                         if let Err(message) = proxy_state
                             .store
-                            .refresh_proxy_subscription(subscription.id, &client, &proxy_state.keys)
+                            .refresh_proxy_subscription(
+                                subscription.id,
+                                &client,
+                                &proxy_state.keys,
+                                None,
+                            )
                             .await
                         {
                             eprintln!("proxy subscription sweep failed: {message}");

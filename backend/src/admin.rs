@@ -4629,7 +4629,9 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route(
             "/proxy-pools/{id}/subscriptions/{subscription_id}/refresh",
-            post(refresh_proxy_subscription),
+            post(refresh_proxy_subscription)
+                .get(proxy_subscription_refresh_job)
+                .delete(cancel_proxy_subscription_refresh),
         )
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update/status", get(crate::self_update::update_status))
@@ -4906,8 +4908,11 @@ async fn delete_proxy_subscription(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-/// Manual refresh: fetch + merge now. Publishes the pool domains so other
-/// consoles reload entries; the periodic sweep does the same.
+/// Manual refresh as a job: fetch + merge in the background and answer at
+/// once with its progress, which the console follows through the GET below.
+/// A refresh already running for the subscription is returned instead of a
+/// second one. The job publishes the pool domains once it merged nodes, as
+/// the periodic sweep does.
 async fn refresh_proxy_subscription(
     State(state): State<AppState>,
     Path((id, subscription_id)): Path<(i64, i64)>,
@@ -4921,16 +4926,35 @@ async fn refresh_proxy_subscription(
         Ok(client) => client,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    match state
-        .store
-        .refresh_proxy_subscription(subscription_id, &client, &state.keys)
-        .await
-    {
-        Ok(subscription) => {
-            state.events.publish(&["providers", "routes"]);
-            Json(json!(subscription)).into_response()
+    let job = crate::proxy_refresh::start_refresh(&state, id, subscription_id, client);
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+/// The subscription's newest refresh job of this process, running or
+/// finished; `null` when this process has not refreshed it.
+async fn proxy_subscription_refresh_job(
+    State(state): State<AppState>,
+    Path((_, subscription_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.proxy_refresh_jobs.get(subscription_id) {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => Json(Value::Null).into_response(),
+    }
+}
+/// Cancels the subscription's running refresh job: a download still pending
+/// ends at once and no nodes are merged.
+async fn cancel_proxy_subscription_refresh(
+    State(state): State<AppState>,
+    Path((_, subscription_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.proxy_refresh_jobs.running(subscription_id) {
+        Some(job) => {
+            job.cancel();
+            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
         }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        None => error(
+            StatusCode::CONFLICT,
+            "no proxy subscription refresh in progress",
+        ),
     }
 }
 
