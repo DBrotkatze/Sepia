@@ -2,7 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import { Check, LoaderCircle, RotateCcw, Upload } from 'lucide-react'
 import { api, ApiError } from '../api'
 import {
+  IMPORT_POLL_MS,
   RESTORE_TIMEOUT_MS,
+  importPercent,
+  importPhaseKey,
+  importStatusPath,
+  parseImportJob,
   parseRestoreState,
   restorePollDelay,
   restoreStartPath,
@@ -47,6 +52,9 @@ export function BackupRestoreDialog({
   // The form is kept across a failure so a wrong token or phrase can be fixed.
   const [progress, setProgress] = useState<[number, number]>([0, 1])
   const [statusMessage, setStatusMessage] = useState('')
+  // The import job's decrypt progress: `undefined` while no import job is
+  // followed, `null` while the archive's size is unknown.
+  const [importProgress, setImportProgress] = useState<number | null | undefined>(undefined)
   const [failure, setFailure] = useState('')
   const cancelled = useRef(false)
   // A restore outlives the dialog's patience: the gateway keeps running it,
@@ -66,6 +74,7 @@ export function BackupRestoreDialog({
     setStep('form')
     setProgress([0, 1])
     setStatusMessage('')
+    setImportProgress(undefined)
     setFailure('')
     // A dialog instance is reused across opens; reset only when it opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -161,21 +170,53 @@ export function BackupRestoreDialog({
         )
         if (cancelled.current) return
         setStep('restoring')
-        const finished = await api<{ backup?: { id: string }; restore_id?: string }>('/api/v1/backups/import/finish', {
+        const finished = await api<unknown>('/api/v1/backups/import/finish', {
           method: 'POST',
           body: JSON.stringify({ upload_id: uploadId, recovery_password: phrase, ...(mode === 'recovery' ? { token: bootstrapToken.trim() } : {}) }),
         })
-        if (mode === 'recovery') {
-          id = finished.restore_id ?? ''
+        const first = parseImportJob(finished)
+        if (first) {
+          // The gateway decrypts and validates the archive as a job. It is
+          // followed until the recovery restore started (its record takes
+          // over) or the archive is registered for the import mode's restore.
+          let job = first
+          while (!cancelled.current && !job.restore_id && job.phase !== 'done' && job.phase !== 'failed') {
+            const percent = importPercent(job)
+            setImportProgress(percent)
+            setStatusMessage(t(importPhaseKey(job), { percent: percent ?? 0 }))
+            await new Promise((resume) => setTimeout(resume, IMPORT_POLL_MS))
+            if (cancelled.current) return
+            const next = parseImportJob(await api<unknown>(importStatusPath(job.import_id), { cache: 'no-store' }))
+            if (next) job = next
+          }
+          if (job.phase === 'failed') throw new Error(job.error || t('backupRestoreFailedPhase'))
+          if (mode === 'recovery') {
+            id = job.restore_id ?? ''
+          } else {
+            const started = await api<{ restore_id: string }>(restoreStartPath(job.backup?.id ?? ''), {
+              method: 'POST',
+              body: JSON.stringify({ recovery_password: phrase, confirm: true }),
+            })
+            id = started.restore_id
+          }
         } else {
-          const started = await api<{ restore_id: string }>(restoreStartPath(finished.backup?.id ?? ''), {
-            method: 'POST',
-            body: JSON.stringify({ recovery_password: phrase, confirm: true }),
-          })
-          id = started.restore_id
+          // An older gateway finished the import itself and, in recovery
+          // mode, already started the restore.
+          const answer = finished as { backup?: { id: string }; restore_id?: string }
+          if (mode === 'recovery') {
+            id = answer.restore_id ?? ''
+          } else {
+            const started = await api<{ restore_id: string }>(restoreStartPath(answer.backup?.id ?? ''), {
+              method: 'POST',
+              body: JSON.stringify({ recovery_password: phrase, confirm: true }),
+            })
+            id = started.restore_id
+          }
         }
       }
       if (!id) throw new ApiError('gateway did not start the restore', 500)
+      // From here on the restore record carries the progress.
+      setImportProgress(undefined)
       setRestoreId(id)
       await follow(id)
     } catch (cause) {
@@ -258,7 +299,12 @@ export function BackupRestoreDialog({
               <progress max={progress[1]} value={progress[0]} />
             </>
           )}
-          {step === 'restoring' && <p>{statusMessage || t('backupRestoreDraining')}</p>}
+          {step === 'restoring' && (
+            <>
+              <p>{statusMessage || t('backupRestoreDraining')}</p>
+              {importProgress !== undefined && <progress max={100} value={importProgress ?? undefined} />}
+            </>
+          )}
           {step === 'waiting' && (
             <>
               <Check size={22} />

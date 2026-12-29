@@ -139,7 +139,7 @@ async fn restore_archive(state: &AppState, archive: &Path) -> restore::RestoreSt
     std::fs::create_dir_all(&uploads).unwrap();
     let upload = uploads.join(".test-upload.part");
     std::fs::copy(archive, &upload).unwrap();
-    let record = backup::import_archive(&state.data_directory, &upload, RECOVERY_PHRASE)
+    let record = backup::import_archive(&state.data_directory, &upload, RECOVERY_PHRASE, None)
         .await
         .unwrap();
     let snapshot = uploads.join(format!(".{}.restore.db", record.id));
@@ -685,7 +685,8 @@ async fn a_backup_file_is_uploaded_in_chunks_and_registered_as_a_local_backup() 
         );
     }
 
-    // The wrong phrase rejects the archive and discards the upload.
+    // The wrong phrase rejects the archive and discards the upload: the
+    // request is accepted, and the import job ends failed with nothing staged.
     let rejected = client
         .post(format!("{base}/api/v1/backups/import/finish"))
         .header("cookie", &admin)
@@ -693,15 +694,317 @@ async fn a_backup_file_is_uploaded_in_chunks_and_registered_as_a_local_backup() 
         .send()
         .await
         .unwrap();
-    assert_eq!(rejected.status(), 400);
+    assert_eq!(rejected.status(), 202);
+    let job = finished_import(&client, &base, &upload, rejected.json().await.unwrap()).await;
+    assert_eq!(job["phase"], "failed", "{job}");
     assert!(
-        !directory
+        job["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("wrong recovery password")),
+        "{job}"
+    );
+    assert!(job["backup"].is_null(), "{job}");
+    assert_staging_is_empty(&state.data_directory, &upload);
+    assert_eq!(backup::list(&state.data_directory).len(), 1);
+}
+
+/// Follows an import job from the POST's answer (`started`) through the
+/// status endpoint until it ends `done` or `failed`. The status endpoint
+/// returns one job by upload id, so no session is sent.
+async fn finished_import(
+    client: &reqwest::Client,
+    base: &str,
+    upload: &str,
+    mut job: Value,
+) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while job["phase"] != "done" && job["phase"] != "failed" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the import job did not end: {job}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job = client
+            .get(import_status_path(base, upload))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    job
+}
+
+fn import_status_path(base: &str, upload: &str) -> String {
+    format!("{base}/api/v1/backups/import/{upload}")
+}
+
+/// No staged upload, decrypt check or temporary archive of `upload` is left
+/// under `backups/` (another upload's staged file is not `upload`'s).
+fn assert_staging_is_empty(directory: &Path, upload: &str) {
+    let leftovers: Vec<String> = std::fs::read_dir(directory.join("backups"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            name.contains(upload) || name.ends_with(".tmp") || name.ends_with(".import-check.db")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "staged files left behind: {leftovers:?}"
+    );
+}
+
+/// Uploads `bytes` in two chunks as an administrator and returns the upload id.
+async fn upload_as_administrator(
+    client: &reqwest::Client,
+    base: &str,
+    admin: &str,
+    bytes: &[u8],
+) -> String {
+    let begun: Value = client
+        .post(format!("{base}/api/v1/backups/import/begin"))
+        .header("cookie", admin)
+        .json(&json!({"total_bytes": bytes.len()}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload = begun["upload_id"].as_str().unwrap().to_string();
+    let half = bytes.len() / 2;
+    for (offset, slice) in [(0, &bytes[..half]), (half, &bytes[half..])] {
+        let accepted: Value = client
+            .post(format!(
+                "{base}/api/v1/backups/import/chunk?upload_id={upload}&offset={offset}"
+            ))
+            .header("cookie", admin)
+            .body(slice.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted["bytes"].as_u64().unwrap() as usize,
+            offset + slice.len()
+        );
+    }
+    upload
+}
+
+/// The archive of a seeded gateway, as a console uploads it.
+async fn archive_of(seed_name: &str) -> (tempfile::TempDir, Vec<u8>) {
+    let source = tempdir().unwrap();
+    let source_store = Store::connect(&source.path().join("sepia.db"))
+        .await
+        .unwrap();
+    let source_state = state_for(source_store, source.path(), KeyStore::testing()).await;
+    seed(&source_state.store, &source_state.keys, seed_name).await;
+    let record = create_backup(&source_state, true).await;
+    let bytes = std::fs::read(
+        source
             .path()
             .join("backups")
-            .join(format!(".upload-{upload}.part"))
-            .exists()
+            .join(format!("{}.sepia", record.id)),
+    )
+    .unwrap();
+    (source, bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_finish_runs_as_a_job() {
+    let (_source, bytes) = archive_of("From the backup").await;
+    let directory = tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("sepia.db"))
+        .await
+        .unwrap();
+    let state = state_for(store, directory.path(), KeyStore::testing()).await;
+    seed(&state.store, &state.keys, "Original").await;
+    let base = serve(state.clone()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let upload = upload_as_administrator(&client, &base, &admin, &bytes).await;
+
+    // An import nothing started is unknown.
+    let unknown = client
+        .get(import_status_path(&base, &"0".repeat(32)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 404);
+
+    // The request answers at once; decrypting and validating the archive is
+    // the job's.
+    let started = std::time::Instant::now();
+    let finished = client
+        .post(format!("{base}/api/v1/backups/import/finish"))
+        .header("cookie", &admin)
+        .json(&json!({"upload_id": upload, "recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished.status(), 202);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the import request waited for the decrypt"
     );
-    assert_eq!(backup::list(&state.data_directory).len(), 1);
+    let job: Value = finished.json().await.unwrap();
+    assert_eq!(job["import_id"], upload);
+    assert_eq!(job["phase"], "importing", "{job}");
+    assert_eq!(job["bytes_total"], bytes.len() as u64);
+    assert_eq!(job["bytes_done"], 0);
+    assert!(
+        job["backup"].is_null() && job["restore_id"].is_null(),
+        "{job}"
+    );
+
+    // The console follows the job without a session until it ends: the
+    // archive is then registered, and nothing stays staged.
+    let done = finished_import(&client, &base, &upload, job).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    assert!(done["error"].is_null(), "{done}");
+    let backup_id = done["backup"]["id"]
+        .as_str()
+        .expect("the registered backup");
+    assert!(
+        backup::list(&state.data_directory)
+            .iter()
+            .any(|record| record.id == backup_id),
+        "the imported archive is listed"
+    );
+    assert!(done["restore_id"].is_null(), "{done}");
+    assert_staging_is_empty(&state.data_directory, &upload);
+    assert_seeded(&state.store, &state.keys, "Original").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_import_hands_the_console_a_restore_id() {
+    let (_source, bytes) = archive_of("From the old machine").await;
+    // A gateway without an administrator, with its own master key and a
+    // directory where the restore would stage the backup's key: the restore
+    // stops there, before the database is touched and before the restart a
+    // finished restore ends with.
+    let target = tempdir().unwrap();
+    let target_store = Store::connect(&target.path().join("sepia.db"))
+        .await
+        .unwrap();
+    let target_keys = KeyStore::from_backup_master([9; 32]);
+    let mut target_state = state_for(target_store, target.path(), target_keys.clone()).await;
+    target_state
+        .store
+        .verify_keystore(&target_keys)
+        .await
+        .unwrap();
+    target_state.bootstrap_token = "sepia_bootstrap_restore".into();
+    std::fs::create_dir(target.path().join("restore-staged-master-key")).unwrap();
+    let base = serve(target_state.clone()).await;
+    let client = reqwest::Client::new();
+    let token = "sepia_bootstrap_restore";
+
+    let begun: Value = client
+        .post(format!("{base}/api/v1/backups/import/begin"))
+        .json(&json!({"total_bytes": bytes.len(), "token": token}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload = begun["upload_id"].as_str().unwrap().to_string();
+    let half = bytes.len() / 2;
+    for (offset, slice) in [(0, &bytes[..half]), (half, &bytes[half..])] {
+        let accepted: Value = client
+            .post(format!(
+                "{base}/api/v1/backups/import/chunk?upload_id={upload}&offset={offset}"
+            ))
+            .header("x-sepia-bootstrap-token", token)
+            .body(slice.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted["bytes"].as_u64().unwrap() as usize,
+            offset + slice.len()
+        );
+    }
+    let finished = client
+        .post(format!("{base}/api/v1/backups/import/finish"))
+        .json(&json!({"upload_id": upload, "recovery_password": RECOVERY_PHRASE, "token": token}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(finished.status(), 202, "{}", finished.text().await.unwrap());
+    let started: Value = finished.json().await.unwrap();
+    assert_eq!(started["phase"], "importing", "{started}");
+
+    // The import registers the archive, then starts the restore: the job
+    // carries the restore id the console follows from here on.
+    let mut job = started;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while job["restore_id"].is_null() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the import job did not start the restore: {job}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        job = client
+            .get(import_status_path(&base, &upload))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_ne!(job["phase"], "failed", "{job}");
+    }
+    let restore_id = job["restore_id"].as_str().unwrap().to_string();
+    assert_eq!(restore_id.len(), 32);
+    let backup_id = job["backup"]["id"].as_str().unwrap();
+    assert_staging_is_empty(target.path(), &upload);
+
+    // The restore record is readable by that id alone and names the import.
+    let record: Value = client
+        .get(format!("{base}/api/v1/backups/restore/{restore_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["id"], restore_id);
+    assert_eq!(record["backup_id"], backup_id);
+    // The restore proceeds on its own: here it ends at the staged key, with
+    // the database untouched.
+    let mut record = record;
+    while record["phase"] == "draining" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restore did not proceed: {record}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        record = client
+            .get(format!("{base}/api/v1/backups/restore/{restore_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    }
+    assert_eq!(record["phase"], "failed", "{record}");
+    assert!(!target_state.store.initialized().await.unwrap());
+    let ended = finished_import(&client, &base, &upload, job).await;
+    assert_eq!(ended["phase"], "done", "{ended}");
+    assert_eq!(ended["restore_id"], restore_id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

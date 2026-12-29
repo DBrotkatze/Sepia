@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
+import type { TranslationKey } from '../i18n'
 import { api } from '../api'
 import { pluginRpcPath } from '../plugin-rpc'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
@@ -17,6 +18,39 @@ import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from 
 type ConfigSchema = {
   type?: string
   properties?: Record<string, { type?: string; description?: string; default?: unknown }>
+}
+
+/** The install job an accepted package starts (`POST /plugins/install` → `202`). */
+type InstallJob = {
+  startedAt: string
+  phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
+  error: string
+}
+
+// How long to wait before reading the install job again.
+const INSTALL_POLL_MS = 1500
+
+const installPhaseKeys: Record<string, TranslationKey> = {
+  validating: 'pluginInstallPhaseValidating',
+  migrating: 'pluginInstallPhaseMigrating',
+  storing: 'pluginInstallPhaseStoring',
+  reloading: 'pluginInstallPhaseReloading',
+}
+
+/**
+ * Reads an install job from the gateway's answer. An older gateway installs
+ * synchronously and answers `{id, version}` without a phase: that is `null`,
+ * and the plugin is already installed.
+ */
+function parseInstallJob(raw: unknown): InstallJob | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const job = raw as Record<string, unknown>
+  if (typeof job.phase !== 'string' || !job.phase) return null
+  return {
+    startedAt: typeof job.started_at === 'string' ? job.started_at : '',
+    phase: job.phase,
+    error: typeof job.error === 'string' ? job.error : '',
+  }
 }
 
 function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) {
@@ -187,18 +221,31 @@ function PluginUi({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) 
 }
 
 export function PluginsView() {
-  const { plugins, notify, run, session } = useWorkspace()
+  const { plugins, notify, refresh, run, session } = useWorkspace()
   const canManage = session?.role === 'admin' && session.can_edit
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [installOpen, setInstallOpen] = useState(false)
   const [packageFile, setPackageFile] = useState<File | null>(null)
   const [installing, setInstalling] = useState(false)
+  // The running install's phase, shown as the button's label and status line.
+  const [installPhase, setInstallPhase] = useState<TranslationKey | ''>('')
+  const [installFailure, setInstallFailure] = useState('')
   const [configTarget, setConfigTarget] = useState<Plugin | null>(null)
   const [uiTarget, setUiTarget] = useState<Plugin | null>(null)
   const [uninstallTarget, setUninstallTarget] = useState<Plugin | null>(null)
   const [busyId, setBusyId] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
+  // The install poll ends with the view; an install already running is not
+  // stacked with a second one.
+  const alive = useRef(true)
+  const polling = useRef(false)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -216,20 +263,40 @@ export function PluginsView() {
       notify(t('pluginChoosePackage'))
       return
     }
+    if (polling.current) return
+    polling.current = true
     setInstalling(true)
+    setInstallPhase('')
+    setInstallFailure('')
     try {
       const form = new FormData()
       form.append('package', packageFile)
-      await run(() => api('/api/v1/plugins/install', { method: 'POST', body: form }), ['plugins'])
+      let job = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
+      // The gateway validates, migrates, stores and reloads the plugin as a
+      // job; follow it to its end.
+      while (job && job.phase !== 'done' && job.phase !== 'failed') {
+        setInstallPhase(installPhaseKeys[job.phase] ?? 'installing')
+        await new Promise((resume) => setTimeout(resume, INSTALL_POLL_MS))
+        if (!alive.current) return
+        const next = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { cache: 'no-store' }))
+        if (next && next.startedAt === job.startedAt) job = next
+      }
+      if (job?.phase === 'failed') {
+        // A failed migration stored nothing: the installed version is unchanged.
+        setInstallFailure(`${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`)
+        return
+      }
+      await refresh(undefined, ['plugins'])
       notify(t('pluginInstalled'))
       setInstallOpen(false)
       setPackageFile(null)
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
+      polling.current = false
       setInstalling(false)
     }
-  }, [packageFile, notify, run, t])
+  }, [packageFile, notify, refresh, t])
 
   const toggle = useCallback(
     async (plugin: Plugin) => {
@@ -416,9 +483,15 @@ export function PluginsView() {
             {packageFile ? packageFile.name : t('choosePackage')}
           </button>
           <p className="plugin-package-hint">{t('pluginPackageHint')}</p>
+          {installing && installPhase && (
+            <p className="plugin-package-hint" role="status" aria-live="polite">
+              {t(installPhase)}
+            </p>
+          )}
+          {installFailure && <p className="setting-note database-error" role="alert">{installFailure}</p>}
           <DialogActions
             onClose={() => setInstallOpen(false)}
-            label={installing ? t('installing') : t('installLocally')}
+            label={installing ? (installPhase ? t(installPhase) : t('installing')) : t('installLocally')}
             disabled={installing || !packageFile}
           />
         </form>

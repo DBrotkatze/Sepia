@@ -140,21 +140,76 @@ async fn admin(address: SocketAddr, state: &AppState) -> (reqwest::Client, Strin
     (client, cookie)
 }
 
-async fn install(
-    client: &reqwest::Client,
-    base: &str,
-    cookie: &str,
-    bytes: Vec<u8>,
-) -> reqwest::Response {
+/// What an install answered: the POST's status and, for a package the gateway
+/// accepted, the install job once it ended. A package refused at once (a
+/// malformed package or a downgrade) carries no job.
+#[derive(Debug)]
+struct Installed {
+    status: reqwest::StatusCode,
+    job: Value,
+}
+
+async fn install(client: &reqwest::Client, base: &str, cookie: &str, bytes: Vec<u8>) -> Installed {
     let part = reqwest::multipart::Part::bytes(bytes).file_name("plugin.zip");
     let form = reqwest::multipart::Form::new().part("package", part);
-    client
+    let response = client
         .post(format!("{base}/api/v1/plugins/install"))
         .header("cookie", cookie)
         .multipart(form)
         .send()
         .await
-        .unwrap()
+        .unwrap();
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if status != reqwest::StatusCode::ACCEPTED {
+        return Installed {
+            status,
+            job: Value::Null,
+        };
+    }
+    let job = wait_for_install(client, base, cookie, &body).await;
+    Installed { status, job }
+}
+
+/// Follows the install job the POST answered (`started`) through the job
+/// endpoint until it ends `done` or `failed`. The endpoint returns the
+/// newest job, which is this one for as long as the test installs in turn.
+async fn wait_for_install(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    started: &Value,
+) -> Value {
+    let mut job = started.clone();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while job["phase"] != "done" && job["phase"] != "failed" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the install job did not end: {job}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        job = client
+            .get(format!("{base}/api/v1/plugins/install"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            job["started_at"], started["started_at"],
+            "the newest install job is not the one this install started: {job}"
+        );
+    }
+    job
+}
+
+/// Installs a package and waits until the job stored it.
+async fn install_stored(client: &reqwest::Client, base: &str, cookie: &str, bytes: Vec<u8>) {
+    let installed = install(client, base, cookie, bytes).await;
+    assert_eq!(installed.status, 202, "{installed:?}");
+    assert_eq!(installed.job["phase"], "done", "{installed:?}");
 }
 
 #[tokio::test]
@@ -168,7 +223,7 @@ async fn rpc_rejects_encoded_paths_outside_the_plugin_namespace() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
@@ -178,7 +233,6 @@ async fn rpc_rejects_encoded_paths_outside_the_plugin_namespace() {
         ),
     )
     .await;
-    assert_eq!(installed.status(), 200);
     for path in [
         "..%2F..%2Fkeys",
         "nested%2F..%2F..%2Fsettings",
@@ -209,14 +263,13 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes(&manifest_json(), Some("ok")),
     )
     .await;
-    assert_eq!(installed.status(), 200);
     let mut manifest = manifest_json();
     manifest["id"] = json!("bad-module");
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -227,8 +280,16 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     zip.write_all(b"\0asmINVALID").unwrap();
     zip.start_file("ui/index.html", options).unwrap();
     zip.write_all(b"ok").unwrap();
+    // The module is compiled in the job, so the request accepted the package;
+    // the job then fails without storing anything.
     let rejected = install(&client, &base, &cookie, zip.finish().unwrap().into_inner()).await;
-    assert_eq!(rejected.status(), 400);
+    assert_eq!(rejected.status, 202, "{rejected:?}");
+    assert_eq!(rejected.job["phase"], "failed", "{rejected:?}");
+    assert!(
+        rejected.job["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
     assert!(store.plugin("bad-module").await.unwrap().is_none());
     let mut bad_record = store.plugin("echo").await.unwrap().unwrap();
     bad_record.id = "bad-module".into();
@@ -262,6 +323,93 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_runs_as_a_job_with_phases() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("install-job.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+
+    // Before any install there is no job to follow.
+    let before = client
+        .get(format!("{base}/api/v1/plugins/install"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    let before_status = before.status();
+    let allowed = before
+        .headers()
+        .get("allow")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let before = before.text().await.unwrap();
+    assert_eq!(before_status, 200, "{before_status} {allowed:?} {before}");
+    assert_eq!(before, "null");
+
+    // The package is read and unpacked, then the request answers at once;
+    // compiling, storing and reloading the module is the job's.
+    let started = std::time::Instant::now();
+    let accepted = client
+        .post(format!("{base}/api/v1/plugins/install"))
+        .header("cookie", &cookie)
+        .multipart(
+            reqwest::multipart::Form::new().part(
+                "package",
+                reqwest::multipart::Part::bytes(package_bytes(&manifest_json(), Some("ok")))
+                    .file_name("plugin.zip"),
+            ),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), 202);
+    let answered = started.elapsed();
+    assert!(
+        answered < std::time::Duration::from_secs(1),
+        "the install request waited for the job: {answered:?}"
+    );
+    let job: Value = accepted.json().await.unwrap();
+    assert_eq!(job["plugin_id"], "echo");
+    assert_eq!(job["version"], "1.0.0");
+    assert!(job["from_version"].is_null(), "{job}");
+    assert!(
+        matches!(
+            job["phase"].as_str(),
+            Some("validating" | "migrating" | "storing" | "reloading" | "done")
+        ),
+        "{job}"
+    );
+
+    // The job endpoint reaches `done`, and the plugin is listed with the
+    // new version.
+    let done = wait_for_install(&client, &base, &cookie, &job).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    assert!(done["error"].is_null(), "{done}");
+    let listed: Value = client
+        .get(format!("{base}/api/v1/plugins"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plugin = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["id"] == "echo")
+        .expect("the installed plugin is listed");
+    assert_eq!(plugin["version"], "1.0.0");
+    assert_eq!(plugin["status"], "disabled");
+}
+
 #[tokio::test]
 async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     fn migration_package(version: &str, output: &str) -> Vec<u8> {
@@ -289,18 +437,23 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
     let old = migration_package("1.0.0", "old-not-json");
-    assert_eq!(install(&client, &base, &cookie, old).await.status(), 200);
+    install_stored(&client, &base, &cookie, old).await;
     store
         .set_plugin_enabled("echo", true, "enabled")
         .await
         .unwrap();
     state.plugins.write().await.reload(&store).await.unwrap();
     let upgraded = install(&client, &base, &cookie, migration_package("2.0.0", "{}")).await;
-    assert_eq!(upgraded.status(), 200, "{}", upgraded.text().await.unwrap());
+    assert_eq!(upgraded.status, 202, "{upgraded:?}");
+    assert_eq!(upgraded.job["phase"], "done", "{upgraded:?}");
+    assert_eq!(upgraded.job["from_version"], "1.0.0");
     assert_eq!(
         store.plugin("echo").await.unwrap().unwrap().version,
         "2.0.0"
     );
+    // The new module's migration fails inside the job: the record is stored
+    // only after the migration succeeded, so the job ends failed and the
+    // previously installed version stays active.
     let failed = install(
         &client,
         &base,
@@ -308,9 +461,18 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         migration_package("3.0.0", "invalid-json"),
     )
     .await;
-    assert_eq!(failed.status(), 400);
+    assert_eq!(failed.status, 202, "{failed:?}");
+    assert_eq!(failed.job["phase"], "failed", "{failed:?}");
+    assert_eq!(failed.job["from_version"], "2.0.0");
+    assert!(
+        failed.job["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("plugin migration failed")),
+        "{failed:?}"
+    );
     let retained = store.plugin("echo").await.unwrap().unwrap();
     assert_eq!(retained.version, "2.0.0");
+    assert_eq!(retained.status, "enabled");
     let output = state
         .plugins
         .read()
@@ -390,7 +552,7 @@ async fn plugin_install_enable_hooks_and_lifecycle() {
     let (client, cookie) = admin(address, &state).await;
 
     // Install (disabled by default) then enable.
-    let response = install(
+    install_stored(
         &client,
         &base,
         &cookie,
@@ -400,7 +562,6 @@ async fn plugin_install_enable_hooks_and_lifecycle() {
         ),
     )
     .await;
-    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
     let listed: Value = client
         .get(format!("{base}/api/v1/plugins"))
         .header("cookie", &cookie)
@@ -530,7 +691,8 @@ async fn plugin_install_enable_hooks_and_lifecycle() {
     let mut old = manifest_json();
     old["version"] = json!("0.9.0");
     let downgrade = install(&client, &base, &cookie, package_bytes(&old, None)).await;
-    assert_eq!(downgrade.status(), 400);
+    assert_eq!(downgrade.status, 400, "{downgrade:?}");
+    assert!(downgrade.job.is_null());
 
     // Disable then uninstall.
     client
@@ -581,14 +743,13 @@ async fn plugin_ui_bundle_rewrites_relative_scripts_and_es_modules() {
         ),
         ("js/dep.js", "export const value = 7;"),
     ];
-    let response = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes_with_ui_assets(&manifest_json(), &assets),
     )
     .await;
-    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
     let ui: Value = client
         .get(format!("{base}/api/v1/plugins/echo/ui-bundle"))
         .header("cookie", &cookie)
@@ -685,7 +846,7 @@ async fn route_filter_excludes_candidates() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    install(
+    install_stored(
         &client,
         &base,
         &cookie,
@@ -729,19 +890,13 @@ async fn plugin_backed_provider_discovers_and_serves() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes(&manifest_json(), Some("<html>echo</html>")),
     )
     .await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
     // Opt into the response marker so the synthetic reply gets rewritten.
     client
         .put(format!("{base}/api/v1/plugins/echo/config"))
@@ -963,19 +1118,13 @@ async fn enabled_plugin_without_config_is_transparent() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes(&manifest_json(), Some("<html>echo</html>")),
     )
     .await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
     // Enable WITHOUT any config: every rewriting hook must be a no-op.
     client
         .post(format!("{base}/api/v1/plugins/echo/enabled"))
@@ -1016,19 +1165,13 @@ async fn rpc_secret_roundtrip_and_http_origin_guard() {
     let address = serve(app(state.clone())).await;
     let base = format!("http://{address}");
     let (client, cookie) = admin(address, &state).await;
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes(&manifest_json(), Some("<html>echo</html>")),
     )
     .await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
     client
         .post(format!("{base}/api/v1/plugins/echo/enabled"))
         .header("cookie", &cookie)
@@ -1101,19 +1244,13 @@ async fn plugin_host_http_routes_through_the_default_proxy_pool() {
     let target = "http://plugin-target.test";
     let mut manifest = manifest_json();
     manifest["http_origins"] = json!([target]);
-    let installed = install(
+    install_stored(
         &client,
         &base,
         &cookie,
         package_bytes(&manifest, Some("<html>echo</html>")),
     )
     .await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
     client
         .post(format!("{base}/api/v1/plugins/echo/enabled"))
         .header("cookie", &cookie)
@@ -1221,13 +1358,7 @@ async fn probe_plugin_gateway(
     target: &str,
     fetch_url: &str,
 ) -> (i64, String) {
-    let installed = install(client, base, cookie, probe_package(target)).await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
+    install_stored(client, base, cookie, probe_package(target)).await;
     client
         .post(format!("{base}/api/v1/plugins/probe/enabled"))
         .header("cookie", cookie)
@@ -1915,13 +2046,7 @@ async fn plugin_rpc_health_follows_each_send_not_the_return_value() {
     let (client, cookie) = admin(address, &state).await;
     let target = "http://plugin-persend-target.test";
     // Install + enable the probe fixture (no provider needed for rpc).
-    let installed = install(&client, &base, &cookie, probe_package(target)).await;
-    assert_eq!(
-        installed.status(),
-        200,
-        "{}",
-        installed.text().await.unwrap()
-    );
+    install_stored(&client, &base, &cookie, probe_package(target)).await;
     client
         .post(format!("{base}/api/v1/plugins/probe/enabled"))
         .header("cookie", &cookie)

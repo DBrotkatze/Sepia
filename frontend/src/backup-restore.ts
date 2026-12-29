@@ -30,6 +30,61 @@ export const BOOTSTRAP_TOKEN_HEADER = 'x-sepia-bootstrap-token'
 export const restoreStatusPath = (restoreId: string) => `/api/v1/backups/restore/${encodeURIComponent(restoreId)}`
 export const restoreStartPath = (backupId: string) => `/api/v1/backups/${encodeURIComponent(backupId)}/restore`
 
+/** The import job of an uploaded archive (`POST …/import/finish` → `202`). */
+export type ImportJob = {
+  import_id: string
+  started_at: string
+  phase: 'importing' | 'restoring' | 'done' | 'failed' | string
+  bytes_done: number
+  bytes_total: number
+  backup: { id: string } | null
+  restore_id: string | null
+  error: string | null
+}
+
+// How long to wait before reading the import job again.
+export const IMPORT_POLL_MS = 1000
+
+export const importStatusPath = (importId: string) => `/api/v1/backups/import/${encodeURIComponent(importId)}`
+
+/**
+ * Reads an import job from the gateway's answer. An older gateway finishes
+ * the import synchronously and answers `{backup, restore_id}` with no phase:
+ * that answer reads as `null`, and the console keeps the synchronous flow.
+ */
+export function parseImportJob(raw: unknown): ImportJob | null {
+  if (raw === null || typeof raw !== 'object') return null
+  const record = raw as Record<string, unknown>
+  const importId = record.import_id
+  const phase = record.phase
+  if (typeof importId !== 'string' || importId.length !== 32 || typeof phase !== 'string' || !phase) return null
+  const backup = record.backup
+  const backupId = backup !== null && typeof backup === 'object' && 'id' in backup ? backup.id : undefined
+  const restoreId = record.restore_id
+  return {
+    import_id: importId,
+    started_at: typeof record.started_at === 'string' ? record.started_at : '',
+    phase,
+    bytes_done: number(record, 'bytes_done'),
+    bytes_total: number(record, 'bytes_total'),
+    backup: typeof backupId === 'string' && backupId ? { id: backupId } : null,
+    restore_id: typeof restoreId === 'string' && restoreId ? restoreId : null,
+    error: typeof record.error === 'string' ? record.error : null,
+  }
+}
+
+/** How far the decrypt is as a whole percent, or `null` while the archive's size is unknown. */
+export function importPercent(job: Pick<ImportJob, 'bytes_done' | 'bytes_total'>): number | null {
+  if (job.bytes_total <= 0) return null
+  return Math.min(100, Math.max(0, Math.floor((job.bytes_done / job.bytes_total) * 100)))
+}
+
+/** The status line of an import job that has not ended; the decrypt's carries its percent. */
+export function importPhaseKey(job: Pick<ImportJob, 'phase' | 'bytes_total'>): TranslationKey {
+  if (job.phase === 'restoring') return 'backupImportRestoring'
+  return job.bytes_total > 0 ? 'backupImportDecrypting' : 'backupImportDecryptingUnknown'
+}
+
 function number(value: unknown, key: string): number {
   const field = value !== null && typeof value === 'object' ? (value as Record<string, unknown>)[key] : undefined
   return typeof field === 'number' && Number.isFinite(field) ? field : 0

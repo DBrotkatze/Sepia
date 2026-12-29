@@ -528,17 +528,45 @@ pub(super) async fn blocking<T: Send + 'static>(
     }
 }
 
-/// Decrypts an archive on a blocking thread; see [`blocking`]. A check job
-/// (`job`) follows the decrypt's progress and can stop it between chunks.
+/// What a decrypt reports its byte progress to: a check job, which may also
+/// stop it between chunks, or the import job, which only follows the bytes.
+pub trait DecryptWatch: Send + Sync {
+    /// The archive position reached so far, against the archive's size.
+    fn decrypt_progress(&self, bytes_done: u64, bytes_total: u64);
+    /// Whether the decrypt must stop before its next chunk.
+    fn decrypt_cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl DecryptWatch for CheckJob {
+    fn decrypt_progress(&self, bytes_done: u64, bytes_total: u64) {
+        CheckJob::decrypt_progress(self, bytes_done, bytes_total)
+    }
+
+    fn decrypt_cancelled(&self) -> bool {
+        self.is_cancelled()
+    }
+}
+
+/// A check's decrypt watcher: its check job when the check has one.
+fn watch(job: Option<&Arc<CheckJob>>) -> Option<Arc<dyn DecryptWatch>> {
+    job.map(|job| Arc::clone(job) as Arc<dyn DecryptWatch>)
+}
+
+/// Decrypts an archive on a blocking thread; see [`blocking`]. A watcher
+/// (`watch`) follows the decrypt's progress; a check job can stop it
+/// between chunks.
 pub(crate) async fn decrypt_on_worker(
     archive: &Path,
     destination: &Path,
     recovery_password: &str,
-    job: Option<Arc<CheckJob>>,
+    watch: Option<Arc<dyn DecryptWatch>>,
 ) -> Result<ArchiveMetadata, String> {
     let (archive, destination) = (archive.to_path_buf(), destination.to_path_buf());
     let phrase = recovery_password.to_string();
-    blocking(move || decrypt_archive_watched(&archive, &destination, &phrase, job.as_deref())).await
+    blocking(move || decrypt_archive_watched(&archive, &destination, &phrase, watch.as_deref()))
+        .await
 }
 
 /// SHA-256 of a whole file, for the signed payload hash of an upload.
@@ -759,14 +787,14 @@ pub fn decrypt_archive(
     decrypt_archive_watched(archive, destination, password, None)
 }
 
-/// Decrypts an archive, reporting its progress to a check job and stopping
-/// with [`CANCELLED`] when the job was cancelled; see [`decrypt_archive`]
-/// for a decrypt nobody follows.
+/// Decrypts an archive, reporting its progress to a watcher and stopping
+/// with [`CANCELLED`] when the watcher is a cancelled check; see
+/// [`decrypt_archive`] for a decrypt nobody follows.
 fn decrypt_archive_watched(
     archive: &Path,
     destination: &Path,
     password: &str,
-    job: Option<&CheckJob>,
+    watch: Option<&dyn DecryptWatch>,
 ) -> Result<ArchiveMetadata, String> {
     let mut file = File::open(archive).map_err(|_| "backup archive unavailable")?;
     let mut magic = [0; 8];
@@ -778,7 +806,7 @@ fn decrypt_archive_watched(
         return Err("backup format unsupported".into());
     }
     let key = kdf(password, &salt)?;
-    decrypt_inner(archive, destination, &key, job)
+    decrypt_inner(archive, destination, &key, watch)
 }
 
 /// Length of one chunk's framing ahead of its ciphertext: the chunk length,
@@ -789,11 +817,11 @@ fn decrypt_inner(
     archive: &Path,
     destination: &Path,
     wrap_key: &[u8; KEY_LEN],
-    job: Option<&CheckJob>,
+    watch: Option<&dyn DecryptWatch>,
 ) -> Result<ArchiveMetadata, String> {
     // Checked before anything is created, so a cancelled check leaves no
     // staging file behind.
-    if job.is_some_and(CheckJob::is_cancelled) {
+    if watch.is_some_and(DecryptWatch::decrypt_cancelled) {
         return Err(CANCELLED.into());
     }
     if destination.exists() {
@@ -832,15 +860,15 @@ fn decrypt_inner(
     if settings_length > SETTINGS_LIMIT + TAG_LEN {
         return Err("backup settings block invalid".into());
     }
-    // The archive position the chunk loop has read up to; a check reports it
-    // against the archive's size.
-    let (total, mut consumed) = match job {
-        Some(job) => {
+    // The archive position the chunk loop has read up to, reported to the
+    // watcher against the archive's size.
+    let (total, mut consumed) = match watch {
+        Some(watch) => {
             let total = fs::metadata(archive)
                 .map_err(|_| "backup unavailable")?
                 .len();
             let consumed = input.stream_position().unwrap_or(0);
-            job.decrypt_progress(consumed, total);
+            watch.decrypt_progress(consumed, total);
             (Some(total), consumed)
         }
         None => (None, 0),
@@ -889,11 +917,11 @@ fn decrypt_inner(
     let mut size = 0u64;
     let mut expected = 0u32;
     loop {
-        if let Some(job) = job {
-            if job.is_cancelled() {
+        if let Some(watch) = watch {
+            if watch.decrypt_cancelled() {
                 return Err(CANCELLED.into());
             }
-            job.decrypt_progress(consumed, total.unwrap_or(0));
+            watch.decrypt_progress(consumed, total.unwrap_or(0));
         }
         let mut nbuf = [0; 4];
         let mut sbuf = [0; 4];
@@ -1102,11 +1130,12 @@ pub fn remove_interrupted_work(directory: &Path) {
 ///
 /// The file is moved into place under a fresh id and decrypted once with the
 /// supplied phrase, so an unreadable or foreign archive is rejected before it
-/// appears in the list.
+/// appears in the list. `watch` follows the validating decrypt's bytes.
 pub async fn import_archive(
     directory: &Path,
     upload: &Path,
     recovery_password: &str,
+    watch: Option<Arc<dyn DecryptWatch>>,
 ) -> Result<BackupRecord, String> {
     let mut file = File::open(upload).map_err(|_| "uploaded backup unavailable")?;
     let mut magic = [0; 8];
@@ -1126,7 +1155,7 @@ pub async fn import_archive(
     fs::rename(upload, &archive).map_err(|_| "uploaded backup could not be stored")?;
     let check = dir.join(format!(".{id}.import-check.db"));
     let guard = Cleanup(Some(check.clone()));
-    let outcome = decrypt_on_worker(&archive, &check, recovery_password, None)
+    let outcome = decrypt_on_worker(&archive, &check, recovery_password, watch)
         .await
         .map(|_| ());
     drop(guard);
@@ -1706,7 +1735,7 @@ async fn restore_preflight_checked(
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, recovery_password, job.cloned()).await?;
+    let metadata = decrypt_on_worker(&archive, &temp, recovery_password, watch(job)).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
     }
@@ -1884,7 +1913,7 @@ async fn verify_archive_checked(
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, password, job.cloned()).await?;
+    let metadata = decrypt_on_worker(&archive, &temp, password, watch(job)).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
     }
@@ -2322,7 +2351,13 @@ mod tests {
         job.cancel();
         let out = d.path().join("out");
         assert_eq!(
-            decrypt_archive_watched(&archive, &out, "recovery phrase", Some(&job)).unwrap_err(),
+            decrypt_archive_watched(
+                &archive,
+                &out,
+                "recovery phrase",
+                Some(job.as_ref() as &dyn DecryptWatch)
+            )
+            .unwrap_err(),
             CANCELLED
         );
         assert!(!out.exists());
@@ -2342,7 +2377,13 @@ mod tests {
             None,
         ));
         let size = fs::metadata(&archive).unwrap().len();
-        let made = decrypt_archive_watched(&archive, &out, "recovery phrase", Some(&job)).unwrap();
+        let made = decrypt_archive_watched(
+            &archive,
+            &out,
+            "recovery phrase",
+            Some(job.as_ref() as &dyn DecryptWatch),
+        )
+        .unwrap();
         assert_eq!(made.bytes, CHUNK_LEN as u64 + 17);
         let check = job.snapshot();
         assert_eq!(check["phase"], "decrypting");

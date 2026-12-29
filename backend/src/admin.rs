@@ -1175,8 +1175,9 @@ async fn import_caller(
 ///
 /// Everything that can fail cheaply is checked before the gateway is
 /// disturbed: the phrase, the snapshot's integrity and schema, and whether
-/// this installation can adopt the backup's master key.
-async fn start_restore(
+/// this installation can adopt the backup's master key. The import job of a
+/// recovery-mode upload starts it from `backup_import.rs`.
+pub(crate) async fn start_restore(
     state: AppState,
     backup_id: &str,
     recovery_password: &str,
@@ -1330,27 +1331,34 @@ async fn backup_import_finish(
     if !part.is_file() {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
-    let record =
-        match crate::backup::import_archive(&state.data_directory, &part, &input.recovery_password)
-            .await
-        {
-            Ok(record) => record,
-            Err(message) => {
-                let _ = std::fs::remove_file(&part);
-                return error(StatusCode::BAD_REQUEST, message);
-            }
-        };
-    if caller == ImportCaller::Recovery {
-        return match start_restore(state.clone(), &record.id, &input.recovery_password).await {
-            Ok(restore_id) => (
-                StatusCode::ACCEPTED,
-                Json(json!({"backup": record, "restore_id": restore_id, "phase": "draining"})),
-            )
-                .into_response(),
-            Err((status, message)) => error(status, message),
-        };
+    // Decrypting the whole archive to validate it takes as long as the
+    // archive is large, so it runs as a job the console follows by upload id.
+    let job = crate::backup_import::start_import(
+        &state,
+        &input.upload_id,
+        part,
+        &input.recovery_password,
+        caller == ImportCaller::Recovery,
+    );
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+
+/// `GET /backups/import/{import_id}` — the import job by its random upload
+/// id, readable without a session exactly like the restore record: a
+/// recovery-mode import runs before any administrator exists, and the job
+/// carries no key material.
+async fn backup_import_status(
+    State(state): State<AppState>,
+    Path(import_id): Path<String>,
+) -> Response {
+    match state
+        .backup_import_jobs
+        .get(&import_id)
+        .filter(|_| valid_upload_id(&import_id))
+    {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => error(StatusCode::NOT_FOUND, "backup import not found"),
     }
-    Json(json!({"backup": record})).into_response()
 }
 
 async fn backup_import_abort(
@@ -4144,96 +4152,26 @@ async fn install_plugin(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    if let Err(message) = state.plugins.read().await.validate_module(&parsed.wasm) {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
     let existing = match state.store.plugin(&parsed.manifest.id).await {
         Ok(existing) => existing,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut ui_bundle = serde_json::Map::new();
-    for (path, bytes) in &parsed.ui {
-        use base64::Engine;
-        ui_bundle.insert(
-            path.clone(),
-            json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
-        );
-    }
-    let previous_version = existing.as_ref().map(|record| record.version.clone());
-    let (record, replace) = match existing {
-        Some(existing) => {
-            let old = semver::Version::parse(&existing.version).ok();
-            let new = semver::Version::parse(&parsed.manifest.version).ok();
-            if let (Some(old), Some(new)) = (old, new)
-                && new < old
-            {
-                return error(StatusCode::BAD_REQUEST, "downgrade not allowed");
-            }
-            let mut record = existing.clone();
-            record.name = parsed.manifest.name.clone();
-            record.version = parsed.manifest.version.clone();
-            record.manifest = parsed.manifest.clone();
-            record.wasm = parsed.wasm.clone();
-            record.ui_bundle = Value::Object(ui_bundle);
-            record.sha256 = parsed.sha256.clone();
-            record.updated_at = now.clone();
-            record.status = if record.enabled {
-                "enabled"
-            } else {
-                "disabled"
-            }
-            .into();
-            (record, true)
-        }
-        None => (
-            crate::store::PluginRecord {
-                id: parsed.manifest.id.clone(),
-                name: parsed.manifest.name.clone(),
-                version: parsed.manifest.version.clone(),
-                enabled: false,
-                status: "disabled".into(),
-                manifest: parsed.manifest.clone(),
-                config: json!({}),
-                wasm: parsed.wasm.clone(),
-                ui_bundle: Value::Object(ui_bundle),
-                sha256: parsed.sha256.clone(),
-                installed_at: now.clone(),
-                updated_at: now.clone(),
-            },
-            false,
-        ),
+    // Compiling the module, a `plugin.migrate` hook and the runtime reload
+    // take as long as the WASM does; they run as a job (no cancellation, see
+    // `plugin_install.rs`) the console follows through `plugin_install_status`.
+    let job = match crate::plugin_install::start_install(&state, parsed, existing) {
+        Ok(job) => job,
+        Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    if replace && record.enabled {
-        let runtime = state.plugins.read().await;
-        let selection = crate::plugin::host_http_client(&state).await;
-        if let Err(message) = runtime
-            .invoke_module(
-                &state.store,
-                &state.keys,
-                &selection.client,
-                &record,
-                &record.wasm,
-                "plugin.migrate",
-                json!({"from_version": previous_version.unwrap_or_default()}),
-                None,
-            )
-            .await
-        {
-            return error(
-                StatusCode::BAD_REQUEST,
-                format!("plugin migration failed: {message}"),
-            );
-        }
-    }
-    if let Err(message) = state.store.insert_plugin(&record, replace).await {
-        return error(StatusCode::BAD_REQUEST, message);
-    }
-    if let Err(message) = state.plugins.write().await.reload(&state.store).await {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-    }
-    Json(json!({"id": record.id, "version": record.version})).into_response()
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
+
+/// `GET /plugins/install` — the installation started last in this process
+/// (`null` before any), readable by every role like the plugin listing.
+async fn plugin_install_status(State(state): State<AppState>) -> Response {
+    Json(state.plugin_install_jobs.get().map(|job| job.snapshot())).into_response()
+}
+
 async fn set_plugin_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -4697,7 +4635,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
         .route("/plugins", get(list_plugins))
-        .route("/plugins/install", post(install_plugin))
+        .route(
+            "/plugins/install",
+            post(install_plugin).get(plugin_install_status),
+        )
         .route("/plugins/{id}/enabled", post(set_plugin_enabled))
         .route(
             "/plugins/{id}/config",
@@ -4777,6 +4718,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/backups/import/begin", post(backup_import_begin))
         .route("/backups/import/chunk", post(backup_import_chunk))
         .route("/backups/import/finish", post(backup_import_finish))
+        .route("/backups/import/{import_id}", get(backup_import_status))
         .route(
             "/backups/import/abort",
             axum::routing::delete(backup_import_abort),

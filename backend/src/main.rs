@@ -297,6 +297,8 @@ async fn start_gateway(
         proxy_refresh_jobs: Default::default(),
         site_sync_jobs: Default::default(),
         request_clear_jobs: Default::default(),
+        plugin_install_jobs: Default::default(),
+        backup_import_jobs: Default::default(),
     };
     Ok(Startup {
         listener,

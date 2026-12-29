@@ -87,6 +87,13 @@ pub struct AppState {
     /// The clear-request-history job started in this process; the console
     /// follows the deleted row count while the clear runs off the request.
     pub request_clear_jobs: crate::request_clear::RequestClearJobs,
+    /// The plugin installation started last in this process; the console
+    /// follows its phases while the WASM is validated, migrated, stored and
+    /// reloaded off the install request.
+    pub plugin_install_jobs: crate::plugin_install::PluginInstallJobs,
+    /// The backup imports started in this process, by upload id; the console
+    /// follows the decrypt's progress and the restore the import may start.
+    pub backup_import_jobs: crate::backup_import::BackupImportJobs,
 }
 impl AppState {
     pub fn maintenance(&self) -> &crate::maintenance::Maintenance {
@@ -174,6 +181,8 @@ impl AppState {
             proxy_refresh_jobs: Default::default(),
             site_sync_jobs: Default::default(),
             request_clear_jobs: Default::default(),
+            plugin_install_jobs: Default::default(),
+            backup_import_jobs: Default::default(),
         }
     }
 }

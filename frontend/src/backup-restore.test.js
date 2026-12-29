@@ -4,7 +4,12 @@ import { test } from 'node:test'
 const { ApiError } = await import('./api.ts')
 const {
   BOOTSTRAP_TOKEN_HEADER,
+  IMPORT_POLL_MS,
   MIN_UPLOAD_CHUNK_BYTES,
+  importPercent,
+  importPhaseKey,
+  importStatusPath,
+  parseImportJob,
   parseRestoreState,
   restorePhaseKey,
   restorePollDelay,
@@ -12,6 +17,59 @@ const {
   UPLOAD_CHUNK_BYTES,
   withBootstrapToken,
 } = await import('./backup-restore.ts')
+
+test('an import job is read from the finish answer or the status endpoint; a synchronous answer is not a job', () => {
+  const job = parseImportJob({
+    import_id: 'a'.repeat(32),
+    started_at: '2026-12-30T00:00:00Z',
+    phase: 'importing',
+    bytes_done: 400,
+    bytes_total: 1000,
+    backup: null,
+    restore_id: null,
+    error: null,
+  })
+  assert.deepEqual(job, {
+    import_id: 'a'.repeat(32),
+    started_at: '2026-12-30T00:00:00Z',
+    phase: 'importing',
+    bytes_done: 400,
+    bytes_total: 1000,
+    backup: null,
+    restore_id: null,
+    error: null,
+  })
+  // A finished job carries the registered backup, and a recovery import the restore it started.
+  assert.deepEqual(parseImportJob({ import_id: 'a'.repeat(32), phase: 'done', backup: { id: 'b' } })?.backup, { id: 'b' })
+  assert.equal(parseImportJob({ import_id: 'a'.repeat(32), phase: 'restoring', restore_id: 'c' })?.restore_id, 'c')
+  assert.equal(parseImportJob({ import_id: 'a'.repeat(32), phase: 'failed', error: 'wrong recovery password' })?.error, 'wrong recovery password')
+  // An older gateway answers the import itself: no import job, even when its
+  // recovery answer carries a phase of its own.
+  assert.equal(parseImportJob({ backup: { id: 'b' } }), null)
+  assert.equal(parseImportJob({ restore_id: 'c', phase: 'draining', backup: { id: 'b' } }), null)
+  assert.equal(parseImportJob({ import_id: 'short', phase: 'importing' }), null)
+  assert.equal(parseImportJob(null), null)
+  assert.equal(parseImportJob('importing'), null)
+  assert.equal(importStatusPath('a'.repeat(32)), `/api/v1/backups/import/${'a'.repeat(32)}`)
+  assert.equal(importStatusPath('a/b'), '/api/v1/backups/import/a%2Fb')
+})
+
+test('the decrypt progress is a whole percent, or unknown without a size', () => {
+  assert.equal(importPercent({ bytes_done: 0, bytes_total: 1000 }), 0)
+  assert.equal(importPercent({ bytes_done: 501, bytes_total: 1000 }), 50)
+  assert.equal(importPercent({ bytes_done: 1000, bytes_total: 1000 }), 100)
+  // More bytes than announced never shows above 100%.
+  assert.equal(importPercent({ bytes_done: 1200, bytes_total: 1000 }), 100)
+  assert.equal(importPercent({ bytes_done: 120, bytes_total: 0 }), null)
+})
+
+test('every import phase has a status line', () => {
+  assert.equal(importPhaseKey({ phase: 'importing', bytes_total: 1000 }), 'backupImportDecrypting')
+  // Without a size the line shows no percent.
+  assert.equal(importPhaseKey({ phase: 'importing', bytes_total: 0 }), 'backupImportDecryptingUnknown')
+  assert.equal(importPhaseKey({ phase: 'restoring', bytes_total: 1000 }), 'backupImportRestoring')
+  assert.equal(IMPORT_POLL_MS, 1000)
+})
 
 test('restore state parsing accepts the gateway record and rejects anything else', () => {
   const id = 'a'.repeat(32)
