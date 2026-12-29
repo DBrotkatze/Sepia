@@ -787,3 +787,132 @@ async fn hours_closed_after_the_history_watermark_are_rolled_before_a_read_trust
     let totals = analytics(&client, &base, &cookie).await;
     assert_eq!(totals["requests"], 3, "{totals}");
 }
+
+#[tokio::test]
+async fn the_key_panel_reads_only_its_own_key_like_the_unfiltered_read() {
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let mut keys = Vec::new();
+    for name in ["panel-a", "panel-b", "panel-c"] {
+        keys.push(store.create_client_key(key_input(name)).await.unwrap().id);
+    }
+    let key_b = keys[1];
+    let pool = sqlite_pool(&path).await;
+    let now = chrono::Utc::now();
+    // Every key has rows in several closed hours and in the current one,
+    // with a cancelled row, an in-flight row and a legacy row whose stored
+    // model is empty.
+    let statuses = [
+        "success",
+        "success",
+        "failed",
+        "cancelled",
+        "pending",
+        "success",
+    ];
+    let mut seq = 0usize;
+    for (hours_ago, minute) in [(9, 5), (6, 40), (4, 30), (2, 59), (0, 1)] {
+        let created = now - chrono::Duration::minutes(hours_ago * 60 + minute);
+        for (index, key) in keys.iter().enumerate() {
+            seq += 1;
+            let status = statuses[(seq + index) % statuses.len()];
+            sqlx::query(
+               "INSERT INTO requests (id, client_key_id, protocol, model, status, input_tokens, output_tokens, cost_micros, latency_ms, first_byte_ms, created_at, route, priced) VALUES (?, ?, 'openai', ?, ?, ?, ?, ?, ?, ?, ?, 'r1', 1)",
+           )
+           .bind(format!("panel-{seq}"))
+           .bind(key)
+           .bind(if seq.is_multiple_of(7) { "" } else { "m" })
+           .bind(status)
+           .bind(100 + seq as i64)
+           .bind(10 + seq as i64)
+           .bind(500 + seq as i64 * 13)
+           .bind(50 + seq as i64)
+            .bind(if status == "success" { Some(20 + seq as i64) } else { None })
+            .bind(created.to_rfc3339())
+            .execute(&pool)
+           .await
+           .unwrap();
+        }
+    }
+
+    // What the key's own raw rows add up to, under the key dimension's filter.
+    let (requests, successful, input, output, cost): (i64, i64, i64, i64, i64) =
+       sqlx::query_as(
+           "SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cost_micros), 0) FROM requests WHERE client_key_id = ? AND status != 'cancelled' AND status NOT IN ('pending', 'routing')",
+       )
+       .bind(key_b)
+       .fetch_one(&pool)
+       .await
+       .unwrap();
+    let all_requests: i64 = sqlx::query_scalar(
+       "SELECT COUNT(*) FROM requests WHERE status != 'cancelled' AND status NOT IN ('pending', 'routing')",
+   )
+   .fetch_one(&pool)
+   .await
+   .unwrap();
+    assert!(
+        all_requests > requests,
+        "the other keys have traffic of their own"
+    );
+
+    // The unfiltered `key` grouping: the panel's row must be that read's row
+    // for the key, whichever part of the history the rollup covers.
+    macro_rules! check {
+        () => {{
+            let usage = client
+                .get(format!("{base}/api/v1/usage?period=all&group_by=key"))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let row = usage["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["client_key_id"].as_i64() == Some(key_b))
+                .unwrap_or_else(|| panic!("the key has a row: {usage}"));
+            let panel = store.key_panel_usage(key_b).await.unwrap();
+            for measure in [
+                "requests",
+                "successful",
+                "input_tokens",
+                "output_tokens",
+                "cost_micros",
+                "avg_first_byte_ms",
+                "last_active",
+            ] {
+                assert_eq!(panel[measure], row[measure], "{measure}: {panel} vs {row}");
+            }
+            assert_eq!(panel["requests"], requests, "{panel}");
+            assert_eq!(panel["successful"], successful, "{panel}");
+            assert_eq!(panel["input_tokens"], input, "{panel}");
+            assert_eq!(panel["output_tokens"], output, "{panel}");
+            assert_eq!(panel["cost_micros"], cost, "{panel}");
+        }};
+    }
+    // Right after the upgrade nothing is rolled: the whole history is read raw.
+    check!();
+    // The background task has rolled every closed hour: the panel reads the
+    // rollup for them and the current hour raw.
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE dimension = 'key'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(rolled > 0, "the closed hours are in the rollup");
+    check!();
+
+    // A key without traffic answers zeros, not another key's figures.
+    let idle = store
+        .create_client_key(key_input("panel-idle"))
+        .await
+        .unwrap()
+        .id;
+    let panel = store.key_panel_usage(idle).await.unwrap();
+    assert_eq!(panel["requests"], 0, "{panel}");
+    assert_eq!(panel["last_active"], Value::Null, "{panel}");
+}

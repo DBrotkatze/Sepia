@@ -117,6 +117,16 @@ const MAINTAIN_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a read waits for the rollup lock before it reads raw instead.
 const ROLLUP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// One group of one dimension, as a [`Store::rollup_window`] read restricts
+/// itself to it: the key panel reads its own key without touching the rows
+/// of any other key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GroupFilter {
+    pub dimension: &'static str,
+    /// The group's id as the raw rows store it (an integer column).
+    pub id: i64,
+}
+
 /// Bucket size of the rows a [`Store::rollup_window`] read returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bucket {
@@ -436,6 +446,16 @@ fn dim_group(kind: DatabaseKind, dim: &str) -> String {
     }
 }
 
+/// The raw column one dimension's group is the text of (`KEY`'s group is
+/// `CAST(r.client_key_id AS TEXT)`), which a single-group read filters on
+/// its own integer value; every other dimension has no single-group read.
+fn group_column(dim: &str) -> &'static str {
+    match dim {
+        KEY => "r.client_key_id",
+        other => unreachable!("no single-group read of usage rollup dimension {other}"),
+    }
+}
+
 /// Row filter of one dimension, exactly the filter its raw aggregate uses.
 fn dim_filter(dim: &str) -> String {
     match dim {
@@ -522,8 +542,15 @@ fn measures(kind: DatabaseKind, attempts: bool) -> String {
 /// (or `hour, group_value, …` for the rollup's INSERT) — the one aggregate
 /// definition both the rollup write and the raw edge read use, so they can
 /// never drift apart. Every non-aggregate column in the SELECT list is in
-/// the GROUP BY.
-fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -> String {
+/// the GROUP BY. `group_filter` narrows the raw read to one group of `dim`
+/// (the bound follows the two window bounds); the rollup write passes none.
+fn select_body(
+    kind: DatabaseKind,
+    dim: &str,
+    bucket: Option<i64>,
+    hour: bool,
+    group_filter: Option<GroupFilter>,
+) -> String {
     let group = dim_group(kind, dim);
     let source = if dim == PROVIDER {
         "FROM attempts a JOIN requests r ON r.id = a.request_id"
@@ -563,6 +590,13 @@ fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -
     };
     select.push(measures(kind, dim == PROVIDER));
     let filter = dim_filter(dim);
+    let mut filters = Vec::new();
+    if !filter.is_empty() {
+        filters.push(filter);
+    }
+    if group_filter.is_some() {
+        filters.push(format!("{} = ?", group_column(dim)));
+    }
     let group_by = if group_by.is_empty() {
         String::new()
     } else {
@@ -571,11 +605,7 @@ fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -
     format!(
         "SELECT {} {source} WHERE r.created_at >= ? AND r.created_at < ?{}{group_by}",
         select.join(", "),
-        and_clause(&if filter.is_empty() {
-            Vec::new()
-        } else {
-            vec![filter]
-        }),
+        and_clause(&filters),
     )
 }
 
@@ -587,7 +617,7 @@ fn insert_sql(kind: DatabaseKind, dim: &str) -> String {
         .chain(ATTEMPT_COLUMNS.iter().copied())
         .collect::<Vec<_>>()
         .join(", ");
-    let body = select_body(kind, dim, None, true);
+    let body = select_body(kind, dim, None, true, None);
     format!(
         "INSERT INTO usage_hourly (hour, dimension, group_value, {columns}) SELECT hour, ?, group_value, {columns} FROM ({body}) AS rollup_source"
     )
@@ -846,12 +876,15 @@ impl Store {
     /// The rows of `dimensions` over `[from, to)` (bounds in the window
     /// contract's whole-second shape; `from` absent means the whole history),
     /// one row per group, or per bucket of a group when `bucket` is set.
+    /// `group` keeps only one group of one of `dimensions`, from the rollup
+    /// and the raw edges alike (`None`: every group).
     pub(crate) async fn rollup_window(
         &self,
         dimensions: &[&'static str],
         from: Option<&str>,
         to: Option<&str>,
         bucket: Bucket,
+        group: Option<GroupFilter>,
     ) -> Result<Vec<RollupRow>, String> {
         let kind = self.pool.kind();
         let now = Utc::now();
@@ -904,6 +937,8 @@ impl Store {
                 .map(|_| "?")
                 .collect::<Vec<_>>()
                 .join(", ");
+            // The rollup stores the id as text, unlike the raw rows.
+            let group_filter = group;
             let mut group = vec!["dimension".to_string(), "group_value".to_string()];
             let mut select = group.clone();
             if let Some(seconds) = seconds {
@@ -915,18 +950,24 @@ impl Store {
                 select.push(format!("{} AS {column}", int_sum(kind, column)));
             }
             select.push("MAX(last_active) AS last_active".to_string());
+            let select = select.join(", ");
+            let group = group.join(", ");
+            let only_group = group_filter
+                .map(|_| " AND (dimension != ? OR group_value = ?)")
+                .unwrap_or_default();
             let sql = format!(
-                "SELECT {} FROM usage_hourly WHERE dimension IN ({placeholders}) AND hour >= ? AND hour < ? GROUP BY {}",
-                select.join(", "),
-                group.join(", ")
+                "SELECT {select} FROM usage_hourly WHERE dimension IN ({placeholders}) AND hour >= ? AND hour < ?{only_group} GROUP BY {group}"
             );
             let mut query = sqlx::query(&sql);
             for dim in dimensions {
                 query = query.bind(dim);
             }
+            let query = query.bind(&from_key).bind(&to_key);
+            let query = match group_filter {
+                Some(group) => query.bind(group.dimension).bind(group.id.to_string()),
+                None => query,
+            };
             let stored = query
-                .bind(&from_key)
-                .bind(&to_key)
                 .fetch_all(&self.pool)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -952,9 +993,15 @@ impl Store {
                 continue;
             }
             for dim in dimensions {
-                let stored = sqlx::query(&select_body(kind, dim, seconds, false))
+                let group_filter = group.filter(|group| group.dimension == *dim);
+                let sql = select_body(kind, dim, seconds, false, group_filter);
+                let mut query = sqlx::query(&sql)
                     .bind(bound(edge_from))
-                    .bind(bound_upper(edge_to))
+                    .bind(bound_upper(edge_to));
+                if let Some(group_filter) = group_filter {
+                    query = query.bind(group_filter.id);
+                }
+                let stored = query
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|error| error.to_string())?;

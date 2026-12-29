@@ -1327,6 +1327,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 rollup::Bucket::Day,
+                None,
             )
             .await?;
         let mut days: Vec<(String, &crate::rollup::RollupRow)> = rows
@@ -1663,16 +1664,25 @@ impl Store {
 
     /// One client key's all-time request measures for the key-login panel:
     /// the hourly rollup's rows of that key (hours outside the rollup's
-    /// coverage are read raw there), so the panel never scans the request
-    /// table. A key without traffic answers zeros.
+    /// coverage are read raw there, both reads scoped to the key's own rows),
+    /// so the panel never scans the request table. A key without traffic
+    /// answers zeros.
     pub async fn key_panel_usage(&self, key_id: i64) -> Result<serde_json::Value, String> {
         let dimension = rollup::dimension("key").expect("key is a rollup dimension");
         let rows = self
-            .rollup_window(&[dimension], None, None, rollup::Bucket::None)
+            .rollup_window(
+                &[dimension],
+                None,
+                None,
+                rollup::Bucket::None,
+                Some(rollup::GroupFilter {
+                    dimension,
+                    id: key_id,
+                }),
+            )
             .await?;
-        let group = key_id.to_string();
         let mut total = rollup::RollupRow::default();
-        for row in rows.iter().filter(|row| row.group == group) {
+        for row in &rows {
             total.add(row);
         }
         // The figures cover the retained request history: with a retention
@@ -1767,6 +1777,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 bucket,
+                None,
             )
             .await?
         };
@@ -1779,7 +1790,13 @@ impl Store {
             let previous = match &window.previous {
                 Some((from, to)) => {
                     let rows = self
-                        .rollup_window(&[rollup::TOTAL], Some(from), Some(to), rollup::Bucket::None)
+                        .rollup_window(
+                            &[rollup::TOTAL],
+                            Some(from),
+                            Some(to),
+                            rollup::Bucket::None,
+                            None,
+                        )
                         .await?;
                     Self::totals_json(rows)
                 }
@@ -1928,6 +1945,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 rollup::Bucket::None,
+                None,
             )
             .await?;
         let (label, deleted, labels) = match group_by {
@@ -2091,6 +2109,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 rollup::Bucket::of(window.bucket_seconds),
+                None,
             )
             .await?;
         let (label, deleted, labels) = match group_by {

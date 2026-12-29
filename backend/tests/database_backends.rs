@@ -1221,6 +1221,23 @@ async fn backend_contract(backend: Backend) {
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
     side.close().await;
+    // The key panel's read is scoped to the key's own rows on every engine:
+    // the closed hour from the rollup (the id stored as text) and the current
+    // hour from the raw rows (the id bound as an integer).
+    let panel = store
+        .key_panel_usage(client.id)
+        .await
+        .expect("the scoped key read must work on this engine");
+    assert_eq!(panel["requests"], 2, "{panel}");
+    assert_eq!(panel["successful"], 1, "{panel}");
+    assert_eq!(panel["input_tokens"], 7, "{panel}");
+    assert_eq!(panel["output_tokens"], 3, "{panel}");
+    assert_eq!(panel["cost_micros"], 1_234, "{panel}");
+    let idle = store
+        .key_panel_usage(boundary.id)
+        .await
+        .expect("a key without traffic must answer on this engine");
+    assert_eq!(idle["requests"], 0, "{idle}");
     // An unscoped window read takes the rollup for the closed hour and the
     // raw rows around it, for every dimension, on this engine.
     let expected = store.requests().await.unwrap().len() as i64;
