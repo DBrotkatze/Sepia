@@ -544,8 +544,12 @@ fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -
         group_aliases.push("hour".to_string());
     }
     select.push(format!("{group} AS group_value"));
-    group_by.push(group);
-    group_aliases.push("group_value".to_string());
+    // The total's group is a constant: PostgreSQL refuses one in GROUP BY,
+    // and every engine accepts it in the SELECT list of an aggregate.
+    if dim != TOTAL {
+        group_by.push(group);
+        group_aliases.push("group_value".to_string());
+    }
     if let Some(seconds) = bucket {
         let time = bucket_key(kind, "r.created_at", seconds);
         select.push(format!("{time} AS time"));
@@ -559,15 +563,19 @@ fn select_body(kind: DatabaseKind, dim: &str, bucket: Option<i64>, hour: bool) -
     };
     select.push(measures(kind, dim == PROVIDER));
     let filter = dim_filter(dim);
+    let group_by = if group_by.is_empty() {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", group_by.join(", "))
+    };
     format!(
-        "SELECT {} {source} WHERE r.created_at >= ? AND r.created_at < ?{} GROUP BY {}",
+        "SELECT {} {source} WHERE r.created_at >= ? AND r.created_at < ?{}{group_by}",
         select.join(", "),
         and_clause(&if filter.is_empty() {
             Vec::new()
         } else {
             vec![filter]
         }),
-        group_by.join(", ")
     )
 }
 

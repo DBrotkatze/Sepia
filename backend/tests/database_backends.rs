@@ -1179,6 +1179,18 @@ async fn backend_contract(backend: Backend) {
     .unwrap();
     assert!(rolled > 0, "the closed hour is in the rollup");
     side.close().await;
+    // An unscoped window read takes the rollup for the closed hour and the
+    // raw rows around it, for every dimension, on this engine.
+    let expected = store.requests().await.unwrap().len() as i64;
+    let analytics = store
+        .analytics_for("30 days", None, None, None)
+        .await
+        .expect("the unscoped window read must work on this engine");
+    assert_eq!(
+        analytics["requests"].as_i64(),
+        Some(expected),
+        "{analytics}"
+    );
 
     store.clear_requests().await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
