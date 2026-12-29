@@ -19,6 +19,7 @@ use russh_sftp::protocol::{
 };
 use sepia_gateway::{
     KeyStore, Store,
+    backup::{self, BackupConfig},
     server::{AppState, app},
     store::UserRole,
 };
@@ -233,6 +234,74 @@ async fn set_enabled(client: &reqwest::Client, base: &str, admin: &str, id: &str
         .await
         .unwrap();
     assert_eq!(response.status(), 204, "toggling {id}");
+}
+
+async fn check_local_retention(scheduled: bool, config: BackupConfig) {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let (state, base) = test_app(path).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    enable_backups(&client, &base, &admin).await;
+    backup::save_config(path, &config).unwrap();
+    let copies = tempdir().unwrap();
+    if scheduled {
+        let id = add_local(&client, &base, &admin, "NAS", copies.path()).await;
+        set_enabled(&client, &base, &admin, &id, false).await;
+    }
+
+    let oldest = start_backup(&client, &base, &admin).await;
+    let middle = start_backup(&client, &base, &admin).await;
+    let newest = if scheduled {
+        serde_json::to_value(backup::create_scheduled_backup(&state).await.unwrap()).unwrap()
+    } else {
+        start_backup(&client, &base, &admin).await
+    };
+    assert_eq!(newest["remote"], "not_configured");
+    let records = backup::list(path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].id, newest["id"]);
+    assert_eq!(records[1].id, middle["id"]);
+    for (record, kept) in [(&oldest, false), (&middle, true), (&newest, true)] {
+        let id = record["id"].as_str().unwrap();
+        for extension in ["sepia", "json"] {
+            let file = path.join("backups").join(format!("{id}.{extension}"));
+            assert_eq!(file.is_file(), kept, "{}", file.display());
+        }
+    }
+}
+
+fn keep_only_newest_two() -> BackupConfig {
+    BackupConfig {
+        keep_daily: 0,
+        keep_weekly: 0,
+        keep_monthly: 0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn manual_backup_applies_retention_without_destinations() {
+    check_local_retention(false, keep_only_newest_two()).await;
+}
+
+#[tokio::test]
+async fn scheduled_backup_applies_retention_with_a_disabled_destination() {
+    let config = BackupConfig {
+        enabled: true,
+        ..keep_only_newest_two()
+    };
+    check_local_retention(true, config).await;
+}
+
+#[tokio::test]
+async fn manual_backup_applies_retention_size_cap_without_destinations() {
+    // The default daily window would otherwise keep all three archives.
+    let config = BackupConfig {
+        max_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    check_local_retention(false, config).await;
 }
 
 // ---------------------------------------------------------------------------

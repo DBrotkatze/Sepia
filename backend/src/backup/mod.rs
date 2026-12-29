@@ -1502,11 +1502,9 @@ pub async fn create_scheduled_backup(
     }
 }
 
-/// Runs one backup in two stages. The first — recovery read, snapshot,
-/// encryption and the record — is what the caller waits for. The second —
-/// the copies to every enabled destination and retention — is returned as a
-/// task the caller may keep waiting for or leave running: `None` when there
-/// is nothing to upload.
+/// A local-only backup applies retention before returning. With enabled
+/// destinations, the caller can await the task that uploads the archive and
+/// then applies retention, or leave it running in the background.
 async fn run_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
@@ -1578,12 +1576,17 @@ async fn run_backup(
         remotes: Vec::new(),
         error: String::new(),
     };
-    write_record(&state.data_directory, &record)?;
-    let Some(destinations) = plan_remote_copies(&state.data_directory, &mut record) else {
-        // Nothing to upload, or the pending state could not be saved: the
-        // record on disk is already final and the maintenance lock is free.
+    let directory = &state.data_directory;
+    write_record(directory, &record)?;
+    let Ok(destinations) = plan_remote_copies(directory, &mut record) else {
+        record.remote = "failed".into();
+        record.error = "backup status could not be saved".into();
         return Ok((record, None));
     };
+    if destinations.is_empty() {
+        let _ = apply_retention(directory, &config(directory));
+        return Ok((record, None));
+    }
     // The copies leave the request: the operator gets the archive now and
     // follows the uploads through the status endpoint. The guards move into
     // the task, so a backup still never overlaps a database switch or an
@@ -1602,20 +1605,17 @@ async fn run_backup(
 
 /// Prepares the record of a fresh archive for its remote copies: one
 /// `pending` entry per enabled destination, saved before any upload starts.
-/// `None` when no destination is enabled, or when that state could not be
-/// saved — the record then reads as a failed upload, as before.
+/// An empty list leaves the local record unchanged.
 fn plan_remote_copies(
     directory: &Path,
     record: &mut BackupRecord,
-) -> Option<Vec<remote::RemoteStored>> {
+) -> Result<Vec<remote::RemoteStored>, String> {
     let destinations: Vec<remote::RemoteStored> = remote::load_remotes(directory)
         .into_iter()
         .filter(|stored| stored.enabled)
         .collect();
     if destinations.is_empty() {
-        record.remote = "not_configured".into();
-        record.remotes.clear();
-        return None;
+        return Ok(destinations);
     }
     record.remotes = destinations
         .iter()
@@ -1629,12 +1629,8 @@ fn plan_remote_copies(
         })
         .collect();
     record.remote = "pending".into();
-    if write_record(directory, record).is_err() {
-        record.remote = "failed".into();
-        record.error = "backup status could not be saved".into();
-        return None;
-    }
-    Some(destinations)
+    write_record(directory, record)?;
+    Ok(destinations)
 }
 
 /// The second half of a backup, run off its request: every copy, then
