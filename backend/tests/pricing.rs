@@ -269,6 +269,57 @@ async fn cache_only_channel_prices_never_bill_uncached_or_output_tokens() {
 }
 
 #[tokio::test]
+async fn anchored_suffixes_do_not_backfill_partial_protected_words() {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("suffixes.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider_without_keys(NewProvider {
+            name: "variants".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "https://example.invalid".into(),
+            models: vec![
+                "gpt-4o-mini".into(),
+                "gpt-4o-mini-vip".into(),
+                "gpt-4o-vip".into(),
+            ],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    store
+        .set_setting(
+            "model_normalize_functional_suffixes",
+            &json!(["-mi$|ni$|-vip$"]),
+        )
+        .await
+        .unwrap();
+    let base = sepia_gateway::metadata::parse_entry(&json!({
+        "id": "gpt-4o", "pricing": {"prompt": "0.000002", "completion": "0.000004"}
+    }))
+    .unwrap();
+    let filled = store.replace_model_metadata("test", &[base]).await.unwrap();
+    let rows = store.channel_price_rows().await.unwrap();
+    for model in ["gpt-4o-mini", "gpt-4o-mini-vip"] {
+        let row = rows
+            .iter()
+            .find(|row| row.0 == provider.id && row.1 == model)
+            .unwrap();
+        assert_eq!((row.2, row.3), (0, 0), "{model}");
+    }
+    assert_eq!(filled, 1);
+    assert_eq!(
+        store.model_prices().await.unwrap(),
+        vec![(provider.id, "gpt-4o-vip".into(), 2_000_000, 4_000_000, 0, 0)]
+    );
+}
+
+#[tokio::test]
 async fn channel_price_autofill_never_bills_free_variants_at_paid_prices() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("free-autofill.db"))
