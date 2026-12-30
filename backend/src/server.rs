@@ -669,16 +669,14 @@ pub async fn relay(
             .await;
     }
     let mut response_context = None;
-    // A request that the privacy policy will redact is logged in its
-    // redacted form once the rewrite is known, never from this raw body.
-    if state.snapshots.get().log_bodies
-        && !state
-            .snapshots
-            .get()
-            .privacy
-            .as_ref()
-            .is_some_and(|policy| policy.action == crate::privacy::Action::Redact)
-    {
+    // Use one policy snapshot to defer logging and inspect the request.
+    // A redact policy must never log the unchecked body, even on a no-match.
+    let snapshot = state.snapshots.get();
+    let defer_body_log = snapshot
+        .privacy
+        .as_ref()
+        .is_some_and(|policy| policy.action == crate::privacy::Action::Redact);
+    if snapshot.log_bodies && !defer_body_log {
         let _ = state
             .store
             .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
@@ -748,7 +746,6 @@ pub async fn relay(
             return error(StatusCode::BAD_GATEWAY, message);
         }
     }
-    let snapshot = state.snapshots.get();
     if !model_allowed(&client, &snapshot.routes, &request.model) {
         guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
@@ -786,28 +783,21 @@ pub async fn relay(
                 return error(StatusCode::BAD_REQUEST, outcome.block_message());
             }
             crate::privacy::Decision::Warn => privacy_warning = Some(outcome.warning_summary()),
-            crate::privacy::Decision::Redact => {
-                redactions = outcome.redactions;
-                if snapshot.log_bodies {
-                    let logging_protocol = match inbound {
-                        InboundProtocol::OpenAIResponses => Protocol::OpenAIResponses,
-                        InboundProtocol::Provider(protocol) => protocol,
-                        InboundProtocol::Gemini { .. } => Protocol::Gemini,
-                    };
-                    if let Ok(body) =
-                        crate::protocol::encode_request(logging_protocol, &request, &request.model)
-                    {
-                        let _ = state
-                            .store
-                            .save_request_body(
-                                &request_id,
-                                &crate::relay::capped_body(&body.to_string()),
-                            )
-                            .await;
-                    }
-                }
-            }
+            crate::privacy::Decision::Redact => redactions = outcome.redactions,
             crate::privacy::Decision::Allow => {}
+        }
+        if snapshot.log_bodies && defer_body_log {
+            // Responses cannot re-encode assistant files that Chat can carry.
+            // Build every log format from the same privacy-checked request.
+            let body = crate::protocol::encode_request(inbound_protocol, &request, &request.model)
+                .or_else(|_| {
+                    crate::protocol::encode_request(Protocol::OpenAI, &request, &request.model)
+                })
+                .unwrap_or_else(|_| crate::plugin::request_json(&request));
+            let _ = state
+                .store
+                .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
+                .await;
         }
     }
     state.mark_routing(&request_id).await;

@@ -452,6 +452,118 @@ async fn protection_off_by_default_and_switchable_off_leaves_requests_untouched(
 }
 
 #[tokio::test]
+async fn redact_policy_logs_both_bodies_when_no_rule_matches() {
+    let (upstream, _) = upstream().await;
+    let gateway = gateway(
+        upstream,
+        &[
+            ("log_bodies", json!(true)),
+            ("privacy_enabled", json!(true)),
+            ("privacy_action", json!("redact")),
+            ("privacy_kinds", json!(["email"])),
+        ],
+    )
+    .await;
+    let (status, _, body) = chat(&gateway, "hello", false).await;
+    assert_eq!(status, 200);
+    assert_eq!(reply_text(&body), "hello");
+    let record = &gateway.store.requests().await.unwrap()[0];
+    assert!(record.privacy.is_none());
+    let (request, response) = gateway
+        .store
+        .request_bodies(&record.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply_text(&response.unwrap()), "hello");
+    assert!(
+        !request.is_empty(),
+        "missing request body after privacy check"
+    );
+    assert_eq!(user_text(&serde_json::from_str(&request).unwrap()), "hello");
+
+    gateway.set_setting("log_bodies", json!(false)).await;
+    let (status, _, _) = chat(&gateway, "hello", false).await;
+    assert_eq!(status, 200);
+    let unlogged = gateway
+        .store
+        .requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|other| other.id != record.id)
+        .unwrap();
+    assert!(
+        gateway
+            .store
+            .request_bodies(&unlogged.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn responses_assistant_file_logs_checked_bodies_after_chat_fallback() {
+    let (upstream, captured) = upstream().await;
+    for (text, log_bodies) in [
+        ("hello", true),
+        ("jane@example.com", true),
+        ("hello", false),
+    ] {
+        let gateway = gateway(
+            upstream,
+            &[
+                ("log_bodies", json!(log_bodies)),
+                ("privacy_enabled", json!(true)),
+                ("privacy_action", json!("redact")),
+                ("privacy_kinds", json!(["email"])),
+            ],
+        )
+        .await;
+        let response = gateway
+            .client
+            .post(format!("http://{}/v1/responses", gateway.address))
+            .bearer_auth(&gateway.key)
+            .json(&json!({
+                "model": "pv-model", "store": false,
+                "input": [
+                    {"type":"message","role":"assistant","content":[{"type":"input_file","file_id":"example"}]},
+                    {"type":"message","role":"user","content":text}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains(text));
+        let sent = captured.lock().unwrap().pop().unwrap();
+        assert!(sent["messages"].is_array());
+        let record = &gateway.store.requests().await.unwrap()[0];
+        let bodies = gateway.store.request_bodies(&record.id).await.unwrap();
+        if !log_bodies {
+            assert!(bodies.is_none());
+            continue;
+        }
+        let (request, response) = bodies.unwrap();
+        assert!(response.unwrap().contains(text));
+        assert!(
+            !request.is_empty(),
+            "missing request body after Chat fallback"
+        );
+        let logged: Value = serde_json::from_str(&request).unwrap();
+        assert_eq!(logged["messages"], sent["messages"]);
+        if text == "hello" {
+            assert!(record.privacy.is_none());
+            assert!(request.contains("hello"));
+        } else {
+            assert!(request.contains("<email_"));
+            assert!(!request.contains(text));
+        }
+    }
+}
+
+#[tokio::test]
 async fn logged_request_body_is_redacted_while_protection_redacts() {
     let (upstream, _) = upstream().await;
     let gateway = gateway(
