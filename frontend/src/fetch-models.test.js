@@ -182,8 +182,8 @@ test('A03: edits and reverts invalidate pending checks and probes, including the
       assert.deepEqual(state.summaries, [])
     }
   }
-  const previous = [{ id: 0, check: { ok: true }, probe: { ok: true }, error: 'old' }]
-  assert.deepEqual(clearKeyResults(previous, 'all'), [{ id: 0, check: null, probe: null, error: null }])
+  const previous = [{ id: 0, check: { ok: true }, probe: { ok: true }, scopeError: 'old' }]
+  assert.deepEqual(clearKeyResults(previous, 'all'), [{ id: 0, check: null, probe: null, scopeError: null }])
 })
 
 test('A03: inference target edits leave catalog tests and independent scope requests running', async () => {
@@ -204,7 +204,7 @@ test('A04: retry starts pending, counts only its own rows and reports a mixed re
   for (const kind of ['check', 'probe']) {
     const targets = keys.slice(0, 2)
     const run = { kind, ids: new Set(targets.map(({ id }) => id)) }
-    const previous = keys.map(({ id }) => ({ id, check: { ok: true }, probe: { ok: true }, error: null }))
+    const previous = keys.map(({ id }) => ({ id, check: { ok: true }, probe: { ok: true }, scopeError: null }))
     const drafts = clearKeyResults(previous, kind, targets)
     assert.equal(drafts[0][kind === 'check' ? 'probe' : 'check'].ok, true)
     assert.equal(drafts[2][kind].ok, true)
@@ -246,4 +246,15 @@ test('A03: an edit cancels a queued retry even when the previous requests have n
   assert.deepEqual(state.runs, [])
   assert.deepEqual(state.reported, [])
   assert.deepEqual(state.summaries, [])
+})
+
+test('scope and batch retries only clear feedback for their own action and rows', () => {
+  const rows = [1, 2].map((id) => ({
+    id, scopeError: 'no match', check: { ok: false, error: 'offline' }, probe: { ok: true },
+  }))
+  for (const [kind, field] of [['scope', 'scopeError'], ['check', 'check'], ['probe', 'probe']]) {
+    const [target, other] = clearKeyResults(rows, kind, [rows[0]])
+    assert.deepEqual(target, { ...rows[0], [field]: null })
+    assert.equal(other, rows[1])
+  }
 })

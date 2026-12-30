@@ -26,7 +26,7 @@ const storedKey = {
   value: '',
   configured: true,
   models: ['m'],
-  error: null,
+  scopeError: null,
   check: null,
   probe: null,
   endpointId: 100,
@@ -37,7 +37,7 @@ const addedKey = {
   value: 'added',
   configured: false,
   models: ['m2'],
-  error: null,
+  scopeError: null,
   check: null,
   probe: null,
   endpointId: 100,
@@ -57,14 +57,14 @@ test('a limited scope starts from the provider models the key itself can see', (
 test('editing a stored key value preserves its model scope and clears feedback', () => {
   const withFeedback = {
     ...storedKey,
-    error: 'boom',
+    scopeError: 'boom',
     check: { ok: true, models: ['m'], latency_ms: 10, error: null },
     probe: { ok: true, model: 'm', latency_ms: 10, endpoint: '', error: null },
   }
   const typed = updateProviderKeyValue([withFeedback], 1, 'replacement')
   assert.equal(typed[0].value, 'replacement')
   assert.deepEqual(typed[0].models, ['m'])
-  assert.equal(typed[0].error, null)
+  assert.equal(typed[0].scopeError, null)
   assert.equal(typed[0].check, null)
   assert.equal(typed[0].probe, null)
   const cleared = updateProviderKeyValue(typed, 1, '')

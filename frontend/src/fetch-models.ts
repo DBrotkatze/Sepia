@@ -137,15 +137,16 @@ export function createProbeSession(onChange: (runs: ProbeRun[]) => void, onError
 }
 
 /** Retrying one action leaves the other panel and unrelated scopes intact. */
-export function clearKeyResults<Key extends { id: number; check: unknown; probe: unknown; error: string | null }>(
-  keys: Key[], kind: 'check' | 'probe' | 'all', targets?: Key[],
+export function clearKeyResults<Key extends { id: number; check: unknown; probe: unknown; scopeError: string | null }>(
+  keys: Key[], kind: 'check' | 'probe' | 'scope' | 'all', targets?: Key[],
 ): Key[] {
   const ids = targets && new Set(targets.map((key) => key.id))
   return keys.map((key) => {
     if (ids && !ids.has(key.id)) return key
     if (kind === 'probe') return { ...key, probe: null }
-    if (kind === 'check') return { ...key, check: null, error: key.check ? null : key.error }
-    return { ...key, check: null, probe: null, error: null }
+    if (kind === 'check') return { ...key, check: null }
+    if (kind === 'scope') return { ...key, scopeError: null }
+    return { ...key, check: null, probe: null, scopeError: null }
   })
 }
 

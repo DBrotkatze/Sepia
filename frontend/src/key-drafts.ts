@@ -3,7 +3,7 @@ export type ProviderKeyDraftState<Check = unknown, Probe = unknown> = {
   value: string
   configured: boolean
   models: string[] | null
-  error: string | null
+  scopeError: string | null
   check: Check | null
   probe: Probe | null
   endpointId: number
@@ -30,7 +30,7 @@ export function updateProviderKeyValue<Check, Probe>(
   value: string,
 ): ProviderKeyDraftState<Check, Probe>[] {
   return drafts.map((key) =>
-    key.id === id ? { ...key, value, error: null, check: null, probe: null } : key,
+    key.id === id ? { ...key, value, scopeError: null, check: null, probe: null } : key,
   )
 }
 

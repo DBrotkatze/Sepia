@@ -21,7 +21,7 @@ let keyDraftId = 0
 let endpointDraftId = 0
 /** How often the dialog reads a running model sync job. */
 const MODEL_SYNC_POLL_MS = 1500
-const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, error: null, check: null, probe: null, endpointId, storedId })
+const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, scopeError: null, check: null, probe: null, endpointId, storedId })
 const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]; keys: KeyDraft[] } => {
   if (!provider) {
     const first = ++endpointDraftId
@@ -188,14 +188,17 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) }
     }
   }
-  const detectKeyScope = (key: KeyDraft) => probes.run(key.id, provider?.id ?? null, [key], detectModels, (result) => {
-    const scope = result.models && detectedKeyScope(models, result.models)
-    setKeyDrafts((current) => current.map((item) => {
-      if (item.id !== key.id) return item
-      if (!scope) return { ...item, error: result.error }
-      return { ...item, models: scope, error: scope.length ? null : t('keyScopeNoMatch') }
-    }))
-  })
+  const detectKeyScope = (key: KeyDraft) => {
+    setKeyDrafts((current) => clearKeyResults(current, 'scope', [key]))
+    void probes.run(key.id, provider?.id ?? null, [key], detectModels, (result) => {
+      const scope = result.models && detectedKeyScope(models, result.models)
+      setKeyDrafts((current) => current.map((item) => {
+        if (item.id !== key.id) return item
+        if (!scope) return { ...item, scopeError: result.error }
+        return { ...item, models: scope, scopeError: scope.length ? null : t('keyScopeNoMatch') }
+      }))
+    })
+  }
   const closeModelSettings = () => {
     for (const { kind } of runs) if (typeof kind === 'number') probes.cancel(kind)
     setExpandedScopes(null)
@@ -203,7 +206,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const limitKeyModels = (key: KeyDraft) => {
     setExpandedScopes((current) => current && [...current, key.id])
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
-    if (canDiscover && (pluginId || address.trim())) void detectKeyScope(key)
+    if (canDiscover && (pluginId || address.trim())) detectKeyScope(key)
   }
   const closeFetch = () => {
     probes.cancel('fetch')
@@ -349,7 +352,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           return { id: key.id, check: { ok: false, models: [], latency_ms: Date.now() - started, error: cause instanceof Error ? cause.message : String(cause) } }
         }
       },
-      (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, check: result.check, error: result.check.error } : key)),
+      (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, check: result.check } : key)),
       (results) => notify(t('keyTestSummary', { ok: results.filter((result) => result.check.ok).length, total: results.length })))
   }
   // Inference probe: a key can list models while /chat/completions is broken,
@@ -416,13 +419,13 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setKeyDrafts((current) => current.map((key) => {
       if (key.id !== id) return key
       const scope = key.models || []
-      return { ...key, models: scope.includes(model) ? scope.filter((item) => item !== model) : [...scope, model] }
+      return { ...key, scopeError: null, models: scope.includes(model) ? scope.filter((item) => item !== model) : [...scope, model] }
     }))
   }
   const clearKeyScope = (id: number) => {
     probes.cancel(id)
     setExpandedScopes((current) => current && current.filter((item) => item !== id))
-    setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, error: null } : key))
+    setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, scopeError: null } : key))
   }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -507,7 +510,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       {key.models === null
         ? <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
         : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setExpandedScopes([])}>{t('keyModelsEdit')}</button></small>}
-      {key.error && !key.check && <small className="key-scope-error">{key.error}</small>}
+      {key.scopeError && <small className="key-scope-error">{key.scopeError}</small>}
     </div>)}</div>
   }
   const keyLabel = (
@@ -795,7 +798,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         const detecting = runs.some((run) => run.kind === key.id)
         return <section className="key-scope-section" key={key.id}>
         <div className="key-scope-section-head"><strong>{mode === 'unified' ? `${t('endpointNumber', { number: addressIndex + 1 })} · ${t('apiKeyNumber', { number: index + 1 })}` : t('apiKeyNumber', { number: index + 1 })}</strong></div>
-        {key.error && <small className="key-scope-error">{key.error}</small>}
+        {key.scopeError && <small className="key-scope-error">{key.scopeError}</small>}
         {key.models === null && !expandedScopes?.includes(key.id)
           ? <div className="key-scope-all-row">
             <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
@@ -805,7 +808,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             <div className="key-scope-chips">
               {models.map((model) => <label className={`key-scope-chip ${key.models?.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={key.models?.includes(model) || false} onChange={() => toggleKeyModel(key.id, model)} /><code>{model}</code></label>)}
               <button type="button" className="button text-button" onClick={() => clearKeyScope(key.id)}>{t('keyScopeAll')}</button>
-              <button type="button" className="button text-button" disabled={!canDiscover || detecting} onClick={() => { void detectKeyScope(key) }}><RefreshCw className={detecting ? 'spin' : ''} size={12} />{t('detectKeyModels')}</button>
+              <button type="button" className="button text-button" disabled={!canDiscover || detecting} onClick={() => detectKeyScope(key)}><RefreshCw className={detecting ? 'spin' : ''} size={12} />{t('detectKeyModels')}</button>
             </div>
             {detecting && <small className="field-hint">{t('keyScopeDetecting')}</small>}
             {!models.length && <small className="field-hint">{t('noModelsConfigured')}</small>}
