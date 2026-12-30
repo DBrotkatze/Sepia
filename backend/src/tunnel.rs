@@ -60,7 +60,7 @@ struct SupervisorState {
     /// Spec fingerprint the running child was started with.
     running_fingerprint: String,
     /// Inlets confirmed listening (TCP connect probe).
-    ready: HashSet<i64>,
+    ready: crate::proxy::ReadyInlets,
     /// Binary path whose `sing-box version` output is cached in `status.version`.
     version_path: String,
     /// Binary path the running child was actually spawned with. A changed
@@ -391,7 +391,7 @@ impl TunnelSupervisor {
         let mut ready = HashSet::new();
         for (entry_id, port) in &ports {
             if probe_port(*port).await {
-                ready.insert(*entry_id);
+                ready.insert((*entry_id, *port));
             }
         }
         // Once an inlet is listening, sing-box has parsed the config at startup
@@ -1014,7 +1014,6 @@ mod tests {
     async fn stalled_release_body_allows_drain_handoff_and_retry() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::time::timeout;
-
         let directory = tempfile::tempdir().unwrap();
         let store = crate::Store::connect(&directory.path().join("tunnel.db"))
             .await
@@ -1093,6 +1092,67 @@ mod tests {
             .await
             .unwrap();
         assert!(supervisor.status().error.contains("HTTP 503"));
+    }
+
+    #[tokio::test]
+    async fn reused_entry_id_does_not_make_a_new_inlet_ready() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({"type": "direct"})),
+        };
+        let entry = store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        // Set the ports explicitly so this test does not depend on which
+        // loopback ports happen to be available to the allocator.
+        sqlx::query("UPDATE proxy_entries SET local_port = 19000 WHERE id = ?")
+            .bind(entry.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        proxies.set_ready(HashSet::from([(entry.id, 19000)]));
+        let direct = reqwest::Client::new();
+        let selections = || async {
+            let bound = proxies
+                .select(&store, &keys, Some(pool.id), true, 5, direct.clone())
+                .await;
+            let default = proxies
+                .select_default(&store, &keys, true, 5, true, direct.clone())
+                .await;
+            (bound.entry_id, default.entry_id)
+        };
+        assert_eq!(selections().await, (Some(entry.id), Some(entry.id)));
+
+        // SQLite reuses the deleted row's id before the next probe.
+        store.delete_proxy_entry(pool.id, entry.id).await.unwrap();
+        let replacement = store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        assert_eq!(replacement.id, entry.id);
+        sqlx::query("UPDATE proxy_entries SET local_port = 19001 WHERE id = ?")
+            .bind(replacement.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(selections().await, (None, None));
+
+        proxies.set_ready(HashSet::from([(replacement.id, 19001)]));
+        assert_eq!(
+            selections().await,
+            (Some(replacement.id), Some(replacement.id))
+        );
     }
 
     /// The core routing contract: every inlet must carry an explicit route rule
@@ -1641,8 +1701,8 @@ mod tests {
         let proxies = crate::proxy::ProxyRuntime::shared();
         // Seed a ready set as if a child were serving, then make the binary
         // path unresolvable: the next reconcile must clear ready + stop.
-        let entry_id = store.proxy_entries(pool.id).await.unwrap()[0].id;
-        proxies.set_ready([entry_id].into_iter().collect());
+        let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);
+        proxies.set_ready(HashSet::from([(entry.id, entry.local_port.unwrap())]));
         std::fs::remove_file(&fake).unwrap();
         supervisor
             .reconcile(&store, &keys, &proxies, directory.path())
@@ -1767,8 +1827,8 @@ mod tests {
             .unwrap();
         let supervisor = shared();
         let proxies = crate::proxy::ProxyRuntime::shared();
-        let entry_id = store.proxy_entries(pool.id).await.unwrap()[0].id;
-        proxies.set_ready([entry_id].into_iter().collect());
+        let entry = store.proxy_entries(pool.id).await.unwrap().remove(0);
+        proxies.set_ready(HashSet::from([(entry.id, entry.local_port.unwrap())]));
         // Two live children: one parked in `stopping` (as if a previous kill
         // timed out) and one in `child`. The entry guard's stop_child takes
         // `child` FIRST (child.take().or_else(stopping.take())), kills and reaps
