@@ -1050,19 +1050,33 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
-    /// Retention removed every request older than `cutoff`: the rollup
-    /// forgets the hours before the one `cutoff` falls in and re-aggregates
-    /// that hour.
+    /// Trim the empty prefix and refresh its boundary. Each batch also
+    /// marks its own hours dirty in case history arrives before this pass.
     pub(crate) async fn prune_usage_rollup(&self, cutoff: DateTime<Utc>) -> Result<(), String> {
         let _serial = self.rollup_lock.lock().await;
         let kind = self.pool.kind();
-        let boundary = floor_hour(cutoff);
-        let boundary_key = hour_key(boundary);
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|error| error.to_string())?;
+        // Verify the empty prefix under the same write lock as the prune.
+        // A relaxed setting can leave requests before the last batch's cutoff.
+        let first_kept = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT MIN(created_at) FROM requests WHERE created_at < ?",
+        )
+        .bind(cutoff.to_rfc3339())
+        .fetch_one(&mut transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+        let boundary = floor_hour(
+            first_kept
+                .as_deref()
+                .map(parse_bound)
+                .transpose()?
+                .unwrap_or(cutoff),
+        );
+        let boundary_key = hour_key(boundary);
         for table in ["usage_hourly", "usage_hourly_dirty"] {
             sqlx::query(&format!("DELETE FROM {table} WHERE hour < ?"))
                 .bind(&boundary_key)
