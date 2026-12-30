@@ -3994,6 +3994,7 @@ async fn provider_enabled(
             }
             StatusCode::OK.into_response()
         }
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4013,6 +4014,7 @@ async fn route_enabled(
             }
             StatusCode::OK.into_response()
         }
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4049,6 +4051,7 @@ async fn client_key_enabled(
         .unwrap_or(false);
     match state.store.set_client_key_enabled(id, enabled).await {
         Ok(()) => StatusCode::OK.into_response(),
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

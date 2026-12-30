@@ -333,6 +333,88 @@ async fn assert_model_sync_toggle(state: AppState, session: &str, provider_id: i
     }
 }
 
+/// The enable endpoints of a provider, a route and a client key name an id
+/// that does not exist (404) instead of reporting a change that never
+/// happened, and they still find a row whose value the update leaves as it is.
+async fn assert_enable_endpoints_reject_a_missing_resource(
+    state: AppState,
+    session: &str,
+    provider_id: i64,
+    route_id: i64,
+    key_id: i64,
+) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let cookie = format!("sepia_session={session}");
+    let set_enabled = |resource: &str, id: i64, enabled: bool| {
+        Request::post(format!("/api/v1/{resource}/{id}/enabled"))
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"enabled": enabled}).to_string()))
+            .unwrap()
+    };
+    let resources = [
+        ("providers", provider_id, "provider not found"),
+        ("routes", route_id, "route not found"),
+        ("keys", key_id, "client key not found"),
+    ];
+    let router = sepia_gateway::server::app(state.clone());
+    let snapshot = state.snapshots.get();
+    for (resource, _, message) in resources {
+        let response = router
+            .clone()
+            .oneshot(set_enabled(resource, 999_999_999, true))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{resource}");
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"error": {"message": message}}),
+            "{resource}"
+        );
+        // Nothing was saved, so the runtime snapshot was not replaced.
+        assert!(
+            std::sync::Arc::ptr_eq(&snapshot, &state.snapshots.get()),
+            "{resource}"
+        );
+    }
+    // A row is found even when the update leaves its value unchanged: on
+    // MySQL an affected-row count of zero would otherwise read as missing.
+    let store = &state.store;
+    for enabled in [false, false, true, true] {
+        for (resource, id, _) in resources {
+            let response = router
+                .clone()
+                .oneshot(set_enabled(resource, id, enabled))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{resource} enabled={enabled}");
+        }
+        assert_eq!(
+            store.provider(provider_id).await.unwrap().enabled,
+            enabled,
+            "provider"
+        );
+        assert_eq!(
+            store.route_by_id(route_id).await.unwrap().unwrap().enabled,
+            enabled,
+            "route"
+        );
+        let key = store
+            .client_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|key| key.id == key_id)
+            .unwrap();
+        assert_eq!(key.enabled, enabled, "client key");
+    }
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -671,7 +753,15 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
-    assert_model_sync_toggle(state, &session, provider.id).await;
+    assert_model_sync_toggle(state.clone(), &session, provider.id).await;
+    assert_enable_endpoints_reject_a_missing_resource(
+        state.clone(),
+        &session,
+        provider.id,
+        route.id,
+        client.id,
+    )
+    .await;
 
     // Quota boundary: two concurrent reservations against one exact limit ---
     let boundary = store
