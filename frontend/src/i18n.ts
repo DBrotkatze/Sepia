@@ -1593,6 +1593,7 @@ export const translations = {
   modelGroupNamePlaceholder: ['e.g. Production models', '例如：生产模型', '例: 本番モデル'],
   modelGroupDescriptionPlaceholder: ['Add a short note to help identify this group', '填写简短说明，方便识别此分组', 'グループを識別する短い説明を入力'],
   modelGroupSearchMembers: ['Search routes and models', '搜索路由或模型', 'ルートとモデルを検索'],
+  modelGroupUnlisted: ['Not listed', '未列出', '一覧にありません'],
   modelGroupNoMatches: ['No routes or models match this search.', '没有匹配的路由或模型。', '一致するルートまたはモデルがありません。'],
   modelGroupNoOptions: ['Add routes or detect provider models before creating a group.', '请先添加路由或检测供应商模型，再创建分组。', 'グループを作成する前にルートを追加するか、プロバイダーのモデルを検出してください。'],
   modelGroupsEmptyCustom: ['Create a custom group to collect routes and models for reuse.', '创建自定义分组，将常用路由与模型归在一起。', 'ルートとモデルをまとめて再利用できるカスタムグループを作成します。'],

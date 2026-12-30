@@ -14,12 +14,18 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
   for (const option of scopedModels(providers, routes)) {
     if (!optionsByValue.has(option.value)) optionsByValue.set(option.value, option)
   }
-  const options = [...optionsByValue.values()]
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [memberQuery, setMemberQuery] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
+  // Keep unlisted members visible until the user explicitly removes them.
+  for (const value of editor?.members ?? []) {
+    if (!optionsByValue.has(value)) {
+      optionsByValue.set(value, { value, label: value, detail: t('modelGroupUnlisted'), route: false })
+    }
+  }
+  const options = [...optionsByValue.values()]
   const normalizedMemberQuery = memberQuery.trim().toLowerCase()
   const visibleOptions = options.filter((option) => {
     return !normalizedMemberQuery || `${option.label} ${option.detail}`.toLowerCase().includes(normalizedMemberQuery)
@@ -112,7 +118,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
                 {visibleOptions.map((option) => (
                   <label className={`model-group-option ${editor.members.includes(option.value) ? 'selected' : ''}`} key={option.value}>
                     <input type="checkbox" checked={editor.members.includes(option.value)} onChange={() => toggleMember(option.value)} />
-                    <span>{option.label}{option.route && <small>{option.detail}</small>}</span>
+                    <span>{option.label}{option.detail && <small>{option.detail}</small>}</span>
                     {editor.members.includes(option.value) && <Check size={14} aria-hidden="true" />}
                   </label>
                 ))}
