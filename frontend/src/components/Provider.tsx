@@ -4,7 +4,7 @@ import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
-import { addSelectedModels, filterModels, mergeDetectedModels } from '../fetch-models'
+import { KEY_PROBE_CONCURRENCY, addSelectedModels, filterModels, mergeDetectedModels, runWithConcurrency } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
@@ -191,9 +191,13 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setFetching(true)
     setFetchResults([])
     try {
-      const results = await Promise.all(firstKeys.map(async (key) => {
-        try { return { keyId: key.id, models: await discoverKey(key, endpoint), error: null as string | null } } catch (cause) { return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) } }
-      }))
+      // A few keys are asked at a time, not one request per key at once;
+      // each catalog shows in the dialog the moment it landed.
+      const results = await runWithConcurrency(firstKeys, KEY_PROBE_CONCURRENCY,
+        async (key) => {
+          try { return { keyId: key.id, models: await discoverKey(key, endpoint), error: null as string | null } } catch (cause) { return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) } }
+        },
+        (result) => setFetchResults((current) => [...current, result]))
       setFetchResults(results)
       const union = mergeDetectedModels(results)
       setSelectedModels(models.filter((model) => union.includes(model)))
@@ -319,22 +323,21 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     setTesting(true)
     try {
-      const results = await Promise.all(keyDrafts.map(async (key) => {
-        const address = endpointDrafts.find((entry) => entry.id === key.endpointId)
-        const started = Date.now()
-        try {
-          const discovered = await discoverKey(key, address?.endpoint || endpoint)
-          const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
-          return { id: key.id, endpoint: address?.endpoint || '', check }
-        } catch (cause) {
-          return { id: key.id, endpoint: address?.endpoint || '', check: { ok: false, models: [], latency_ms: Date.now() - started, error: cause instanceof Error ? cause.message : String(cause) } }
-        }
-      }))
-      setKeyDrafts((current) => current.map((key) => {
-        const result = results.find((item) => item.id === key.id)
-        if (!result) return key
-        return { ...key, check: result.check, error: result.check.error }
-      }))
+      // A few keys are tested at a time; each result shows as soon as the key
+      // answered while the rest keep waiting in their rows.
+      const results = await runWithConcurrency(keyDrafts, KEY_PROBE_CONCURRENCY,
+        async (key) => {
+          const address = endpointDrafts.find((entry) => entry.id === key.endpointId)
+          const started = Date.now()
+          try {
+            const discovered = await discoverKey(key, address?.endpoint || endpoint)
+            const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
+            return { id: key.id, endpoint: address?.endpoint || '', check }
+          } catch (cause) {
+            return { id: key.id, endpoint: address?.endpoint || '', check: { ok: false, models: [], latency_ms: Date.now() - started, error: cause instanceof Error ? cause.message : String(cause) } }
+          }
+        },
+        (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, check: result.check, error: result.check.error } : key)))
       const ok = results.filter((result) => result.check.ok).length
       notify(t('keyTestSummary', { ok, total: results.length }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) } finally { setTesting(false) }
@@ -347,22 +350,22 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     setProbing(true)
     try {
-      const results = await Promise.all(firstKeys.map(async (key) => {
-        const started = Date.now()
-        try {
-          const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
-            method: 'POST',
-            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
-          })
-          return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
-        } catch (cause) {
-          return { id: key.id, probe: { ok: false, model: models[0], latency_ms: Date.now() - started, endpoint: '', error: cause instanceof Error ? cause.message : String(cause) } as KeyProbe }
-        }
-      }))
-      setKeyDrafts((current) => current.map((key) => {
-        const result = results.find((item) => item.id === key.id)
-        return result ? { ...key, probe: result.probe } : key
-      }))
+      // The inference pings are bounded like the key tests above, and each
+      // row shows its result as it lands.
+      const results = await runWithConcurrency(firstKeys, KEY_PROBE_CONCURRENCY,
+        async (key) => {
+          const started = Date.now()
+          try {
+            const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
+              method: 'POST',
+              body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
+            })
+            return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
+          } catch (cause) {
+            return { id: key.id, probe: { ok: false, model: models[0], latency_ms: Date.now() - started, endpoint: '', error: cause instanceof Error ? cause.message : String(cause) } as KeyProbe }
+          }
+        },
+        (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, probe: result.probe } : key)))
       const ok = results.filter((result) => result.probe.ok).length
       notify(t('keyProbeSummary', { ok, total: results.length }))
     } finally { setProbing(false) }
@@ -455,8 +458,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     : (modelSyncRun ? '' : provider?.modelSyncLastError || '')
   const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
   const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
+  // While a test runs every tested key keeps a row, so the results that
+  // landed are read in key order and the keys still waiting stay visible.
+  const checkRows = testing ? keyDrafts : checkResults.map((item) => item.key)
+  const checkWaiting = testing && checkRows.length > checkResults.length
   const probeResults = firstKeys.flatMap((key) => key.probe ? [{ key, probe: key.probe }] : [])
   const probePassed = probeResults.length > 0 && probeResults.every((item) => item.probe.ok)
+  const probeRows = probing ? firstKeys : probeResults.map((item) => item.key)
+  const probeWaiting = probing && probeRows.length > probeResults.length
   const fetchUnion = mergeDetectedModels(fetchResults)
   const visibleUnion = filterModels(fetchUnion, fetchQuery)
   // A completed fetch that found nothing must not leave a SAVED provider's
@@ -601,19 +610,38 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </div>
           </div>
         ))}
-        {checkResults.length > 0 && <div className="key-test-panel">
-          <div className={`key-test-panel-head ${checkPassed ? 'pass' : 'fail'}`}>{checkPassed ? <Check size={14} /> : <X size={14} />}<strong>{checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
-          {checkResults.map(({ key, check, endpoint: address }) => <div className="key-test-row" key={key.id}>
-            <div className="key-test-row-top"><code>{address.replace(/\/+$/, '')}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${check.ok ? 'pass' : 'fail'}`}>{check.ok ? <Check size={12} /> : <X size={12} />}{check.latency_ms} ms · {check.ok ? t('testPassed') : t('testFailed')}</span></div>
-            <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
-          </div>)}
+        {(testing || checkResults.length > 0) && <div className="key-test-panel">
+          <div className={`key-test-panel-head${checkWaiting ? '' : checkPassed ? ' pass' : ' fail'}`}>{!checkWaiting && (checkPassed ? <Check size={14} /> : <X size={14} />)}<strong>{checkWaiting ? t('keyTesting') : checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
+          {checkRows.map((key) => {
+            const result = checkResults.find((item) => item.key.id === key.id)
+            const address = (endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '').replace(/\/+$/, '')
+            const badge = key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id) + 1 })
+            // A key still waiting for its answer keeps its row under the keys
+            // that already landed.
+            if (!result) return <div className="key-test-row" key={key.id}>
+              <div className="key-test-row-top"><code>{address}</code><span className="key-test-badge">{badge}</span><span className="key-test-status">{t('keyTestPending')}</span></div>
+            </div>
+            const check = result.check
+            return <div className="key-test-row" key={key.id}>
+              <div className="key-test-row-top"><code>{address}</code><span className="key-test-badge">{badge}</span><span className={`key-test-status ${check.ok ? 'pass' : 'fail'}`}>{check.ok ? <Check size={12} /> : <X size={12} />}{check.latency_ms} ms · {check.ok ? t('testPassed') : t('testFailed')}</span></div>
+              <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
+            </div>
+          })}
         </div>}
-        {mode === 'single' && probeResults.length > 0 && <div className="key-test-panel">
-          <div className={`key-test-panel-head ${probePassed ? 'pass' : 'fail'}`}>{probePassed ? <Check size={14} /> : <X size={14} />}<strong>{probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
-          {probeResults.map(({ key, probe }) => <div className="key-test-row" key={key.id}>
-            <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
-            <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
-          </div>)}
+        {mode === 'single' && (probing || probeResults.length > 0) && <div className="key-test-panel">
+          <div className={`key-test-panel-head${probeWaiting ? '' : probePassed ? ' pass' : ' fail'}`}>{!probeWaiting && (probePassed ? <Check size={14} /> : <X size={14} />)}<strong>{probeWaiting ? t('keyProbing') : probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
+          {probeRows.map((key) => {
+            const result = probeResults.find((item) => item.key.id === key.id)
+            const badge = key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })
+            if (!result) return <div className="key-test-row" key={key.id}>
+              <div className="key-test-row-top"><code>{models[0]}</code><span className="key-test-badge">{badge}</span><span className="key-test-status">{t('keyTestPending')}</span></div>
+            </div>
+            const probe = result.probe
+            return <div className="key-test-row" key={key.id}>
+              <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{badge}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
+              <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
+            </div>
+          })}
         </div>}
       </section>
       <section className="model-manager">
@@ -716,29 +744,31 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     <div className="fetch-models-body">
       <label className="form-field fetch-models-search"><span className="field-label">{t('searchModels')}</span><span className="fetch-search-input"><Search size={14} /><input className="field" value={fetchQuery} onChange={(event) => setFetchQuery(event.target.value)} placeholder={t('searchModels')} aria-label={t('searchModels')} /></span></label>
       {fetching && <div className="fetch-models-loading"><RefreshCw className="spin" size={14} />{t('fetchingModels')}</div>}
-      {!fetching && <section className="fetch-models-section">
-        <div className="fetch-models-section-head"><strong>{t('allModels')}</strong><small>{t('modelsCount', { count: fetchUnion.length })}</small>{!!visibleUnion.length && <button type="button" className="button text-button" onClick={() => setSelectedModels(visibleUnion.every((model) => selectedModels.includes(model)) ? selectedModels.filter((model) => !visibleUnion.includes(model)) : [...new Set([...selectedModels, ...visibleUnion])])}>{visibleUnion.every((model) => selectedModels.includes(model)) ? t('clearSelection') : t('selectAll')}</button>}</div>
+      {/* Catalogs appear as their keys answer; picking stays closed until every key did. */}
+      {(!fetching || fetchResults.length > 0) && <section className="fetch-models-section">
+        <div className="fetch-models-section-head"><strong>{t('allModels')}</strong><small>{t('modelsCount', { count: fetchUnion.length })}</small>{!!visibleUnion.length && <button type="button" className="button text-button" disabled={fetching} onClick={() => setSelectedModels(visibleUnion.every((model) => selectedModels.includes(model)) ? selectedModels.filter((model) => !visibleUnion.includes(model)) : [...new Set([...selectedModels, ...visibleUnion])])}>{visibleUnion.every((model) => selectedModels.includes(model)) ? t('clearSelection') : t('selectAll')}</button>}</div>
         <div className="fetch-models-list">
-          {visibleUnion.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} onChange={() => toggleSelected(model)} /><code>{model}</code>{models.includes(model) && <small>{t('alreadyConfigured')}</small>}</label>)}
+          {visibleUnion.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code>{models.includes(model) && <small>{t('alreadyConfigured')}</small>}</label>)}
           {!visibleUnion.length && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
         </div>
         {fetchFailed && models.length > 0 && <p className="setting-note fetch-saved-note"><AlertCircle size={13} />{t('savedModelsNote')}</p>}
       </section>}
-      {!fetching && fetchResults.map((result) => {
-        const key = firstKeys.find((item) => item.id === result.keyId)
-        const index = firstKeys.findIndex((item) => item.id === result.keyId)
-        const visible = filterModels(result.models || [], fetchQuery)
-        return <section className="fetch-models-section" key={result.keyId}>
-          <div className="fetch-models-section-head"><strong>{t('apiKeyNumber', { number: index + 1 })}</strong><small>{key?.value.trim() ? maskKey(key.value.trim()) : t('notStored')}</small></div>
-          {result.error && <p className="key-scope-error">{result.error}</p>}
+      {firstKeys.map((key, index) => {
+        const result = fetchResults.find((item) => item.keyId === key.id)
+        if (!result && !fetching) return null
+        const visible = filterModels(result?.models || [], fetchQuery)
+        return <section className="fetch-models-section" key={key.id}>
+          <div className="fetch-models-section-head"><strong>{t('apiKeyNumber', { number: index + 1 })}</strong><small>{key.value.trim() ? maskKey(key.value.trim()) : t('notStored')}</small></div>
+          {result?.error && <p className="key-scope-error">{result.error}</p>}
           <div className="fetch-models-list">
-            {visible.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} onChange={() => toggleSelected(model)} /><code>{model}</code></label>)}
-            {!visible.length && !result.error && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
+            {visible.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code></label>)}
+            {!visible.length && !result && <span className="fetch-models-empty">{t('fetchingModels')}</span>}
+            {!visible.length && result && !result.error && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
           </div>
         </section>
       })}
     </div>
-    <div className="dialog-actions"><button type="button" className="button secondary" onClick={() => setFetchOpen(false)}>{t('cancel')}</button><button type="button" className="button primary" disabled={!selectedModels.length} onClick={applyFetch}>{t('addSelected', { count: selectedModels.length })}</button></div>
+    <div className="dialog-actions"><button type="button" className="button secondary" onClick={() => setFetchOpen(false)}>{t('cancel')}</button><button type="button" className="button primary" disabled={!selectedModels.length || fetching} onClick={applyFetch}>{t('addSelected', { count: selectedModels.length })}</button></div>
   </Modal>
   <Modal open={modelSettingsOpen} onClose={() => setModelSettingsOpen(false)} title={t('keyModelsTitle')} description={t('keyModelsSubtitle')} size="nested-dialog model-settings-dialog">
     <div className="model-settings-body">

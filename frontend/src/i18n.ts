@@ -950,6 +950,7 @@ export const translations = {
   keyTestPassed: ['Key test passed', 'Key 测试通过', 'キーテスト合格'],
   keyTestFailed: ['Key test failed', 'Key 测试未通过', 'キーテスト不合格'],
   keyTestResultCount: ['{count} results', '{count} 条结果', '{count}件の結果'],
+  keyTestPending: ['Waiting for a reply…', '等待响应…', '応答を待機中…'],
   probeKeys: ['Probe inference', '推理测试', '推論テスト'],
   keyProbing: ['Probing inference…', '正在推理测试…', '推論テスト中…'],
   keyProbePassed: ['Inference probe passed', '推理测试通过', '推論テスト合格'],
