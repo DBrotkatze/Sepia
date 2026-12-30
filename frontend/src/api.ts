@@ -101,6 +101,18 @@ type ApiOptions<T> =
   | (RequestInit & { inFlight?: never })
   | ({ inFlight: Map<string, Promise<T>> } & { [K in keyof RequestInit]?: never })
 
+// RequestInit is a Web IDL dictionary. Read its members on the original receiver
+// so native Request getters and non-enumerable properties survive the fetch spread.
+function mixedRequestInit(options: RequestInit): RequestInit {
+  const fields = new Set([
+    ...Object.keys(options),
+    'body', 'cache', 'credentials', 'duplex', 'headers', 'integrity', 'keepalive', 'method',
+    'mode', 'priority', 'redirect', 'referrer', 'referrerPolicy', 'signal', 'window',
+  ])
+  fields.delete('inFlight')
+  return Object.fromEntries([...fields].filter(field => field in options).map(field => [field, Reflect.get(options, field)]))
+}
+
 export function apiClient(fetcher: typeof fetch = fetch) {
   const request = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
     const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData
@@ -144,9 +156,12 @@ export function apiClient(fetcher: typeof fetch = fetch) {
   // earlier reads without sharing data between components or sessions.
   return <T>(url: string, options: ApiOptions<T> = {}): Promise<T> => {
     if (!('inFlight' in options)) return request<T>(url, options)
-    const { inFlight, ...init } = options
-    // Untyped callers may mix the two. Forward every fetch option without sharing.
-    if (!inFlight || Object.keys(init).length) return request<T>(url, init)
+    const prototype = Object.getPrototypeOf(options)
+    const keys = Reflect.ownKeys(options)
+    const inFlight = (prototype === Object.prototype || prototype === null) && keys.length === 1 && keys[0] === 'inFlight'
+      ? options.inFlight
+      : undefined
+    if (!(inFlight instanceof Map)) return request<T>(url, mixedRequestInit(options))
     const pending = inFlight.get(url)
     if (pending) return pending
     const read = request<T>(url).finally(() => {
