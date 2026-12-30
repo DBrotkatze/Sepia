@@ -694,6 +694,52 @@ async fn restored_local_destinations_cannot_copy_into_the_archive_directory() {
     assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn verification_preserves_an_upload_completed_while_checking() {
+    use sepia_gateway::backup;
+
+    let data = tempdir().unwrap();
+    let copies = tempdir().unwrap();
+    let (state, base) = test_app(data.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    add_local(&client, &base, &admin, "NAS", copies.path()).await;
+    enable_backups(&client, &base, &admin).await;
+
+    let record = backup::create_backup(&state, true).await.unwrap();
+    let read = || {
+        backup::list(data.path())
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .unwrap()
+    };
+    let pending = read();
+    assert_eq!(pending.remote, "pending");
+    assert_eq!(pending.remotes[0].attempts, 0);
+    // Poll past the initial lookup before yielding to the upload task.
+    let mut check = std::pin::pin!(backup::verify_archive(
+        data.path(),
+        &record.id,
+        RECOVERY_PHRASE
+    ));
+    assert!(futures_util::poll!(check.as_mut()).is_pending());
+    let done = wait_for_backup(&client, &base, &admin, &record.id, |r| {
+        r["remote"] != "pending"
+    })
+    .await;
+    assert_eq!(done["remote"], "uploaded");
+    assert_eq!(done["remotes"][0]["remote"], "uploaded");
+    assert_eq!(done["remotes"][0]["attempts"], 1);
+
+    let verified = check.await.unwrap();
+    for result in [read(), verified] {
+        assert!(result.verified);
+        assert_eq!(result.remote, "uploaded");
+        assert_eq!(result.remotes[0].remote, "uploaded");
+        assert_eq!(result.remotes[0].attempts, 1);
+    }
+}
+
 #[tokio::test]
 async fn local_destination_copies_into_an_existing_folder_only() {
     let directory = tempdir().unwrap();
@@ -846,6 +892,16 @@ async fn several_destinations_each_report_their_own_outcome() {
         "{error}"
     );
     assert!(!error.contains("NAS"), "{error}");
+    // A successful archive check must not clear a remote copy failure.
+    let checked = sepia_gateway::backup::verify_archive(
+        directory.path(),
+        created["id"].as_str().unwrap(),
+        RECOVERY_PHRASE,
+    )
+    .await
+    .unwrap();
+    assert!(checked.verified);
+    assert_eq!(checked.error, error);
     // The same record, once listed.
     let status: Value = client
         .get(format!("{base}/api/v1/backups"))
@@ -857,6 +913,7 @@ async fn several_destinations_each_report_their_own_outcome() {
         .await
         .unwrap();
     assert_eq!(status["backups"][0]["remote"], "partial");
+    assert_eq!(status["backups"][0]["error"], error);
     assert_eq!(status["backups"][0]["remotes"][1]["code"], "http_status");
 
     // With the local folder gone as well, no destination took the copy.
