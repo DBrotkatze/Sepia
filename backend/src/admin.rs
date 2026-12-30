@@ -1177,12 +1177,14 @@ async fn import_caller(
     Ok(ImportCaller::Recovery)
 }
 
-/// Validates a backup for this gateway and starts restoring it.
+/// Starts restoring a backup and returns the restore's id at once.
 ///
-/// Everything that can fail cheaply is checked before the gateway is
-/// disturbed: the phrase, the snapshot's integrity and schema, and whether
-/// this installation can adopt the backup's master key. The import job of a
-/// recovery-mode upload starts it from `backup_import.rs`.
+/// The restore runs as one task from the decrypt on: the phrase, the
+/// snapshot's integrity and schema, and whether this installation can adopt
+/// the backup's master key are all checked inside it, before the gateway is
+/// frozen, and a failure there ends in the restore record as `failed` like
+/// one later on. The import job of a recovery-mode upload starts it from
+/// `backup_import.rs`.
 pub(crate) async fn start_restore(
     state: AppState,
     backup_id: &str,
@@ -1199,35 +1201,28 @@ pub(crate) async fn start_restore(
     let operation = state.maintenance().try_operation().map_err(|_| {
         (
             StatusCode::CONFLICT,
-            "a backup, restore or database transition is already in progress".to_string(),
+            crate::backup::operation_busy(
+                &state,
+                "a backup, restore or database transition is already in progress",
+            ),
         )
     })?;
     let snapshot = backups.join(format!(".{backup_id}.restore.db"));
     let _ = std::fs::remove_file(&snapshot);
-    let metadata = crate::backup::decrypt_on_worker(&archive, &snapshot, recovery_password, None)
-        .await
-        .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    // A rejected restore leaves no decrypted snapshot behind.
-    let rejected = |status: StatusCode, message: String| {
-        let _ = std::fs::remove_file(&snapshot);
-        (status, message)
-    };
-    if let Some(message) =
-        crate::restore::restore_blockers(&state, &snapshot, metadata.master_key()).await
-    {
-        return Err(rejected(StatusCode::CONFLICT, message));
-    }
+    // The record precedes the task: the console follows the restore through
+    // it from the decrypt on, whatever ends it.
     let record = crate::restore::begin_restore(&state.data_directory, backup_id)
-        .map_err(|message| rejected(StatusCode::INTERNAL_SERVER_ERROR, message))?;
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
     let restore_id = record.id.clone();
+    let recovery_password = recovery_password.to_string();
     tokio::spawn(async move {
-        let _ = crate::restore::run_restore(
+        let _ = crate::restore::restore_archive(
             state,
             crate::database_admin::LiveRuntime,
             record,
+            archive,
             snapshot,
-            metadata.master_key(),
-            metadata.settings,
+            &recovery_password,
             operation,
         )
         .await;
@@ -1397,7 +1392,7 @@ async fn backup_restore(
     match start_restore(state, &id, &input.recovery_password).await {
         Ok(restore_id) => (
             StatusCode::ACCEPTED,
-            Json(json!({"restore_id": restore_id, "phase": "draining"})),
+            Json(json!({"restore_id": restore_id, "phase": "decrypting"})),
         )
             .into_response(),
         Err((status, message)) => error(status, message),

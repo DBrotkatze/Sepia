@@ -526,6 +526,8 @@ async fn restore_endpoints_reject_bad_input_without_disturbing_the_database() {
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
 
+    // A wrong phrase is not answered by the request: the restore is one task
+    // from the decrypt on, and the phrase's failure ends in its record.
     let wrong = client
         .post(format!("{base}/api/v1/backups/{}/restore", record.id))
         .header("cookie", &admin)
@@ -533,7 +535,44 @@ async fn restore_endpoints_reject_bad_input_without_disturbing_the_database() {
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong.status(), 400);
+    assert_eq!(wrong.status(), 202);
+    let started: Value = wrong.json().await.unwrap();
+    assert_eq!(started["phase"], "decrypting", "{started}");
+    let restore_id = started["restore_id"].as_str().unwrap().to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let failed = loop {
+        let progress: Value = client
+            .get(format!("{base}/api/v1/backups/restore/{restore_id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if progress["phase"] == "failed" {
+            break progress;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wrong phrase did not fail the restore: {progress}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap()
+            .contains("wrong recovery password"),
+        "{failed}"
+    );
+    assert!(
+        !directory
+            .path()
+            .join("backups")
+            .join(format!(".{}.restore.db", record.id))
+            .exists(),
+        "a rejected restore leaves no decrypted snapshot behind"
+    );
 
     let unconfirmed = client
         .post(format!("{base}/api/v1/backups/{}/restore", record.id))
@@ -569,12 +608,12 @@ async fn restore_endpoints_reject_bad_input_without_disturbing_the_database() {
         .await
         .unwrap();
     assert_eq!(status.status(), 404);
-    assert!(
-        restore::read_restore_state(&state.data_directory)
-            .unwrap()
-            .is_none(),
-        "no restore may have started"
-    );
+    // Only the refused restore left a record, and it says why it ended.
+    let refused = restore::read_restore_state(&state.data_directory)
+        .unwrap()
+        .expect("the refused restore left its record");
+    assert_eq!(refused.id, restore_id);
+    assert_eq!(refused.phase, "failed", "{}", refused.message);
     assert_seeded(&state.store, &state.keys, "Original").await;
 }
 
@@ -985,7 +1024,7 @@ async fn a_recovery_import_hands_the_console_a_restore_id() {
     // The restore proceeds on its own: here it ends at the staged key, with
     // the database untouched.
     let mut record = record;
-    while record["phase"] == "draining" {
+    while !matches!(record["phase"].as_str(), Some("failed") | Some("complete")) {
         assert!(
             std::time::Instant::now() < deadline,
             "the restore did not proceed: {record}"

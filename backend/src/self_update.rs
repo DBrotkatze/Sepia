@@ -1041,7 +1041,10 @@ pub async fn apply_update(State(state): State<AppState>) -> axum::response::Resp
     let Ok(operation) = state.maintenance().try_operation() else {
         return error(
             StatusCode::CONFLICT,
-            "a database switch or update is already in progress",
+            crate::backup::operation_busy(
+                &state,
+                "a database switch or update is already in progress",
+            ),
         );
     };
     let client = match github_client() {
