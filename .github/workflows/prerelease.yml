@@ -178,7 +178,7 @@ jobs:
           retention-days: 1
 
   docker-publish:
-    needs: docker
+    needs: [docker, tag]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
