@@ -797,7 +797,7 @@ fn clash_tunnel(kind: &str, host: String, port: i64, proxy: &ClashProxy) -> Opti
     })
 }
 
-/// SIP008 is a Shadowsocks-only format; every server becomes a tunnel node.
+/// SIP008 servers become Shadowsocks tunnel nodes unless they require a plugin.
 fn parse_sip008(body: &str) -> Result<Feed, String> {
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("invalid SIP008 subscription: {e}"))?;
@@ -814,6 +814,13 @@ fn parse_sip008(body: &str) -> Result<Feed, String> {
     let mut seen = std::collections::HashSet::new();
     for server in servers {
         let node = (|| -> Option<FeedNode> {
+            if server
+                .get("plugin")
+                .and_then(Value::as_str)
+                .is_some_and(|plugin| !plugin.trim().is_empty())
+            {
+                return None;
+            }
             let host = server.get("server").and_then(Value::as_str)?;
             let port = server.get("server_port").and_then(Value::as_i64)?;
             let (host, port) = tunnel_endpoint(host, port)?;
@@ -1039,6 +1046,39 @@ mod tests {
         assert_eq!(vless["tls"]["utls"]["fingerprint"], json!("chrome"));
         let vmess = feed.nodes[1].tunnel.as_ref().unwrap();
         assert_eq!(vmess["alter_id"], json!(2));
+    }
+
+    #[test]
+    fn sip008_skips_only_nonempty_plugins() {
+        let server = |port, plugin: Option<&str>| {
+            let mut node = json!({
+                "server": "ss.example", "server_port": port,
+                "method": "aes-256-gcm", "password": "placeholder",
+            });
+            if let Some(plugin) = plugin {
+                node["plugin"] = json!(plugin);
+            }
+            node
+        };
+        let required = server(8388, Some("obfs-local"));
+        let mixed = json!({"servers": [
+            required,
+            server(8389, Some("")),
+            server(8390, Some("  ")),
+            server(8391, None),
+        ]})
+        .to_string();
+        for format in ["sip008", "auto"] {
+            let feed = parse_feed(format, &mixed).unwrap();
+            assert_eq!(feed.skipped, 1);
+            let ports: Vec<_> = feed.nodes.iter().map(|node| node.port).collect();
+            assert_eq!(ports, [8389, 8390, 8391]);
+        }
+
+        // An all-plugin feed must reach the empty-feed refresh guard.
+        let feed = parse_feed("auto", &json!([required]).to_string()).unwrap();
+        assert!(feed.nodes.is_empty());
+        assert_eq!(feed.skipped, 1);
     }
 
     #[test]
