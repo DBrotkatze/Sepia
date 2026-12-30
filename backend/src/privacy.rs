@@ -1192,15 +1192,14 @@ fn replace_all(redactions: &[Redaction], text: String) -> String {
 }
 
 /// Appends a delta to `pending` and returns the part that can be sent.
-fn push(redactions: &[Redaction], longest: usize, pending: &mut String, delta: &str) -> String {
+fn push(redactions: &[Redaction], pending: &mut String, delta: &str) -> String {
     pending.push_str(delta);
     if let Some(position) = pending.rfind('<') {
         let tail = &pending[position..];
-        if tail.len() < longest
-            && redactions
-                .iter()
-                .any(|redaction| redaction.placeholder.starts_with(tail))
-        {
+        // Only a strict prefix can still grow into a placeholder.
+        if redactions.iter().any(|redaction| {
+            tail.len() < redaction.placeholder.len() && redaction.placeholder.starts_with(tail)
+        }) {
             let head = pending[..position].to_owned();
             pending.drain(..position);
             return replace_all(redactions, head);
@@ -1222,9 +1221,8 @@ impl IntoEvent for String {
 
 /// Stream-side restoration. A placeholder can be split across two upstream
 /// frames, so the tail of the text that could still start a placeholder is
-/// held back until the next frame or the terminal frame settles it.
+/// held back until more text arrives or the text block ends.
 pub struct Restorer {
-    longest: usize,
     redactions: Vec<Redaction>,
     pending_text: String,
     /// Tool-call argument tails, per tool-call index. Arguments are a JSON
@@ -1240,11 +1238,6 @@ impl Restorer {
             return None;
         }
         Some(Self {
-            longest: redactions
-                .iter()
-                .map(|redaction| redaction.placeholder.len())
-                .max()
-                .unwrap_or(0),
             redactions: redactions.to_vec(),
             pending_text: String::new(),
             pending_arguments: BTreeMap::new(),
@@ -1253,8 +1246,15 @@ impl Restorer {
 
     fn restore_arguments(&mut self, index: usize, delta: &str) -> Option<StreamEvent> {
         let pending = self.pending_arguments.entry(index).or_default();
-        push(&self.redactions, self.longest, pending, delta)
+        push(&self.redactions, pending, delta)
             .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
+    }
+
+    fn settle_text(&mut self) -> Vec<StreamEvent> {
+        replace_all(&self.redactions, std::mem::take(&mut self.pending_text))
+            .into_event(StreamEvent::Delta)
+            .into_iter()
+            .collect()
     }
 
     /// Releases the tail held back for one tool call, if any.
@@ -1270,28 +1270,20 @@ impl Restorer {
 
     /// Restores one upstream event. The result is empty when the event
     /// produced nothing sendable yet (its text is held back as a possible
-    /// placeholder prefix) and holds two events when an argument tail has to
-    /// precede the call's closing event.
-    pub fn restore_event(&mut self, event: StreamEvent) -> Vec<StreamEvent> {
+    /// placeholder prefix) and holds two events when a tail must precede
+    /// the start or end of a tool call.
+    pub fn restore_event(&mut self, mut event: StreamEvent) -> Vec<StreamEvent> {
         match event {
-            StreamEvent::Delta(text) => push(
-                &self.redactions,
-                self.longest,
-                &mut self.pending_text,
-                &text,
-            )
-            .into_event(StreamEvent::Delta)
-            .into_iter()
-            .collect(),
-            StreamEvent::Content(ContentBlock::Text(text)) => push(
-                &self.redactions,
-                self.longest,
-                &mut self.pending_text,
-                &text,
-            )
-            .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
-            .into_iter()
-            .collect(),
+            StreamEvent::Delta(text) => push(&self.redactions, &mut self.pending_text, &text)
+                .into_event(StreamEvent::Delta)
+                .into_iter()
+                .collect(),
+            StreamEvent::Content(ContentBlock::Text(text)) => {
+                push(&self.redactions, &mut self.pending_text, &text)
+                    .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
+                    .into_iter()
+                    .collect()
+            }
             StreamEvent::ToolCallDelta { index, arguments } => self
                 .restore_arguments(index, &arguments)
                 .into_iter()
@@ -1303,16 +1295,17 @@ impl Restorer {
                 events.push(StreamEvent::ToolCallEnd { index });
                 events
             }
-            // A complete call arrives in one event with whole JSON.
-            StreamEvent::Content(ContentBlock::ToolCall {
-                id,
-                name,
-                arguments,
-            }) => vec![StreamEvent::Content(ContentBlock::ToolCall {
-                id,
-                name,
-                arguments: restore_text(&arguments, &self.redactions),
-            })],
+            // A tool block ends the preceding text, but other calls may
+            // still have incomplete argument deltas.
+            StreamEvent::ToolCallStart { .. }
+            | StreamEvent::Content(ContentBlock::ToolCall { .. }) => {
+                let mut events = self.settle_text();
+                if let StreamEvent::Content(ContentBlock::ToolCall { arguments, .. }) = &mut event {
+                    *arguments = restore_text(arguments, &self.redactions);
+                }
+                events.push(event);
+                events
+            }
             other => vec![other],
         }
     }
@@ -1321,11 +1314,7 @@ impl Restorer {
     /// placeholder prefix and argument tails of calls the upstream closed
     /// without an end event.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
-        let mut events = Vec::new();
-        let restored = replace_all(&self.redactions, std::mem::take(&mut self.pending_text));
-        if !restored.is_empty() {
-            events.push(StreamEvent::Delta(restored));
-        }
+        let mut events = self.settle_text();
         for (index, tail) in std::mem::take(&mut self.pending_arguments) {
             let restored = replace_all(&self.redactions, tail);
             if !restored.is_empty() {
@@ -1726,6 +1715,73 @@ mod tests {
             out.push_str(&tail);
         }
         assert_eq!(out, "send to a@b.com today");
+    }
+
+    #[test]
+    fn stream_restores_a_complete_short_placeholder_before_the_tool_call() {
+        let mut request = request_with("a@b.com 192.0.2.7");
+        let redactions = apply(&policy_with(Action::Redact), &[0; 32], &mut request).redactions;
+        let email = &redactions[0].placeholder;
+        assert!(email.len() < redactions[1].placeholder.len());
+        let mut restorer = Restorer::new(&redactions).unwrap();
+        let call = [
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call".into(),
+                name: "lookup".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                arguments: "{}".into(),
+            },
+            StreamEvent::ToolCallEnd { index: 0 },
+        ];
+        let mut events = restorer.restore_event(StreamEvent::Delta(format!("ok {email}")));
+        for event in &call {
+            events.extend(restorer.restore_event(event.clone()));
+        }
+        events.extend(restorer.finish());
+        let mut expected = vec![StreamEvent::Delta("ok a@b.com".into())];
+        expected.extend(call);
+        assert_eq!(events, expected);
+
+        // The last fragment must release the email even without another event.
+        for split in 1..email.len() {
+            let prefix = StreamEvent::Delta(email[..split].into());
+            assert!(restorer.restore_event(prefix).is_empty());
+            let suffix = StreamEvent::Delta(email[split..].into());
+            assert_eq!(
+                restorer.restore_event(suffix),
+                vec![StreamEvent::Delta("a@b.com".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn stream_releases_literal_text_tails_before_tool_blocks() {
+        let mut request = request_with("a@b.com");
+        let redactions = apply(&policy_with(Action::Redact), &[0; 32], &mut request).redactions;
+        for call in [
+            StreamEvent::ToolCallStart {
+                index: 0,
+                id: "call".into(),
+                name: "lookup".into(),
+            },
+            StreamEvent::Content(ContentBlock::ToolCall {
+                id: "call".into(),
+                name: "lookup".into(),
+                arguments: "{}".into(),
+            }),
+        ] {
+            let mut restorer = Restorer::new(&redactions).unwrap();
+            let tail = StreamEvent::Content(ContentBlock::Text("<".into()));
+            assert!(restorer.restore_event(tail).is_empty());
+            assert_eq!(
+                restorer.restore_event(call.clone()),
+                vec![StreamEvent::Delta("<".into()), call]
+            );
+            assert!(restorer.finish().is_empty());
+        }
     }
 
     #[test]
