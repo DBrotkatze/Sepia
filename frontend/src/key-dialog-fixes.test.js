@@ -7,7 +7,7 @@ import ts from 'typescript'
 import * as api from './api.ts'
 import { completeWorkspaceMutation } from './workspace-data.ts'
 
-// Shallow-render the two TSX functions in the Node suite. Keep React elements
+// Shallow-render the TSX functions in the Node suite. Keep React elements
 // (including keys) and event handlers, without a browser or a live workspace.
 const require = createRequire(import.meta.url)
 function component(path) {
@@ -16,12 +16,13 @@ function component(path) {
     fileName: path,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   })
-  return compileFunction(outputText, ['exports', 'require', 'document', 'window'])
+  return compileFunction(outputText, ['exports', 'require', 'document', 'window', 'navigator', 'ClipboardItem'])
 }
 const view = component('./views/KeysView.tsx')
 const dialog = component('./components/KeyPolicyDialog.tsx')
+const copyDialog = component('./components/KeyCopyDialog.tsx')
 
-function mount(load, workspace) {
+function mount(load, workspace, clipboard) {
   const state = []
   let index
   const hooks = {
@@ -34,6 +35,7 @@ function mount(load, workspace) {
     useMemo: (compute) => compute(),
     useCallback: (callback) => callback,
     useEffect: (effect) => effect(),
+    useLayoutEffect: (effect) => effect(),
   }
   const ui = { Modal: 'Modal', DialogActions: 'DialogActions', InfoTip: 'InfoTip', Toggle: 'Toggle', SectionHeading: 'SectionHeading', StatusText: 'StatusText' }
   const modules = {
@@ -46,7 +48,8 @@ function mount(load, workspace) {
   }
   const exports = {}
   load(exports, (id) => modules[id] ?? require(id.startsWith('../') ? id.slice(1) + '.ts' : id),
-    { hidden: true, addEventListener() {} }, { setInterval() {} })
+    { hidden: true, addEventListener() {} }, { setInterval() {} }, { clipboard },
+    class ClipboardItem { constructor(data) { this.data = data['text/plain'] } })
   return (props) => {
     index = 0
     return (exports.KeysView ?? exports.default)(props)
@@ -184,3 +187,60 @@ for (const phase of ['save', 'refresh', 'failed save']) {
     }
   })
 }
+
+function copyForm(fetcher, clipboard, onCopied) {
+  const render = mount(copyDialog, {
+    settings: { requireTotpForKeyCopy: false },
+    save: api.apiClient(fetcher),
+  }, clipboard)
+  return () => render({ keyId: 1, keyName: '◇', onCopied })
+}
+
+test('invalid copy responses fail the read before delivering any clipboard or manual value', async () => {
+  const invalid = [undefined, {}, { other: '◇' }, null, [], '◇',
+    ...[null, '', ' \t\n', 0, false, {}, []].map((secret) => ({ secret }))]
+  for (const body of invalid) {
+    for (const mode of ['item', 'denied item', 'text', 'unavailable']) {
+      const read = Promise.withResolvers()
+      const events = []
+      let item
+      const clipboard = {
+        writeText: async () => events.push('text'),
+      }
+      if (mode.endsWith('item')) clipboard.write = async ([entry]) => {
+        item = entry.data
+        if (mode === 'denied item') throw new Error()
+      }
+      const render = copyForm(() => read.promise, mode === 'unavailable' ? undefined : clipboard, () => events.push('copied'))
+      const copying = submit(render())
+      assert.equal(item instanceof Promise, mode.endsWith('item'))
+      await Promise.resolve()
+      read.resolve(body === undefined ? new Response(null, { status: 204 }) : Response.json(body))
+      await copying
+      if (item) await assert.rejects(item)
+      assert.deepEqual(events, [])
+      const form = render()
+      assert.equal(findAll(form, 'input').length, 0)
+      assert.equal(findAll(form, 'p').find(({ props }) => props.role === 'alert').props.children, 'copyKeyReadFailed')
+      assert.equal(first(form, 'DialogActions').props.label, 'copyKeyConfirm')
+    }
+  }
+})
+
+test('manual retry uses the validated value without a second read', async () => {
+  let reads = 0
+  let copied = 0
+  const clipboard = {}
+  const render = copyForm(async () => {
+    reads++
+    return Response.json({ secret: '◇' })
+  }, clipboard, () => copied++)
+  await submit(render())
+  assert.equal(first(render(), 'input').props.value, '◇')
+  let delivered
+  clipboard.writeText = async (value) => { delivered = value }
+  await submit(render())
+  assert.equal(delivered, '◇')
+  assert.equal(copied, 1)
+  assert.equal(reads, 1)
+})

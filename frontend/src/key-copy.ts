@@ -9,6 +9,14 @@ type CopyAttempt = {
   onReadError: (cause: unknown) => void
 }
 
+export function copyResponseValue(response: unknown): string {
+  const value = response !== null && typeof response === 'object' && !Array.isArray(response) && 'secret' in response
+    ? response.secret
+    : undefined
+  if (typeof value !== 'string' || !value.trim()) throw new Error('Invalid copy response')
+  return value
+}
+
 async function tryWrite(write: () => Promise<void>) {
   try {
     await write()

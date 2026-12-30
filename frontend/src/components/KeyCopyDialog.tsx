@@ -1,10 +1,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { copyKeyValue } from '../key-copy'
-import { api } from '../api'
+import { copyKeyValue, copyResponseValue } from '../key-copy'
+import { api, ApiError } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Modal } from './UI'
-
-type CopyResponse = { secret: string }
 
 // The TOTP code is verified server-side (replay-safe, rate limited). The
 // revealed secret stays only in this dialog so a user can copy it manually
@@ -64,13 +62,13 @@ export default function KeyCopyDialog({
         signal: controller.signal,
         revealed: secret,
         request: async () => {
-          const result = await api<CopyResponse>(`/api/v1/keys/${keyId}/copy`, {
+          const result = await api<unknown>(`/api/v1/keys/${keyId}/copy`, {
             method: 'POST',
             body: JSON.stringify(requiresTotp ? { code: trimmed } : {}),
             cache: 'no-store',
             signal: controller.signal,
           })
-          return result.secret
+          return copyResponseValue(result)
         },
         writeItem: typeof ClipboardItem === 'function' && typeof clipboard?.write === 'function'
           ? (data) => clipboard.write([new ClipboardItem({ 'text/plain': data })])
@@ -82,7 +80,9 @@ export default function KeyCopyDialog({
           setCode('')
           setError(t('copyKeyClipboardUnavailable'))
         },
-        onReadError: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
+        onReadError: (cause) => setError(
+          cause instanceof ApiError && cause.status >= 400 ? cause.message : t('copyKeyReadFailed'),
+        ),
       })
     } finally {
       if (active.current === controller) {

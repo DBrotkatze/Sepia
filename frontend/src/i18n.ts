@@ -770,6 +770,7 @@ export const translations = {
   copyKeyConfirm: ['Copy key', '复制密钥', 'キーをコピー'],
   copyKeyRetry: ['Try clipboard again', '再次尝试写入剪贴板', 'クリップボードをもう一度試す'],
   copyKeyBusy: ['Copying…', '正在复制…', 'コピー中…'],
+  copyKeyReadFailed: ['Could not read the API key. Please try again.', '无法读取 API 密钥，请重试。', 'API キーを読み取れませんでした。もう一度お試しください。'],
   copyKeyNote: ['After verification, the full secret appears here for this one-time operation. If clipboard access fails, select it and copy it manually.', '验证后，本次操作会在这里显示完整密钥。若剪贴板不可用，请选中密钥后手动复制。', '確認後、この操作中だけ完全なシークレットがここに表示されます。クリップボードを使えない場合は、選択して手動でコピーしてください。'],
   copyKeySecretLabel: ['Full API key', '完整 API 密钥', '完全な API キー'],
   copyKeyManualHint: ['Click the field to select the full key, then copy it manually.', '点击输入框选中完整密钥，然后手动复制。', 'フィールドをクリックしてキー全体を選択し、手動でコピーしてください。'],
