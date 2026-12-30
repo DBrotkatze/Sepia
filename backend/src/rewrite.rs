@@ -116,6 +116,13 @@ impl RewriteConfig {
     }
 }
 
+pub(crate) fn parse_column<T: serde::de::DeserializeOwned>(raw: String) -> Result<Vec<T>, String> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_str(&raw).map_err(|error| format!("invalid rewrite column: {error}"))
+}
+
 /// Headers that configuration (like plugins) may never set: they carry
 /// credentials, routing identity or transport framing owned by the gateway.
 const SENSITIVE_HEADERS: &[&str] = &[

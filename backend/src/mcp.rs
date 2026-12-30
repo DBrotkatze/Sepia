@@ -600,20 +600,6 @@ fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
     crate::ProviderProtocol::parse(value)
 }
 
-/// The optional `rewrite` argument of the provider and route update tools.
-/// Each list is optional so an omitted one keeps its stored rules.
-#[derive(serde::Deserialize)]
-struct RewritePatch {
-    #[serde(default)]
-    headers: Option<Vec<crate::rewrite::HeaderRule>>,
-    #[serde(default)]
-    param_replace: Option<Vec<crate::rewrite::ParamReplaceRule>>,
-    #[serde(default)]
-    prompt_replace: Option<Vec<crate::rewrite::PromptReplaceRule>>,
-    #[serde(default)]
-    param_defaults: Option<Vec<crate::rewrite::ParamDefaultRule>>,
-}
-
 fn rewrite_schema(description: &str) -> Value {
     let rule = |properties: Value, required: &[&str]| {
         json!({
@@ -663,38 +649,6 @@ fn rewrite_schema(description: &str) -> Value {
         "additionalProperties": false,
         "description": description
     })
-}
-
-/// Merges the optional `rewrite` argument over the stored rules: a list
-/// present in the argument replaces the stored one, an omitted list is kept.
-/// Reads expose header values as `[redacted]`, so an unchanged redacted value
-/// sent back keeps its stored secret instead of overwriting it.
-fn rewrite_patch(
-    args: &Args,
-    stored: &crate::rewrite::RewriteConfig,
-) -> Result<crate::rewrite::RewriteConfig, String> {
-    let Some(fields) = args.optional_object("rewrite")? else {
-        return Ok(stored.clone());
-    };
-    let patch: RewritePatch = serde_json::from_value(Value::Object(fields.clone())).map_err(|_| {
-        "rewrite must hold arrays of rule objects: headers {name, value}, param_replace {field, pattern, replacement}, prompt_replace {pattern, replacement}, param_defaults {field, value}".to_string()
-    })?;
-    let mut rewrite = stored.clone();
-    if let Some(headers) = patch.headers {
-        rewrite.headers = headers;
-    }
-    if let Some(param_replace) = patch.param_replace {
-        rewrite.param_replace = param_replace;
-    }
-    if let Some(prompt_replace) = patch.prompt_replace {
-        rewrite.prompt_replace = prompt_replace;
-    }
-    if let Some(param_defaults) = patch.param_defaults {
-        rewrite.param_defaults = param_defaults;
-    }
-    crate::rewrite::restore_redacted_headers(&mut rewrite.headers, &stored.headers);
-    crate::rewrite::validate(&rewrite)?;
-    Ok(rewrite)
 }
 
 /// Value shape of one workspace setting `set_settings` may write. The store's
@@ -1471,40 +1425,24 @@ fn definitions() -> Vec<McpTool> {
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;
                 let models = args.optional_strings("models")?;
-                let existing = state.store.provider(id).await?;
                 // Every field is parsed and validated before the first write,
                 // so a rejected rule or monitor range never leaves a
                 // half-applied edit.
-                let rewrite = rewrite_patch(&args, &existing.rewrite)?;
+                let rewrite = args
+                    .optional_object("rewrite")?
+                    .map(|fields| serde_json::from_value(Value::Object(fields.clone())))
+                    .transpose()
+                    .map_err(|_| "rewrite fields are invalid".to_string())?;
                 let monitor = match args.optional_object("monitor")? {
                     Some(fields) => {
                         let fields = Args(Value::Object(fields.clone()));
-                        let current = state.store.provider_monitor(id).await?;
-                        let interval_seconds = fields
-                            .optional_i64("interval_seconds")?
-                            .unwrap_or(current.interval_seconds);
-                        let timeout_seconds = fields
-                            .optional_i64("timeout_seconds")?
-                            .unwrap_or(current.timeout_seconds);
-                        let failure_threshold = fields
-                            .optional_i64("failure_threshold")?
-                            .unwrap_or(current.failure_threshold);
-                        let recovery_threshold = fields
-                            .optional_i64("recovery_threshold")?
-                            .unwrap_or(current.recovery_threshold);
-                        Store::validate_provider_monitor_policy(
-                            interval_seconds,
-                            timeout_seconds,
-                            failure_threshold,
-                            recovery_threshold,
-                        )?;
-                        Some((
-                            fields.bool("enabled")?,
-                            interval_seconds,
-                            timeout_seconds,
-                            failure_threshold,
-                            recovery_threshold,
-                        ))
+                        Some(crate::updates::ProviderMonitorPatch {
+                            enabled: fields.bool("enabled")?,
+                            interval_seconds: fields.optional_i64("interval_seconds")?,
+                            timeout_seconds: fields.optional_i64("timeout_seconds")?,
+                            failure_threshold: fields.optional_i64("failure_threshold")?,
+                            recovery_threshold: fields.optional_i64("recovery_threshold")?,
+                        })
                     }
                     None => None,
                 };
@@ -1523,33 +1461,12 @@ fn definitions() -> Vec<McpTool> {
                                 .map(parse_protocol)
                                 .transpose()?,
                             proxy_pool_id: args.optional_nullable_i64("proxy_pool_id")?,
-                            rewrite: Some(&rewrite),
+                            rewrite,
+                            monitor,
+                            auto_sync_models,
                         },
                     )
                     .await?;
-                if let Some((
-                    enabled,
-                    interval_seconds,
-                    timeout_seconds,
-                    failure_threshold,
-                    recovery_threshold,
-                )) = monitor
-                {
-                    state
-                        .store
-                        .update_provider_monitor(
-                            id,
-                            enabled,
-                            interval_seconds,
-                            timeout_seconds,
-                            failure_threshold,
-                            recovery_threshold,
-                        )
-                        .await?;
-                }
-                if let Some(enabled) = auto_sync_models {
-                    state.store.set_provider_model_sync(id, enabled).await?;
-                }
                 publish(&state, &["providers", "routes"]).await?;
                 let mode = state.store.provider_mode(id).await?;
                 Ok(provider_json(&provider, &mode))
@@ -1672,12 +1589,11 @@ fn definitions() -> Vec<McpTool> {
             ),
             handler(|state, args, _caller| async move {
                 let id = args.i64("id")?;
-                let existing = state
-                    .store
-                    .route_by_id(id)
-                    .await?
-                    .ok_or("route not found")?;
-                let rewrite = rewrite_patch(&args, &existing.rewrite)?;
+                let rewrite = args
+                    .optional_object("rewrite")?
+                    .map(|fields| serde_json::from_value(Value::Object(fields.clone())))
+                    .transpose()
+                    .map_err(|_| "rewrite fields are invalid".to_string())?;
                 // Only a candidate list the caller passes is checked: an edit
                 // that keeps the stored one does not fail on a pair the
                 // provider has stopped serving since.
@@ -1685,9 +1601,9 @@ fn definitions() -> Vec<McpTool> {
                 if let Some(candidates) = &candidates {
                     check_route_candidates(&state, candidates).await?;
                 }
-                let candidates = candidates.unwrap_or_else(|| existing.candidates.clone());
                 let weights = args.optional_i64s("weights")?;
-                if let Some(weights) = weights.as_deref()
+                if let (Some(weights), Some(candidates)) =
+                    (weights.as_deref(), candidates.as_deref())
                     && weights.len() != candidates.len()
                 {
                     return Err("weights must match candidates".into());
@@ -1706,42 +1622,25 @@ fn definitions() -> Vec<McpTool> {
                 } else {
                     None
                 };
-                let patterns = args
-                    .optional_strings("patterns")?
-                    .unwrap_or_else(|| existing.patterns.clone());
-                let slug = args
-                    .optional_non_empty_str("slug")?
-                    .unwrap_or(&existing.slug);
-                let name = args
-                    .optional_non_empty_str("name")?
-                    .unwrap_or(&existing.name);
-                // An empty description is a real value here: it clears the text.
-                let description = args
-                    .optional_str("description")?
-                    .unwrap_or(&existing.description);
                 let strategy = args.optional_non_empty_str("strategy")?;
+                let patterns = args.optional_strings("patterns")?;
                 state
                     .store
-                    .update_route_with_max_attempts(
+                    .patch_route(
                         id,
-                        crate::updates::RouteUpdate {
-                            slug,
-                            name,
-                            description,
-                            patterns: &patterns,
-                            is_default: args
-                                .optional_bool("is_default")?
-                                .unwrap_or(existing.is_default),
-                            list_members: args
-                                .optional_bool("list_members")?
-                                .unwrap_or(existing.list_members),
-                            enabled: existing.enabled,
-                            candidates: &candidates,
+                        crate::updates::RoutePatch {
+                            slug: args.optional_non_empty_str("slug")?,
+                            name: args.optional_non_empty_str("name")?,
+                            description: args.optional_str("description")?,
+                            patterns: patterns.as_deref(),
+                            is_default: args.optional_bool("is_default")?,
+                            list_members: args.optional_bool("list_members")?,
+                            candidates: candidates.as_deref(),
                             strategy,
                             weights: weights.as_deref(),
-                            rewrite: &rewrite,
+                            max_attempts,
+                            rewrite,
                         },
-                        max_attempts,
                     )
                     .await?;
                 publish(&state, &["routes"]).await?;

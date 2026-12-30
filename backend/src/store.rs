@@ -110,13 +110,6 @@ fn provider_key_models(
 
 /// Parse one stored rewrite column (a JSON array) into its typed rule list.
 /// An empty/blank column yields an empty list; malformed JSON is an error.
-fn parse_rewrite_column<T: serde::de::DeserializeOwned>(raw: String) -> Result<Vec<T>, String> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str(&raw).map_err(|e| format!("invalid rewrite column: {e}"))
-}
-
 #[derive(Debug, Clone)]
 pub struct NewProvider {
     pub name: String,
@@ -1365,10 +1358,16 @@ impl Store {
                 plugin_id: row.get("plugin_id"),
                 proxy_pool_id: row.get("proxy_pool_id"),
                 rewrite: crate::rewrite::RewriteConfig {
-                    headers: parse_rewrite_column(row.get::<String, _>("headers"))?,
-                    param_replace: parse_rewrite_column(row.get::<String, _>("param_replace"))?,
-                    prompt_replace: parse_rewrite_column(row.get::<String, _>("prompt_replace"))?,
-                    param_defaults: parse_rewrite_column(row.get::<String, _>("param_defaults"))?,
+                    headers: crate::rewrite::parse_column(row.get::<String, _>("headers"))?,
+                    param_replace: crate::rewrite::parse_column(
+                        row.get::<String, _>("param_replace"),
+                    )?,
+                    prompt_replace: crate::rewrite::parse_column(
+                        row.get::<String, _>("prompt_replace"),
+                    )?,
+                    param_defaults: crate::rewrite::parse_column(
+                        row.get::<String, _>("param_defaults"),
+                    )?,
                 },
             });
         }
@@ -1518,7 +1517,7 @@ impl Store {
     /// monitor switched on or off, or a row that did not exist, restarts from
     /// `unknown` with cleared counters; an unchanged `enabled` keeps the check
     /// history so changing the interval does not hide a known outage.
-    async fn upsert_provider_monitor_tx(
+    pub(crate) async fn upsert_provider_monitor_tx(
         tx: &mut crate::database::DatabaseTransaction<'_>,
         provider_id: i64,
         enabled: bool,
@@ -2679,10 +2678,10 @@ impl Store {
             .map(|(_, endpoint)| endpoint.clone())
             .unwrap_or_else(|| endpoint.clone());
         let rewrite = crate::rewrite::RewriteConfig {
-            headers: parse_rewrite_column(row.get::<String, _>("headers"))?,
-            param_replace: parse_rewrite_column(row.get::<String, _>("param_replace"))?,
-            prompt_replace: parse_rewrite_column(row.get::<String, _>("prompt_replace"))?,
-            param_defaults: parse_rewrite_column(row.get::<String, _>("param_defaults"))?,
+            headers: crate::rewrite::parse_column(row.get::<String, _>("headers"))?,
+            param_replace: crate::rewrite::parse_column(row.get::<String, _>("param_replace"))?,
+            prompt_replace: crate::rewrite::parse_column(row.get::<String, _>("prompt_replace"))?,
+            param_defaults: crate::rewrite::parse_column(row.get::<String, _>("param_defaults"))?,
         };
         // Everything a catalog response depends on besides the stored
         // metadata and prices. Rewrite rules and proxy binding determine the
@@ -3305,10 +3304,16 @@ impl Store {
                 strategy: row.get("strategy"),
                 weights,
                 rewrite: crate::rewrite::RewriteConfig {
-                    headers: parse_rewrite_column(row.get::<String, _>("headers"))?,
-                    param_replace: parse_rewrite_column(row.get::<String, _>("param_replace"))?,
-                    prompt_replace: parse_rewrite_column(row.get::<String, _>("prompt_replace"))?,
-                    param_defaults: parse_rewrite_column(row.get::<String, _>("param_defaults"))?,
+                    headers: crate::rewrite::parse_column(row.get::<String, _>("headers"))?,
+                    param_replace: crate::rewrite::parse_column(
+                        row.get::<String, _>("param_replace"),
+                    )?,
+                    prompt_replace: crate::rewrite::parse_column(
+                        row.get::<String, _>("prompt_replace"),
+                    )?,
+                    param_defaults: crate::rewrite::parse_column(
+                        row.get::<String, _>("param_defaults"),
+                    )?,
                 },
             });
         }
