@@ -1,7 +1,14 @@
 use crate::{Provider, server::AppState, store::ProviderMonitor};
 use chrono::Utc;
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 fn setting_u64(settings: &HashMap<String, Value>, key: &str) -> Option<u64> {
     settings.get(key).and_then(Value::as_u64)
@@ -20,6 +27,25 @@ fn exempt_status_codes(settings: &HashMap<String, Value>) -> Vec<u16> {
 
 fn http_status_succeeded(status_code: u16, exempt_codes: &[u16]) -> bool {
     (100..400).contains(&status_code) || exempt_codes.contains(&status_code)
+}
+
+fn is_connect_407(error: &reqwest::Error) -> bool {
+    use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+    use std::error::Error;
+
+    // hyper-util exposes TunnelError through Service, without re-exporting it.
+    type TunnelError = <Tunnel<HttpConnector> as tower::Service<http::Uri>>::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<TunnelError>(),
+            Some(TunnelError::ProxyAuthRequired)
+        ) {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
@@ -53,7 +79,8 @@ pub async fn check_provider(
     };
     let mut last_error = Some("no usable HTTP(S) provider address".to_string());
     let mut last_latency = None;
-    for endpoint in endpoints {
+    let mut proxy_auth_failures = 0;
+    for endpoint in &endpoints {
         // Availability is a property of the host, not of one API route: strip
         // the trailing protocol version segment exactly like inference's
         // `api_base` and GET the base address, so gateways that answer 404 on
@@ -68,15 +95,29 @@ pub async fn check_provider(
             }
         };
         let snapshot = state.snapshots.get();
+        // A pooled connection could bypass the connector entirely. Use a
+        // one-probe client so this flag belongs to exactly this request.
+        let connected = Arc::new(AtomicBool::new(false));
         let selection = state
             .proxies
-            .select(
+            .select_with_client(
                 &state.store,
                 &state.keys,
                 provider.proxy_pool_id,
                 snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
                 state.http(),
+                |candidate| {
+                    let connected = Arc::clone(&connected);
+                    candidate
+                        .client_builder(snapshot.connect_timeout_seconds, false)?
+                        .connector_layer(tower::util::MapResponseLayer::new(move |connection| {
+                            // reqwest has completed TCP and any CONNECT/TLS handshake.
+                            connected.store(true, Ordering::Relaxed);
+                            connection
+                        }))
+                        .build()
+                        .map_err(|error| error.to_string())
+                },
             )
             .await;
         let started = std::time::Instant::now();
@@ -87,21 +128,51 @@ pub async fn check_provider(
         for (name, value) in crate::rewrite::header_pairs(&provider.rewrite) {
             request = request.header(name, value);
         }
-        let response = match request.send().await {
+        let result = request.send().await;
+        let latency = started.elapsed().as_millis() as i64;
+        // CONNECT challenges arrive as connector errors, ordinary proxy
+        // challenges as responses. Neither is a provider observation.
+        if selection.entry_id.is_some()
+            && match &result {
+                Ok(response) => {
+                    response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                }
+                Err(error) => is_connect_407(error),
+            }
+        {
+            state
+                .proxies
+                .record(
+                    &state.store,
+                    &selection,
+                    false,
+                    latency,
+                    "proxy returned HTTP 407",
+                )
+                .await;
+            proxy_auth_failures += 1;
+            continue;
+        }
+        let response = match result {
             Ok(response) => response,
             Err(error) => {
-                let latency = started.elapsed().as_millis() as i64;
                 let message = error.to_string();
-                state
-                    .proxies
-                    .record(&state.store, &selection, false, latency, &message)
-                    .await;
+                // The total deadline can expire before the connector's own
+                // timeout, in which case reqwest omits the connect error.
+                let handshake_timeout = selection.entry_id.is_some()
+                    && error.is_timeout()
+                    && !connected.load(Ordering::Relaxed);
+                if error.is_connect() || handshake_timeout {
+                    state
+                        .proxies
+                        .record(&state.store, &selection, false, latency, &message)
+                        .await;
+                }
                 last_latency = Some(latency);
                 last_error = Some(message);
                 continue;
             }
         };
-        let latency = started.elapsed().as_millis() as i64;
         let status_code = response.status().as_u16();
         let ok = http_status_succeeded(status_code, exempt_codes);
         let error = (!ok).then(|| format!("provider endpoint returned HTTP {status_code}"));
@@ -121,6 +192,11 @@ pub async fn check_provider(
             break;
         }
         last_error = error;
+    }
+    // A proxy challenge says nothing about the provider. Preserve any actual
+    // provider result from another address, or leave the monitor untouched.
+    if proxy_auth_failures == endpoints.len() {
+        return Ok(false);
     }
     let ok = last_error.is_none();
     let (_, changed) = state

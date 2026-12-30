@@ -2668,3 +2668,67 @@ async fn discovery_connect_fault_charges_the_proxy_entry_not_the_key() {
     // The provider key was never cooled: the proxy, not the key, failed.
     assert!(state.key_health.lock().await.cooldowns.is_empty());
 }
+
+#[tokio::test]
+async fn candidates_respect_subscription_and_entry_switches_independently() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("pool.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("routing", 2, 60).await.unwrap();
+    let manual = store
+        .add_proxy_entry(pool.id, "http", "127.0.0.1", 8080, "", None, &keys)
+        .await
+        .unwrap();
+    let feed = feed_server(Arc::new(Mutex::new("http://127.0.0.1:8081".into()))).await;
+    let subscription = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}/"), "raw", 3600, true)
+        .await
+        .unwrap();
+    let client = sepia_gateway::proxy_feed::feed_client().unwrap();
+    store
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .await
+        .unwrap();
+    let imported = store
+        .proxy_entries(pool.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.subscription_id == Some(subscription.id))
+        .unwrap();
+    let candidate_ids = async || {
+        store
+            .candidates(pool.id, &keys, &Default::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.entry_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(candidate_ids().await, [manual.id, imported.id]);
+
+    store
+        .update_proxy_subscription(pool.id, subscription.id, None, "raw", 3600, false)
+        .await
+        .unwrap();
+    assert_eq!(candidate_ids().await, [manual.id]);
+    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 2);
+    store
+        .set_proxy_entry_enabled(pool.id, manual.id, false)
+        .await
+        .unwrap();
+    assert!(candidate_ids().await.is_empty());
+
+    store
+        .update_proxy_subscription(pool.id, subscription.id, None, "raw", 3600, true)
+        .await
+        .unwrap();
+    assert_eq!(candidate_ids().await, [imported.id]);
+    store
+        .set_proxy_entry_enabled(pool.id, imported.id, false)
+        .await
+        .unwrap();
+    assert!(candidate_ids().await.is_empty());
+}

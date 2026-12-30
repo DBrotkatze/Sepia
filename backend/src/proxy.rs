@@ -13,6 +13,7 @@
 //!
 //! reqwest attaches proxies at client level, so one client is built per entry
 //! and cached keyed by `(entry_id, url fingerprint, connect budget)`.
+//! Monitor probes use a fresh client to observe their own connection phase.
 
 use crate::Store;
 use chrono::{DateTime, Utc};
@@ -158,6 +159,26 @@ pub struct Candidate {
     pub url: String,
     pub fail_threshold: i64,
     pub cooldown_seconds: i64,
+}
+
+impl Candidate {
+    pub(crate) fn client_builder(
+        &self,
+        connect_seconds: u64,
+        follow_redirects: bool,
+    ) -> Result<reqwest::ClientBuilder, String> {
+        let proxy = reqwest::Proxy::all(&self.url).map_err(|e| e.to_string())?;
+        let redirect = if follow_redirects {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        };
+        Ok(reqwest::Client::builder()
+            .redirect(redirect)
+            .connect_timeout(std::time::Duration::from_secs(connect_seconds))
+            .user_agent(concat!("Sepia/", env!("CARGO_PKG_VERSION")))
+            .proxy(proxy))
+    }
 }
 
 #[derive(Default)]
@@ -842,8 +863,8 @@ impl Store {
         Ok(())
     }
 
-    /// Load healthy candidates for a pool: enabled entries whose cooldown has
-    /// expired, ordered by position. Decrypts credentials for URL assembly.
+    /// Load enabled entries outside cooldown in pool order. Imported entries
+    /// also require an enabled subscription belonging to this pool.
     pub async fn candidates(
         &self,
         pool_id: i64,
@@ -858,13 +879,20 @@ impl Store {
             return Ok(Vec::new());
         }
         let health = self.proxy_health(pool_id).await?;
-        let entries = self.proxy_entries(pool_id).await?;
+        let entries = sqlx::query(
+            "SELECT e.* FROM proxy_entries e WHERE e.pool_id = ? AND e.enabled = 1 \
+             AND (e.subscription_id IS NULL OR EXISTS (\
+                 SELECT 1 FROM proxy_subscriptions s WHERE s.id = e.subscription_id \
+                 AND s.pool_id = e.pool_id AND s.enabled = 1\
+             )) ORDER BY e.position, e.id",
+        )
+        .bind(pool_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let now = Utc::now();
         let mut candidates = Vec::new();
-        for entry in entries {
-            if !entry.enabled {
-                continue;
-            }
+        for entry in entries.into_iter().map(proxy_entry_from_row) {
             if let Some(state) = health.get(&entry.id)
                 && let Some(until) = &state.cooldown_until
                 && let Ok(until) = DateTime::parse_from_rfc3339(until)
@@ -1432,6 +1460,21 @@ impl ProxyRuntime {
         connect_seconds: u64,
         direct: reqwest::Client,
     ) -> Selection {
+        self.select_with_client(store, keys, pool_id, enabled, direct, |candidate| {
+            self.client_for(candidate, connect_seconds, false)
+        })
+        .await
+    }
+
+    pub(crate) async fn select_with_client(
+        &self,
+        store: &Store,
+        keys: &crate::KeyStore,
+        pool_id: Option<i64>,
+        enabled: bool,
+        direct: reqwest::Client,
+        make_client: impl FnOnce(&Candidate) -> Result<reqwest::Client, String>,
+    ) -> Selection {
         let Some(pool_id) = pool_id.filter(|_| enabled) else {
             return Selection::direct(direct);
         };
@@ -1448,8 +1491,7 @@ impl ProxyRuntime {
             index
         };
         let candidate = &candidates[index];
-        let client = self.client_for(candidate, connect_seconds, false);
-        match client {
+        match make_client(candidate) {
             Ok(client) => Selection {
                 client,
                 entry_id: Some(candidate.entry_id),
@@ -1485,17 +1527,8 @@ impl ProxyRuntime {
                 return Ok(client.clone());
             }
         }
-        let proxy = reqwest::Proxy::all(&candidate.url).map_err(|e| e.to_string())?;
-        let redirect = if follow_redirects {
-            reqwest::redirect::Policy::limited(10)
-        } else {
-            reqwest::redirect::Policy::none()
-        };
-        let client = reqwest::Client::builder()
-            .redirect(redirect)
-            .connect_timeout(std::time::Duration::from_secs(connect_seconds))
-            .user_agent(concat!("Sepia/", env!("CARGO_PKG_VERSION")))
-            .proxy(proxy)
+        let client = candidate
+            .client_builder(connect_seconds, follow_redirects)?
             .build()
             .map_err(|e| e.to_string())?;
         let mut inner = self.inner.lock().unwrap();

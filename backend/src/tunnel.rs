@@ -1326,6 +1326,10 @@ mod tests {
             .await
             .unwrap();
         let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let subscription = store
+            .create_proxy_subscription(pool.id, "https://example.invalid/feed", "auto", 3600, true)
+            .await
+            .unwrap();
         for (host, port) in [("a.example", exit_a), ("b.example", exit_b)] {
             let node = crate::proxy_feed::FeedNode {
                 scheme: "ss".into(),
@@ -1341,7 +1345,7 @@ mod tests {
                 })),
             };
             store
-                .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+                .add_tunnel_entry(pool.id, Some(subscription.id), &node, &keys)
                 .await
                 .unwrap();
         }
