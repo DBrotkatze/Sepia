@@ -59,6 +59,19 @@ test('builtin defaults strip channel tags, official markers and dated snapshots'
   assert.equal(normalizeModelName('glm-5-t'), 'glm-5-t')
 })
 
+test('only real calendar dates are built-in snapshot suffixes', () => {
+  for (const date of ['20249999', '20230229', '20240431', '2024-04-31', '1900-02-29', '0000-01-01']) {
+    const model = 'gpt-4o-' + date
+    assert.equal(normalizeModelName(model), model)
+    assert.equal(normalizeModelName('openai-' + model + '-cc'), model)
+  }
+  for (const date of ['20240229', '2024-11-20', '2000-02-29']) {
+    assert.equal(normalizeModelName('gpt-4o-' + date), 'gpt-4o')
+  }
+  const custom = compileNormalizeRules({ functionalSuffixes: ['-\\d{8}'] })
+  assert.equal(normalizeModelName('gpt-4o-20249999', custom), 'gpt-4o')
+})
+
 test('builtin default lists pass validation', () => {
   assert.equal(validateNormalizeRules({ routerPrefixes: BUILTIN_ROUTER_PREFIXES, functionalSuffixes: BUILTIN_FUNCTIONAL_SUFFIXES, explicitMappings: [] }), null)
 })

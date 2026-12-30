@@ -33,10 +33,12 @@ export const BUILTIN_ROUTER_PREFIXES = [
   '\\[[^\\]]+\\]-?',
 ]
 
+const BUILTIN_DATE_SUFFIXES = ['-\\d{8}', '-\\d{4}-\\d{2}-\\d{2}']
+
 export const BUILTIN_FUNCTIONAL_SUFFIXES = [
   '-cc', '-free', '-:free', '-(free)', '-vip', '-ssvip', '-latest',
   // Official-channel marker, batch tier, discount and dated snapshots.
-  '-guan', '-all', '-:batch', '-\\d+off', '-\\d{8}', '-\\d{4}-\\d{2}-\\d{2}',
+  '-guan', '-all', '-:batch', '-\\d+off', ...BUILTIN_DATE_SUFFIXES,
 ]
 
 // Tokens that identify model families, capabilities or execution modes.
@@ -156,6 +158,19 @@ function endsWithAlphanumeric(value: string): boolean {
   return /^[\p{L}\p{N}]$/u.test(characters[characters.length - 1])
 }
 
+// Callers match the suffix shape first. YYMMDD denotes 20YY, and a
+// yearless MMDD can be a leap day, so validate it against the year 2000.
+export function isValidModelDate(value: string): boolean {
+  const digits = value.replace(/-/g, '')
+  const year = digits.length === 8 ? Number(digits.slice(0, 4)) : 2000 + Number(digits.slice(0, -4))
+  const month = Number(digits.slice(-4, -2))
+  const day = Number(digits.slice(-2))
+  if (year < 1 || month < 1 || month > 12 || day < 1) return false
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  return day <= days[month - 1]
+}
+
 // stripFunctionalSuffixes loops until no suffix matches. Literal candidates:
 // as-is, '-:' → ':' and '-(' → '(' forms. Regex candidates (only when the
 // suffix contains regex metacharacters): as-is and '-@' → '@' form, anchored
@@ -172,6 +187,11 @@ function stripFunctionalSuffixes(name: string, suffixes: string[]): string {
       if (!s) continue
       const n = matchSuffixCandidate(lower, s)
       if (n > 0 && result.length > n) {
+        // Only the built-in patterns imply a date. Custom regexes may
+        // intentionally strip arbitrary numeric identifiers.
+        if (suffixes === BUILTIN_FUNCTIONAL_SUFFIXES && BUILTIN_DATE_SUFFIXES.includes(s)) {
+          if (!isValidModelDate(result.slice(-n + 1))) continue
+        }
         result = result.slice(0, -n)
         changed = true
         break
