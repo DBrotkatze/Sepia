@@ -842,8 +842,8 @@ impl Store {
         Ok(())
     }
 
-    /// Load healthy candidates for a pool: enabled entries whose cooldown has
-    /// expired, ordered by position. Decrypts credentials for URL assembly.
+    /// Load enabled entries outside cooldown in pool order. Imported entries
+    /// also require an enabled subscription belonging to this pool.
     pub async fn candidates(
         &self,
         pool_id: i64,
@@ -858,13 +858,20 @@ impl Store {
             return Ok(Vec::new());
         }
         let health = self.proxy_health(pool_id).await?;
-        let entries = self.proxy_entries(pool_id).await?;
+        let entries = sqlx::query(
+            "SELECT e.* FROM proxy_entries e WHERE e.pool_id = ? AND e.enabled = 1 \
+             AND (e.subscription_id IS NULL OR EXISTS (\
+                 SELECT 1 FROM proxy_subscriptions s WHERE s.id = e.subscription_id \
+                 AND s.pool_id = e.pool_id AND s.enabled = 1\
+             )) ORDER BY e.position, e.id",
+        )
+        .bind(pool_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         let now = Utc::now();
         let mut candidates = Vec::new();
-        for entry in entries {
-            if !entry.enabled {
-                continue;
-            }
+        for entry in entries.into_iter().map(proxy_entry_from_row) {
             if let Some(state) = health.get(&entry.id)
                 && let Some(until) = &state.cooldown_until
                 && let Ok(until) = DateTime::parse_from_rfc3339(until)
