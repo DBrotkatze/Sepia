@@ -142,6 +142,8 @@ export const translations = {
   providerModelSyncNow: ['Sync now', '立即同步', '今すぐ同期'],
   providerModelSyncPartial: ['Synced from the keys that answered; {failed} failed and the models they serve are not included:', '已按检测成功的 Key 同步；{failed} 个 Key 检测失败，其可用模型未纳入本次同步：', '応答したキーの結果で同期しました。{failed} 件のキーが失敗し、そのモデルは今回の同期に含まれていません：'],
   providerModelSyncKeyError: ['API key {number}: {message}', 'API Key {number}：{message}', 'API キー {number}：{message}'],
+  syncCancelConflict: ['Could not cancel sync. Checking its status again.', '未能取消同步，正在重新查询状态。', '同期をキャンセルできませんでした。状態を再確認しています。'],
+  syncStatusUnavailable: ['Sync status is unavailable. Start sync again to retry.', '无法确认同步状态，请重新发起同步。', '同期の状態を確認できません。もう一度同期を開始してください。'],
   providerModelSyncFailed: ['Model discovery failed', '模型检测失败', 'モデル検出に失敗しました'],
   providerModelSyncCancelledStatus: ['The last model sync was cancelled', '上一次模型同步已取消', '前回のモデル同期はキャンセルされました'],
   providerModelSyncCancelled: ['Model sync cancelled; the model list was left unchanged.', '同步已取消，模型列表未更改。', '同期をキャンセルしました。モデル一覧は変更されていません。'],
