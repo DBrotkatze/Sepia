@@ -1161,6 +1161,7 @@ mod tests {
             password: String::new(),
             tunnel: Some(json!({"type": "direct"})),
         };
+        let keys = crate::KeyStore::testing();
         let entry = store
             .add_tunnel_entry(pool.id, None, &node, &keys)
             .await

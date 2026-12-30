@@ -471,35 +471,35 @@ fn builtin_specs() -> Vec<Spec> {
             Kind::Account,
             r"(?-u:\b)[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}(?-u:\b)",
             Some(Validator::Iban),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(
             Kind::Account,
             r"(?i)(?-u:\b)(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9](?-u:\b)",
             Some(Validator::Account),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(
             Kind::Phone,
             r"\+[1-9][0-9 ()-]{8,20}[0-9](?:[xX][0-9]+)?(?-u:\b)",
             Some(Validator::Phone),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(
             Kind::Phone,
             r"(?:\([0-9]{2,4}\)[- .]?|(?-u:\b)[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}(?-u:\b)",
             Some(Validator::Phone),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         // Mainland China mobile numbers.
-        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::Number)),
+        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::DottedNumber)),
         // Mainland China resident identity number (18 characters, GB 11643
         // checksum); the final character may be X.
         Spec::new(
             Kind::IdCard,
             r"(?-u:\b)[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?-u:\b)",
             Some(Validator::IdCard),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(Kind::Url, r#"https?://[^\s<>"'\p{Han}]+"#, None, None).map(|mut spec| {
             spec.adjust = Some(Adjust::UrlPunctuation);
@@ -1573,7 +1573,11 @@ impl Restorer {
             | StreamEvent::Content(ContentBlock::ToolCall { .. }) => {
                 let mut events = self.settle_text();
                 if let StreamEvent::Content(ContentBlock::ToolCall { arguments, .. }) = &mut event {
-                    *arguments = replace_all(&self.redactions, arguments, RestoreAs::JsonString);
+                    *arguments = replace_all(
+                        &self.redactions,
+                        std::mem::take(arguments),
+                        RestoreAs::JsonString,
+                    );
                 }
                 events.push(event);
                 events

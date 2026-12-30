@@ -538,7 +538,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
     let keys = KeyStore::testing();
     let tunnels = sepia_gateway::tunnel::shared();
     let proxies = sepia_gateway::proxy::ProxyRuntime::shared();
-    proxies.set_ready([7].into_iter().collect());
+    proxies.set_ready([(7, 19000)].into_iter().collect());
     let version = newer_version();
     stage_fixture(directory.path(), &version);
     let operation = store.maintenance().try_operation().unwrap();
@@ -567,7 +567,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
         tunnels.status()
     );
     assert!(
-        proxies.tunnel_ready().contains(&7),
+        proxies.tunnel_ready().contains(&(7, 19000)),
         "a preflight rejection must keep the current gateway's ready set"
     );
     // A failed launch leaves the supervisor paused=false and never sets the

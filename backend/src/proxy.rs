@@ -181,6 +181,11 @@ impl Candidate {
     }
 }
 
+/// Tunnel inlets whose sing-box listener is confirmed live, as
+/// `(entry id, local port)` pairs: a reused entry id with a new port must
+/// not inherit the readiness of the inlet it replaced.
+pub type ReadyInlets = std::collections::HashSet<(i64, i64)>;
+
 #[derive(Default)]
 struct Runtime {
     /// Per-pool round-robin cursor over the healthy candidate list.
