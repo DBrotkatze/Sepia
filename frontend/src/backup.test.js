@@ -90,6 +90,7 @@ test('schedule draft serializes to the gateway wire shape', () => {
   })
 })
 
+<<<<<<< HEAD
 for (const gib of [1.25, 0.5]) {
   test(`changing only the backup time preserves the exact ${gib} GiB cap`, () => {
     const { config } = parseBackupStatus({ config: { max_bytes: gib * 1024 ** 3 } })
@@ -109,6 +110,18 @@ test('editing the backup cap replaces the original bytes even when re-entering t
       request: { ...config, max_bytes: Number(capGiB) * 1024 ** 3 },
     })
   }
+})
+
+test('only the first successful backup status initializes the schedule draft', () => {
+  const { config } = parseBackupStatus({ config: { daily_time: '03:30', keep_daily: 14 } })
+  const initial = scheduleDraft(config, null)
+  assert.equal(initial.dailyTime, '03:30')
+  assert.equal(initial.keepDaily, '14')
+
+  const edited = { ...initial, dailyTime: '04:15', keepDaily: '' }
+  const refreshed = parseBackupStatus({ config: { daily_time: '02:00', keep_daily: 7 } })
+  assert.equal(scheduleDraft(refreshed.config, edited), edited)
+>>>>>>> pr/230
 })
 
 test('schedule draft rejects impossible time, retention and capacity', () => {
