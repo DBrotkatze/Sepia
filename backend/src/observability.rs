@@ -553,9 +553,11 @@ impl Store {
     async fn prune_requests_with(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
         let mut days = days;
         let mut cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
-        // A full batch can be the last one if retention is relaxed. Its
-        // cutoff is only an upper bound on the hours that were emptied.
-        let mut last_delete_cutoff = None;
+        // The cutoff of the last batch that deleted rows: the rollup is
+        // pruned with it. The setting may change while the sweep runs, and
+        // a later cutoff (retention switched to "keep forever") must not
+        // drop rollup hours whose requests are kept.
+        let mut deleted_through: Option<chrono::DateTime<Utc>> = None;
         let mut deleted = 0;
         while days != 0 {
             // Batches keep each write short, and the pause between batches hands the
@@ -566,7 +568,7 @@ impl Store {
             let affected = self.prune_request_batch(&cutoff_time.to_rfc3339()).await?;
             deleted += affected;
             if affected > 0 {
-                last_delete_cutoff = Some(cutoff_time);
+                deleted_through = Some(cutoff_time);
             }
             if affected < 100 {
                 break;
