@@ -501,6 +501,46 @@ fn malformed_present_optional_values_are_rejected() {
 }
 
 #[test]
+fn gemini_tool_prompt_counts_as_input_without_double_counting_cache() {
+    for (tool_prompt, cached, input) in [(None, 4, 16), (Some(7), 0, 23), (Some(7), 4, 23)] {
+        let mut usage = json!({
+            "promptTokenCount":16, "cachedContentTokenCount":cached,
+            "candidatesTokenCount":2, "totalTokenCount":input + 2
+        });
+        if let Some(count) = tool_prompt {
+            usage["toolUsePromptTokenCount"] = json!(count);
+        }
+        let native = json!({"usageMetadata":usage});
+        let response = decode_response(Protocol::Gemini, native.clone()).unwrap();
+        assert_eq!(response.input_tokens, input);
+        assert_eq!(response.cached_tokens, cached);
+        assert_eq!(response.output_tokens, 2);
+        let encoded = encode_response(Protocol::Gemini, &response);
+        assert_eq!(encoded["usageMetadata"]["totalTokenCount"], input + 2);
+        let reparsed = decode_response(Protocol::Gemini, encoded).unwrap();
+        assert_eq!(reparsed.input_tokens, input);
+
+        let events = decode_sse(Protocol::Gemini, &format!("data: {native}\n\n")).unwrap();
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: input,
+            output_tokens: 2,
+            cached_tokens: cached,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+        }));
+    }
+}
+
+#[test]
+fn gemini_tool_prompt_rejects_invalid_and_overflowing_counts() {
+    for count in [json!(-1), json!(i64::MAX), json!(u64::MAX)] {
+        let native =
+            json!({"usageMetadata":{"promptTokenCount":1,"toolUsePromptTokenCount":count}});
+        assert!(decode_response(Protocol::Gemini, native).is_err());
+    }
+}
+
+#[test]
 fn gemini_usage_includes_thinking_in_output_and_splits_native_details() {
     for (candidates, thoughts, output, total) in [
         (20, 1000, 1020, 1120),
