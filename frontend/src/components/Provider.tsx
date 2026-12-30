@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { api, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
+import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
+import { pollSyncJob } from '../sync-poll'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
 import { KEY_PROBE_CONCURRENCY, addSelectedModels, filterModels, mergeDetectedModels, runWithConcurrency } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
@@ -19,8 +20,6 @@ type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
 type EndpointDraft = ProviderEndpointDraftState & { endpoint: string }
 let keyDraftId = 0
 let endpointDraftId = 0
-/** How often the dialog reads a running model sync job. */
-const MODEL_SYNC_POLL_MS = 1500
 const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', sourceRevision: 0, configured, models, error: null, check: null, probe: null, endpointId, storedId })
 const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]; keys: KeyDraft[] } => {
   if (!provider) {
@@ -232,7 +231,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // failed one says why, and an applied one re-reads the lists it changed.
   const settleModelSync = async (job: ModelSyncJob) => {
     const result = job.result
-    if (job.phase === 'cancelled' || !result) {
+    if (job.phase !== 'done' || !result) {
       notify(job.phase === 'cancelled' ? t('providerModelSyncCancelled') : job.error || t('providerModelSyncFailed'))
       return
     }
@@ -259,7 +258,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // Follows a job: a running one keeps being read, one that already ended is reported now.
   const trackModelSync = (job: ModelSyncJob) => {
     setModelSyncJob(job)
-    if (job.phase !== 'running') void settleModelSyncRef.current(job)
+    const running = job.phase === 'running'
+    if (!running) void settleModelSyncRef.current(job)
+    return running
   }
   const syncModelsNow = async () => {
     if (!provider) return
@@ -280,7 +281,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     try {
       trackModelSync(mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${modelSyncJob.providerId}/models/sync`, { method: 'DELETE' })))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      notify(cause instanceof ApiError && cause.status === 409
+        ? t('syncCancelConflict')
+        : cause instanceof Error ? cause.message : String(cause))
     } finally {
       setModelSyncBusy(false)
     }
@@ -288,29 +291,22 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const syncRunning = modelSyncJob !== null && modelSyncJob.phase === 'running'
   const syncProviderId = modelSyncJob?.providerId ?? null
   useEffect(() => {
-    if (!syncRunning || syncProviderId === null) return
-    let cancelled = false
-    let timer: number | undefined
-    // One read at a time: the next one is scheduled only after the last landed.
-    const follow = async () => {
-      try {
-        const job = mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${syncProviderId}/models/sync`))
-        if (cancelled) return
-        trackModelSync(job)
-        if (job.phase === 'running') timer = window.setTimeout(follow, MODEL_SYNC_POLL_MS)
-      } catch (cause) {
-        if (cancelled) return
-        notify(cause instanceof Error ? cause.message : String(cause))
-      }
-    }
-    timer = window.setTimeout(follow, MODEL_SYNC_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+    // Pause during DELETE so a conflict resumes with a fresh status read.
+    if (!syncRunning || syncProviderId === null || modelSyncBusy) return
+    return pollSyncJob(
+      async () => {
+        const job = await api<ApiModelSyncJob | null>(`/api/v1/providers/${syncProviderId}/models/sync`)
+        return job && mapModelSyncJob(job)
+      },
+      trackModelSync,
+      () => {
+        setModelSyncJob(null)
+        notify(t('syncStatusUnavailable'))
+      },
+    )
     // `trackModelSync` only sets state and calls the ref above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncRunning, syncProviderId])
+  }, [syncRunning, syncProviderId, modelSyncBusy])
   const applyFetch = () => {
     if (!selectedModels.length) return
     setModels((current) => addSelectedModels(current, selectedModels))
