@@ -1,32 +1,47 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, GitBranch, KeyRound } from 'lucide-react'
+import { ArrowDown, ArrowRight, ArrowUp, GitBranch, KeyRound, X } from 'lucide-react'
 import {
   useTranslation,
   useWorkspace,
   useLocale,
   type AttemptRecord,
   type RequestRecord,
+  type RouteCandidate,
   type RouteRule,
 } from '../workspace'
 import { formatRequestDateTime } from '../analytics'
-import { routeDisplayCandidates } from '../route-display'
+import {
+  moveRouteCandidate,
+  removeRouteCandidate,
+  reorderRouteCandidates,
+  routeDisplayCandidates,
+} from '../route-display'
 import { api, mapAttempt, type ApiAttempt } from '../api'
 import { ProviderCell, StatusBadge, StatusText } from './UI'
 import { strategyLabelKey } from '../route-strategy'
+import type { RouteEdit } from '../route-persist'
 
 export function RouteChain({
   route,
   latestRequest,
   compact = false,
+  canEdit = false,
+  onPersist,
 }: {
   route: RouteRule
   latestRequest?: RequestRecord
   compact?: boolean
+  canEdit?: boolean
+  onPersist?: (route: RouteRule, edit: RouteEdit) => void
 }) {
   const t = useTranslation()
   const locale = useLocale()
   const { providers } = useWorkspace()
   const candidates = routeDisplayCandidates(route)
+  // Inline editing (delete + drag reorder) is opt-in: the Routing detail passes
+  // canEdit + onPersist; any other caller keeps the read-only preview.
+  const editable = canEdit && !!onPersist
+  const [dragOverId, setDragOverId] = useState<string | null>(null)
   const [attempts, setAttempts] = useState<{ requestId: string; records: AttemptRecord[] } | null>(
     null,
   )
@@ -43,6 +58,7 @@ export function RouteChain({
   // Overview); a new route must always start collapsed.
   useEffect(() => {
     setExpanded(false)
+    setDragOverId(null)
   }, [route.id])
   useEffect(() => {
     const el = chainRef.current
@@ -73,6 +89,14 @@ export function RouteChain({
       cancelled = true
     }
   }, [latestRequest?.id])
+
+  const editCandidates = (compute: (list: RouteCandidate[]) => RouteCandidate[] | null) => {
+    if (!onPersist) return
+    onPersist(route, (latest) => {
+      const next = compute(latest.candidates ?? [])
+      return next ? { candidates: next } : {}
+    })
+  }
 
   const hopAttempts =
     latestRequest && attempts?.requestId === latestRequest.id ? attempts.records : []
@@ -107,13 +131,46 @@ export function RouteChain({
       {visibleCandidates.map((candidate, index) => {
         const provider = providers.find((item) => item.name === candidate.provider)
         const hop = hopSummary(candidate.provider, candidate.model)
+        const displayIndex = candidates.findIndex((item) => item.id === candidate.id)
         return (
           <div className="route-chain-segment" key={candidate.id}>
             <div className="route-chain-connector">
               <ArrowRight size={15} />
             </div>
             <div
-              className={`route-chain-node ${provider?.enabled === false ? 'is-unavailable' : ''}`}
+              className={`route-chain-node ${provider?.enabled === false ? 'is-unavailable' : ''} ${
+                editable ? 'is-editable' : ''
+              } ${dragOverId === candidate.id ? 'is-drag-over' : ''}`}
+              draggable={editable}
+              onDragStart={
+                editable
+                  ? (event) => event.dataTransfer.setData('text/plain', candidate.id)
+                  : undefined
+              }
+              onDragEnd={editable ? () => setDragOverId(null) : undefined}
+              onDragOver={
+                editable
+                  ? (event) => {
+                      event.preventDefault()
+                      setDragOverId(candidate.id)
+                    }
+                  : undefined
+              }
+              onDragLeave={
+                editable
+                  ? () => setDragOverId((current) => (current === candidate.id ? null : current))
+                  : undefined
+              }
+              onDrop={
+                editable
+                  ? (event) => {
+                      event.preventDefault()
+                      setDragOverId(null)
+                      const sourceId = event.dataTransfer.getData('text/plain')
+                      editCandidates((list) => reorderRouteCandidates(list, sourceId, candidate.id))
+                    }
+                  : undefined
+              }
             >
               <small className="tabular">
                 <GitBranch size={13} />
@@ -144,10 +201,46 @@ export function RouteChain({
               {provider?.enabled === false && (
                 <span className="route-candidate-unavailable">{t('providerUnavailable')}</span>
               )}
+              {editable && (
+                <span className="route-chain-actions">
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled={displayIndex <= 0}
+                    title={t('moveCandidateUp', { name: candidate.model })}
+                    aria-label={t('moveCandidateUp', { name: candidate.model })}
+                    onClick={() => editCandidates((list) => moveRouteCandidate(list, candidate.id, -1))}
+                  >
+                    <ArrowUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled={displayIndex >= candidates.length - 1}
+                    title={t('moveCandidateDown', { name: candidate.model })}
+                    aria-label={t('moveCandidateDown', { name: candidate.model })}
+                    onClick={() => editCandidates((list) => moveRouteCandidate(list, candidate.id, 1))}
+                  >
+                    <ArrowDown size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button danger-icon"
+                    title={t('removeCandidate', { name: candidate.model })}
+                    aria-label={t('removeCandidate', { name: candidate.model })}
+                    onClick={() => editCandidates((list) => removeRouteCandidate(list, candidate.id))}
+                  >
+                    <X size={13} />
+                  </button>
+                </span>
+              )}
             </div>
           </div>
         )
       })}
+      {editable && candidates.length === 0 && (
+        <p className="route-chain-empty">{t('routeNeedsModel')}</p>
+      )}
       {collapsible && (
         <button
           type="button"

@@ -770,8 +770,9 @@ async fn forward(
             );
         }
     };
+    // Answered like an unknown key: the response must not say the key exists.
     if !Store::ip_allowed(&policy, peer) {
-        return error(StatusCode::FORBIDDEN, "client IP is not allowed");
+        return error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
     // Every task is authorized before any upstream request. Batches may not
     // mix submitting channels because a single upstream cannot serve them.

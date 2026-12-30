@@ -5,6 +5,7 @@
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
 import type { TranslationKey } from './i18n'
+import { currencyCode, displayPrefs, formatChinaCount, formatRmb } from './display-format.ts'
 
 /** One already-folded line: a key with its nested models, or a bare model. */
 export type ReceiptItem = {
@@ -94,11 +95,13 @@ const MONEY = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD
 const DASH = '—'
 
 function money(micros: number): string {
-  return MONEY.format(micros / 1e6)
+  const prefs = displayPrefs()
+  return prefs.chinaMode ? formatRmb(micros / 1e6, prefs) : MONEY.format(micros / 1e6)
 }
 
 function tokenCount(value: number): string {
-  return TOKEN_COUNT.format(value)
+  const prefs = displayPrefs()
+  return prefs.chinaMode ? formatChinaCount(value, prefs) : TOKEN_COUNT.format(value)
 }
 
 function percent(ratio: number | null): string {
@@ -215,7 +218,7 @@ export function buildReceiptSheet(
     meta,
     totalLabel: t('dashReceiptTotal'),
     total: money(input.costMicros),
-    totalNote: t('dashReceiptPriceBasis', { currency: 'USD' }),
+    totalNote: t('dashReceiptPriceBasis', { currency: currencyCode() }),
     summary,
     itemsHeader: [t('dashReceiptItemsName'), t('dashReceiptItemsQty'), t('dashReceiptItemsAmount')],
     keys: input.keys.map(line),

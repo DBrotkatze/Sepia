@@ -212,11 +212,13 @@ async fn unknown_disabled_and_expired_keys_are_rejected_alike_and_the_ip_whiteli
         .await
         .unwrap();
 
-    // An unknown, a disabled and an expired key are not told apart.
+    // An unknown, a disabled and an expired key are not told apart — nor is
+    // the valid key used from an address outside its whitelist.
     for token in [
         "sk-unknown".to_string(),
         disabled.plaintext.clone(),
         expired.plaintext.clone(),
+        whitelisted.plaintext,
     ] {
         let (status, body) = sign_in(&base, &token).await;
         assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
@@ -225,12 +227,6 @@ async fn unknown_disabled_and_expired_keys_are_rejected_alike_and_the_ip_whiteli
             json!({"error":{"message":"invalid API key","code":"invalid_key"}})
         );
     }
-    let (status, body) = sign_in(&base, &whitelisted.plaintext).await;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(
-        body,
-        json!({"error":{"message":"client IP is not allowed","code":"key_ip_not_allowed"}})
-    );
 
     // A request without a key did not try to sign in.
     let response = reqwest::Client::new()
@@ -275,8 +271,9 @@ async fn behind_a_trusted_proxy_the_whitelist_sees_the_forwarded_client_address(
     let (status, panel) = sign_in_from("203.0.113.5").await;
     assert_eq!(status, reqwest::StatusCode::OK, "{panel}");
     let (status, body) = sign_in_from("198.51.100.9").await;
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN, "{body}");
-    assert_eq!(body["error"]["code"], "key_ip_not_allowed");
+    // Refused as an unknown key is: the answer does not say the key exists.
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_key");
 }
 
 #[tokio::test]

@@ -13,7 +13,12 @@ import {
 import { useTranslation, type RouteRule } from '../workspace'
 import { InfoTip, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { routeDisplayCandidates } from '../route-display'
+import {
+  moveRouteCandidate,
+  removeRouteCandidate,
+  reorderRouteCandidates,
+  routeDisplayCandidates,
+} from '../route-display'
 import {
   ROUTE_STRATEGY_IDS,
   strategyDescriptionKey,
@@ -72,14 +77,8 @@ export function RouteCards({
         const strategyName = t(strategyLabelKey(route.strategy))
         const move = (candidateId: string, direction: -1 | 1) => {
           onPersist(route, (latest) => {
-            const list = latest.candidates ?? []
-            const index = list.findIndex((item) => item.id === candidateId)
-            const target = index + direction
-            if (index < 0 || target < 0 || target >= list.length) return {}
-            const next = [...list]
-            const [candidate] = next.splice(index, 1)
-            next.splice(target, 0, candidate)
-            return { candidates: next }
+            const next = moveRouteCandidate(latest.candidates ?? [], candidateId, direction)
+            return next ? { candidates: next } : {}
           })
         }
         return (
@@ -174,16 +173,13 @@ export function RouteCards({
                         event.preventDefault()
                         if (!canEdit) return
                         const sourceId = event.dataTransfer.getData('text/plain')
-                        if (!sourceId || sourceId === candidate.id) return
                         onPersist(route, (latest) => {
-                          const list = latest.candidates ?? []
-                          const source = list.findIndex((item) => item.id === sourceId)
-                          const target = list.findIndex((item) => item.id === candidate.id)
-                          if (source < 0 || target < 0 || source === target) return {}
-                          const next = [...list]
-                          const [moved] = next.splice(source, 1)
-                          next.splice(target, 0, moved)
-                          return { candidates: next }
+                          const next = reorderRouteCandidates(
+                            latest.candidates ?? [],
+                            sourceId,
+                            candidate.id,
+                          )
+                          return next ? { candidates: next } : {}
                         })
                       }}
                     >
@@ -252,9 +248,10 @@ export function RouteCards({
                           disabled={!canEdit}
                           aria-label={t('removeCandidate', { name: candidate.model })}
                           onClick={() =>
-                            onPersist(route, (latest) => ({
-                              candidates: (latest.candidates ?? []).filter((item) => item.id !== candidate.id),
-                            }))
+                            onPersist(route, (latest) => {
+                              const next = removeRouteCandidate(latest.candidates ?? [], candidate.id)
+                              return next ? { candidates: next } : {}
+                            })
                           }
                         >
                           <X size={13} />

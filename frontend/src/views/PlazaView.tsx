@@ -52,6 +52,7 @@ import { compileNormalizeRules } from '../model-normalize'
 import { strategyLabelKey } from '../route-strategy'
 import { getModelBrand, ModelAvatar } from '../model-brand'
 import { formatRequestDateTime } from '../analytics'
+import { currencyCode } from '../display-format.ts'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
 const METADATA_SYNC_POLL_MS = 1500
@@ -166,7 +167,7 @@ function FamilyCard({ family, isDark, list, onOpen }: {
         <table className="plaza-prices tabular">
           <thead>
             <tr>
-              <th>USD {t('plazaPriceUnit')}</th>
+              <th>{currencyCode()} {t('plazaPriceUnit')}</th>
               <th>{t('plazaChannelPrice')}</th>
               <th>{t('plazaReferencePrice')}</th>
             </tr>

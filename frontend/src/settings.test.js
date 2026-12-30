@@ -105,6 +105,8 @@ test('browser storage restores interface preferences and ignores server settings
     accent: 'Sky',
     reducedMotion: true,
     compact: true,
+    chinaMode: false,
+    exchangeRate: 7.2,
   })
   // A stored choice made after the split is never overridden by the legacy name.
   const explicit = readBrowserSettings(
@@ -149,6 +151,8 @@ test('a shared theme is never written over the theme this browser keeps for itse
     accent: 'Sand',
     reducedMotion: false,
     compact: false,
+    chinaMode: false,
+    exchangeRate: 7.2,
   })
   // Off, the theme fields are this browser's own and are stored as before.
   assert.deepEqual(pickInterfacePreferences({ ...shared, sharedThemeEnabled: false }), {
@@ -159,6 +163,8 @@ test('a shared theme is never written over the theme this browser keeps for itse
     accent: 'Sky',
     reducedMotion: false,
     compact: false,
+    chinaMode: false,
+    exchangeRate: 7.2,
   })
 })
 
