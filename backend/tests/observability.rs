@@ -774,6 +774,84 @@ async fn audit_retention_honors_keep_forever_after_request_batch() {
     check_audit_retention_after_request_batch(0).await;
 }
 
+#[tokio::test]
+async fn startup_recovery_closes_orphaned_realtime_sessions_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("realtime-orphans.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "realtime-orphans.db").await;
+    // Two in-flight requests and 100 previously cancelled parents span two
+    // batches of orphaned sessions. The last request finished normally.
+    sqlx::query(
+        "WITH RECURSIVE batch(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 103)
+         INSERT INTO requests (id, protocol, model, status, created_at)
+         SELECT 'r' || n, 'openai', 'm',
+                CASE n WHEN 1 THEN 'pending' WHEN 2 THEN 'routing'
+                       WHEN 103 THEN 'success' ELSE 'cancelled' END,
+                '2026-01-01T00:00:00Z' FROM batch",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO realtime_sessions
+            (id, request_id, transport, protocol, model, status, started_at, ended_at, close_reason,
+             client_to_upstream_frames, upstream_to_client_frames,
+             client_to_upstream_bytes, upstream_to_client_bytes)
+         SELECT 's' || id, id, 'websocket', protocol, model,
+                CASE status WHEN 'pending' THEN 'connecting' WHEN 'success' THEN 'success' ELSE 'open' END,
+                created_at, CASE WHEN status = 'success' THEN '2026-01-01T00:01:00Z' END,
+                CASE WHEN status = 'success' THEN 'closed' END, 1, 2, 30, 40 FROM requests",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO realtime_events
+            (session_id, sequence, direction, frame_type, byte_count, payload_preview, created_at)
+         VALUES ('sr3', 1, 'client_to_upstream', 'text', 30, 'preview', '2026-01-01T00:00:01Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let sessions = || async {
+        sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+            "SELECT id, status, close_reason, ended_at FROM realtime_sessions ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+
+    assert_eq!(store.recover_orphaned_requests().await.unwrap(), 2);
+    let recovered = sessions().await;
+    assert_eq!(recovered.len(), 103);
+    for (id, status, reason, ended_at) in &recovered {
+        if id == "sr103" {
+            assert_eq!(status, "success");
+            assert_eq!(reason.as_deref(), Some("closed"));
+            assert_eq!(ended_at.as_deref(), Some("2026-01-01T00:01:00Z"));
+        } else {
+            assert_eq!(status, "cancelled", "{id}");
+            assert_eq!(reason.as_deref(), Some("gateway_restart"));
+            chrono::DateTime::parse_from_rfc3339(ended_at.as_deref().unwrap()).unwrap();
+        }
+    }
+    assert_eq!(store.recover_orphaned_requests().await.unwrap(), 0);
+    assert_eq!(sessions().await, recovered);
+    let frame = sqlx::query_as::<_, (i64, i64, i64, i64, String)>(
+        "SELECT client_to_upstream_frames, upstream_to_client_frames,
+                client_to_upstream_bytes, upstream_to_client_bytes, payload_preview
+         FROM realtime_sessions s JOIN realtime_events e ON e.session_id = s.id
+         WHERE s.id = 'sr3' AND e.sequence = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(frame, (1, 2, 30, 40, "preview".into()));
+}
+
 /// A sweep re-reads the retention setting between batches (issue #27): after
 /// the operator switches the history back to "keep forever", a running sweep
 /// stops at its next batch instead of finishing the old cutoff's work.
