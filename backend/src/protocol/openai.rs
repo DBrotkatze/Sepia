@@ -666,6 +666,9 @@ pub fn encode_sse(events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> 
     }).collect()
 }
 pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String> {
+    if root.get("error").is_some_and(|error| !error.is_null()) {
+        return Err("upstream stream error".into());
+    }
     let mut output = Vec::new();
     if let Some(usage) = root.get("usage").filter(|usage| !usage.is_null()) {
         if !usage.is_object() {
@@ -767,4 +770,33 @@ pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String>
         }
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::SseDecoder;
+
+    #[test]
+    fn chat_sse_reports_a_top_level_error_after_content() {
+        let mut decoder = SseDecoder::new(Protocol::OpenAI);
+        assert_eq!(
+            decoder.decode("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"),
+            Ok(vec![StreamEvent::Delta("ok".into())])
+        );
+        assert_eq!(
+            decoder.decode("data: {\"error\":{\"message\":\"busy\"}}\n\n"),
+            Err("upstream stream error".into())
+        );
+    }
+
+    #[test]
+    fn chat_sse_accepts_empty_choices_and_done() {
+        let mut decoder = SseDecoder::new(Protocol::OpenAI);
+        assert_eq!(
+            decoder.decode("data: {\"choices\":[],\"error\":null}\n\n"),
+            Ok(vec![])
+        );
+        assert_eq!(decoder.decode("data: [DONE]\n\n"), Ok(vec![]));
+    }
 }
