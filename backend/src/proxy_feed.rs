@@ -133,12 +133,12 @@ fn parse_lines(body: &str) -> Feed {
 }
 
 fn parse_uri(line: &str) -> Option<FeedNode> {
-    let (scheme, _) = line.split_once("://")?;
+    let (scheme, payload) = line.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     match scheme.as_str() {
-        "vmess" => return parse_vmess(line),
+        "vmess" => return parse_vmess(payload),
         "vless" | "trojan" => return parse_vless_trojan(&scheme, line),
-        "ss" => return parse_ss(line),
+        "ss" => return parse_ss(payload),
         _ => {}
     }
     if !crate::proxy::SCHEMES.contains(&scheme.as_str()) {
@@ -185,8 +185,7 @@ fn tunnel_endpoint(host: &str, port: i64) -> Option<(String, i64)> {
 }
 
 /// vmess:// links carry a base64 JSON object (v2rayN style).
-fn parse_vmess(line: &str) -> Option<FeedNode> {
-    let payload = line.strip_prefix("vmess://")?;
+fn parse_vmess(payload: &str) -> Option<FeedNode> {
     // Some airports wrap the JSON in a second URL-encoding layer.
     let payload = if payload.starts_with("eyJ") {
         payload.to_string()
@@ -450,8 +449,7 @@ fn apply_transport(
 
 /// ss:// links: SIP002 (base64 userinfo) and the legacy whole-payload base64
 /// form. ssr:// is deliberately unsupported (counted as skipped).
-fn parse_ss(line: &str) -> Option<FeedNode> {
-    let payload = line.strip_prefix("ss://")?;
+fn parse_ss(payload: &str) -> Option<FeedNode> {
     let payload = payload.split('#').next().unwrap_or(payload);
     let (method, password, host, port) = if let Some((userinfo, rest)) = payload.rsplit_once('@') {
         // SIP002: base64(method:password)@host:port[/?plugin…]. A plugin
@@ -1115,6 +1113,25 @@ mod tests {
             "vmess://{}\n",
             base64::engine::general_purpose::STANDARD.encode(json)
         )
+    }
+
+    #[test]
+    fn tunnel_scheme_case_preserves_payload_and_identity() {
+        let vmess = vmess_link(r#"{"add":"vm.example","port":443,"id":"CaseSensitive"}"#);
+        let ss = base64::engine::general_purpose::STANDARD.encode("aes-128-gcm:Example");
+        let feed = format!("{vmess}ss://{ss}@ss.example:8388");
+        let original = parse_feed("raw", &feed).unwrap();
+        assert_eq!((original.nodes.len(), original.skipped), (2, 0));
+        for (vm, shadowsocks) in [("VMESS", "SS"), ("VmEsS", "Ss")] {
+            let changed = feed
+                .replace("vmess://", &format!("{vm}://"))
+                .replace("ss://", &format!("{shadowsocks}://"));
+            let parsed = parse_feed("raw", &changed).unwrap();
+            assert_eq!((parsed.nodes.len(), parsed.skipped), (2, 0));
+            assert_eq!(parsed, original);
+            let combined = parse_feed("raw", &format!("{feed}\n{changed}")).unwrap();
+            assert_eq!(combined, original);
+        }
     }
 
     #[test]

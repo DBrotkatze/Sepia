@@ -1042,6 +1042,60 @@ async fn feed_server(body: Arc<Mutex<String>>) -> SocketAddr {
 }
 
 #[tokio::test]
+async fn subscription_refresh_preserves_tunnel_ids_and_health_across_scheme_case_changes() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("case.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let pool = store.create_proxy_pool("edge", 3, 60).await.unwrap();
+    let vmess = STANDARD.encode(r#"{"add":"vm.example","port":443,"id":"CaseSensitive"}"#);
+    let ss = STANDARD.encode("aes-128-gcm:Example");
+    // The plain proxy keeps the feed non-empty even if both tunnels are lost.
+    let list = |vm: &str, shadowsocks: &str| {
+        format!("http://plain.example:8080\n{vm}://{vmess}\n{shadowsocks}://{ss}@ss.example:8388")
+    };
+    let body = Arc::new(Mutex::new(list("vmess", "ss")));
+    let feed = feed_server(body.clone()).await;
+    let subscription = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}/sub"), "raw", 3600, true)
+        .await
+        .unwrap();
+    let client = sepia_gateway::proxy_feed::feed_client().unwrap();
+    let original = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .await
+        .unwrap();
+    assert_eq!((original.last_imported, original.last_skipped), (3, 0));
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    for entry in &entries {
+        store
+            .record_proxy_outcome(entry.id, false, 5, "test", 3, 60)
+            .await
+            .unwrap();
+    }
+
+    *body.lock().unwrap() = list("VMESS", "Ss");
+    let refreshed = store
+        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+        .await
+        .unwrap();
+    assert_eq!((refreshed.last_imported, refreshed.last_skipped), (3, 0));
+    let current = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(current.len(), entries.len());
+    let health = store.proxy_health(pool.id).await.unwrap();
+    for entry in entries {
+        let kept = current.iter().find(|node| node.id == entry.id).unwrap();
+        assert_eq!(kept.scheme, entry.scheme);
+        assert_eq!(kept.local_port, entry.local_port);
+        assert_eq!(health[&entry.id].consecutive_failures, 1);
+    }
+}
+
+#[tokio::test]
 async fn subscription_refresh_merges_by_identity_and_removal_keeps_static_entries() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("subs.db"))
