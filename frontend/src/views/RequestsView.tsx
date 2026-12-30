@@ -25,6 +25,7 @@ import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
 import { groupUnsuccessfulRequests, requestEntries, type RequestGroup } from '../request-groups'
+import { formatCount } from '../usage'
 
 export function RequestsTable({
   compact = false,
@@ -46,7 +47,7 @@ export function RequestsTable({
 }) {
   const t = useTranslation()
   const locale = useLocale()
-  const formatTokens = (value: string) => Number(value.split(',').join('')).toLocaleString(locale)
+  const formatTokens = (value: string) => formatCount(Number(value.split(',').join('')), locale)
 
   return (
     <div className="table-scroll">
@@ -96,7 +97,7 @@ export function RequestsTable({
                   </td>
                 )}
                 <td className="muted num-col tabular" data-label={t(active ? 'logOutputChars' : 'tokens')}>
-                  {active ? (progress?.outputChars ?? 0).toLocaleString(locale) + t('logOutputCharsUnit') : formatTokens(row.tokens)}
+                  {active ? formatCount(progress?.outputChars ?? 0, locale) + t('logOutputCharsUnit') : formatTokens(row.tokens)}
                 </td>
                 <td className="muted num-col tabular" data-label={t(active ? 'logElapsed' : 'latency')}>
                   {active ? (elapsed === null ? '—' : formatElapsedSeconds(elapsed)) : row.latency}

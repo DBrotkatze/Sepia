@@ -60,6 +60,7 @@ import {
   type RoutingNode,
   type RoutingRecord,
 } from '../overview-routing'
+import { formatTokensCompact } from '../overview-dashboard'
 import { ProviderMark } from './Provider'
 import './overview-routing.css'
 
@@ -81,10 +82,6 @@ const BREATH_LIFT_PX = 2
 const BREATH_RISE_MS = 160
 const BREATH_MS = 920
 const LIVE_POLL_MS = 15_000
-const COMPACT_TOKENS = new Intl.NumberFormat('en-US', {
-  notation: 'compact',
-  maximumFractionDigits: 1,
-})
 
 const LABELS: ReadonlyArray<{ key: string; label: TranslationKey }> = [
   { key: 'requests', label: 'dashRoutingPulseRequests' },
@@ -228,7 +225,7 @@ export function OverviewRouting(props: {
   const figures = pulse
     ? [
         pulse.requests.toLocaleString(locale),
-        COMPACT_TOKENS.format(pulse.tokens),
+        formatTokensCompact(pulse.tokens),
         pulse.tps.toFixed(1),
         pulse.cache === null ? '—' : `${(pulse.cache * 100).toFixed(1)}%`,
       ]

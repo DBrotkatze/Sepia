@@ -28,6 +28,7 @@ import {
 import { OriginSiteBadge, RequestRunToggle, StatusBadge, ThinkingBadge } from './UI'
 import { requestEntries, type RequestGroup } from '../request-groups'
 import { ModelAvatar, getModelBrand, resolveBrandColor } from '../model-brand'
+import { displayPrefs, formatChinaCount, formatRmb } from '../display-format.ts'
 
 // Octopus-style log card: brand avatar + requested model → endpoint → channel
 // chain, then a compact colored metric grid (ported from Octopus LogCard).
@@ -43,20 +44,18 @@ const endpointMeta: Record<string, { label: 'logEndpointChatFull' | 'logEndpoint
 function formatCost(cost: string): string {
   const value = Number(cost.replace('$', ''))
   if (!Number.isFinite(value)) return cost
+  const prefs = displayPrefs()
+  if (prefs.chinaMode) return formatRmb(value, prefs)
   if (value === 0) return '$0.00'
   if (value >= 1) return `$${value.toFixed(2)}`
   return `$${Number(value.toPrecision(2))}`
 }
 
-// Octopus formatCount parity with the reference screenshot: the Chinese UI
-// shows 万/亿 (the original gates this on chinaMode, which Sepia does not
-// carry — zh locale is the stand-in), other locales use compact K/M/B.
+// Octopus formatCount parity: China mode shows 万/亿, every other mode uses
+// compact K/M/B (the preference, not the locale, decides the units).
 function formatCount(value: number, locale: string): string {
-  if (locale.startsWith('zh')) {
-    if (value >= 100_000_000) return `${(value / 100_000_000).toFixed(2)} 亿`
-    if (value >= 10_000) return `${(value / 10_000).toFixed(2)} 万`
-    return value.toLocaleString(locale)
-  }
+  const prefs = displayPrefs()
+  if (prefs.chinaMode) return formatChinaCount(value, { ...prefs, locale })
   if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`
   if (value >= 1_000) return `${(value / 1_000).toFixed(2)}K`

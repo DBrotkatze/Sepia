@@ -1,3 +1,5 @@
+import { displayPrefs, formatChinaCount, formatRmb, type DisplayPrefs } from './display-format.ts'
+
 // Wire shape of `GET /api/v1/usage` (the REST projection of `Store::usage_for`,
 // which the MCP `get_usage` tool already used). The label field name follows
 // `group_by`, and identity columns are present only for the key/provider
@@ -253,7 +255,8 @@ export function totalTokens(group: UsageMeasures): number {
   return group.input_tokens + group.output_tokens
 }
 
-export function formatCostMicros(micros: number): string {
+export function formatCostMicros(micros: number, prefs: DisplayPrefs = displayPrefs()): string {
+  if (prefs.chinaMode) return formatRmb(micros / 1_000_000, prefs)
   if (!Number.isFinite(micros) || micros <= 0) return '$0'
   const dollars = micros / 1_000_000
   // Anything below half of the smallest printed digit would round to a
@@ -267,7 +270,8 @@ export function formatShare(value: number | null): string {
   return `${(value * 100).toFixed(value >= 0.9995 ? 0 : 1)}%`
 }
 
-export function formatCount(value: number, locale: string): string {
+export function formatCount(value: number, locale: string, prefs: DisplayPrefs = displayPrefs()): string {
+  if (prefs.chinaMode) return formatChinaCount(value, { ...prefs, locale })
   return Math.round(value).toLocaleString(locale)
 }
 
