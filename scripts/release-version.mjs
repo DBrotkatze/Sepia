@@ -41,12 +41,31 @@ const files = {
   readme: path.join(root, 'README.md'),
 }
 
-// Each example type is mandatory. Capture the prefix and version separately.
+// Match a complete example at a document boundary. A slash before the
+// prefix belongs to a longer repository path, never a standalone example.
+const exampleStart = /(?<=^|[\s`"'*|=([{<,;:!?，。；：、！？“‘（【])/
+const versionField = /[^\s`"'*|()[\]{}<>,;:!?，。；：、！？“”‘’（）【】]*/
 const examplePatterns = [
   /ghcr\.io\/lingyuins\/sepia:v/,
   /lingyuins\/sepia:/,
   /Sepia\//,
-].map(prefix => new RegExp(String.raw`(${prefix.source})(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?![0-9A-Za-z_+-])`, 'g'))
+].map(prefix => new RegExp(`${exampleStart.source}(${prefix.source})(${versionField.source})`, 'g'))
+
+function synchronizeExamples(text) {
+  for (const pattern of examplePatterns) {
+    let found = false
+    text = text.replace(pattern, (_, prefix, field) => {
+      // A final prose period is punctuation. Interior dots and suffixes
+      // (including unsupported metadata) belong to the version field.
+      const current = field.endsWith('.') ? field.slice(0, -1) : field
+      if (!isReleaseVersion(current)) throw new Error(`invalid README.md version after ${prefix}`)
+      found = true
+      return prefix + version + field.slice(current.length)
+    })
+    if (!found) throw new Error('missing required README.md release example')
+  }
+  return text
+}
 
 function read(file) {
   return fs.readFileSync(file, 'utf8')
@@ -76,11 +95,7 @@ function update() {
   text = replaceRequired(text, /(\[\[package\]\]\s*\nname\s*=\s*"sepia-gateway"\s*\nversion\s*=\s*")[^"]+(")/, `$1${version}$2`, 'backend/Cargo.lock package version')
   updates.set(files.cargoLock, text)
 
-  text = read(files.readme)
-  for (const pattern of examplePatterns) {
-    text = text.replace(pattern, (_, prefix) => prefix + version)
-  }
-  updates.set(files.readme, text)
+  updates.set(files.readme, synchronizeExamples(read(files.readme)))
 
   check(file => updates.get(file))
   writeUpdates(updates)
@@ -90,6 +105,7 @@ function writeUpdates(updates) {
   const id = randomUUID()
   const staged = []
   const cleanup = new Set()
+  let cleanupFailed = false
   try {
     // Finish all writes in the destination directories before changing any original.
     for (const [file, contents] of updates) {
@@ -133,11 +149,14 @@ function writeUpdates(updates) {
       try {
         fs.unlinkSync(file)
       } catch (error) {
-        console.error(`Could not remove ${file}: ${error.message}`)
-        process.exitCode = 1
+        const kind = file.endsWith('.bak') ? 'backup' : 'temporary file'
+        console.error(`Retained ${kind} ${file}: ${error.message}`)
+        cleanupFailed = true
       }
     }
   }
+  // A write or rollback error has already propagated through finally.
+  if (cleanupFailed) throw new Error(`Release files were updated to ${version}, but backup cleanup failed`)
 }
 
 function check(readText) {
@@ -160,13 +179,7 @@ function check(readText) {
   if (!packageVersion || packageVersion[1] !== version) errors.push('backend/Cargo.lock')
 
   const readme = readText(files.readme)
-  for (const pattern of examplePatterns) {
-    const matches = [...readme.matchAll(pattern)]
-    if (matches.length === 0 || matches.some(match => match[2] !== version)) {
-      errors.push('README.md')
-      break
-    }
-  }
+  if (synchronizeExamples(readme) !== readme) errors.push('README.md')
 
   if (errors.length > 0) {
     console.error(`release version mismatch for ${version}: ${errors.join(', ')}`)
