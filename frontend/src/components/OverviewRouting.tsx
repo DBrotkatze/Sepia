@@ -116,18 +116,19 @@ export function OverviewRouting(props: {
   const [retryNonce, setRetryNonce] = useState(0)
 
   useEffect(() => {
-    let cancelled = false
+    let latestRequest = 0
     const load = () => {
       if (document.visibilityState !== 'visible') return
+      const request = ++latestRequest
       api<UsageRoutingResponse>('/api/v1/usage/routing?window=60')
         .then((response) => {
-          if (cancelled) return
+          if (request !== latestRequest) return
           setRecords(routingRecordsOf(response.records, (id) => providerNames.get(id) ?? `#${id}`))
           setCooldowns(new Map(response.cooldowns.map((entry) => [entry.provider_key_id, Date.parse(entry.until)])))
           setRecordsFailed(false)
         })
         .catch(() => {
-          if (!cancelled) setRecordsFailed(true)
+          if (request === latestRequest) setRecordsFailed(true)
         })
     }
     load()
@@ -137,7 +138,7 @@ export function OverviewRouting(props: {
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
-      cancelled = true
+      latestRequest++
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
@@ -203,24 +204,25 @@ export function OverviewRouting(props: {
   const [pulseFailed, setPulseFailed] = useState(false)
 
   useEffect(() => {
-    let cancelled = false
+    let latestRequest = 0
     const load = () => {
       // A hidden tab would only burn requests; the next visible tick catches up.
       if (document.visibilityState !== 'visible') return
+      const request = ++latestRequest
       api<LiveUsageResponse>('/api/v1/usage/live?window=60')
         .then((response) => {
-          if (cancelled) return
+          if (request !== latestRequest) return
           setPulse(routingPulseOf(response.groups))
           setPulseFailed(false)
         })
         .catch(() => {
-          if (!cancelled) setPulseFailed(true)
+          if (request === latestRequest) setPulseFailed(true)
         })
     }
     load()
     const timer = window.setInterval(load, LIVE_POLL_MS)
     return () => {
-      cancelled = true
+      latestRequest++
       window.clearInterval(timer)
     }
   }, [retryNonce])
