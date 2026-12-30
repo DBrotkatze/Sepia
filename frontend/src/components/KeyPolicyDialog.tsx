@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
 import { parseKeyPolicy, splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
-import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models'
+import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels, setVisibleKeyModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, InfoTip, Modal, Toggle } from './UI'
 
@@ -14,29 +14,19 @@ function KeyField({ label, value, onChange, placeholder = '', type = 'text', hin
   )
 }
 
-export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { open: boolean; onClose: () => void; onCreate: (policy: KeyPolicy) => Promise<void>; initial?: KeyPolicyDraft }) {
+export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClose: () => void; onCreate: (policy: KeyPolicy) => Promise<void>; initial?: KeyPolicyDraft }) {
   const { providers, channelGroups, routes, modelGroups } = useWorkspace()
   const t = useTranslation()
   const modelOptions = scopedModels(providers, routes)
   const routeModels = modelOptions.filter((model) => model.route).map((model) => model.value)
   const providerModels = modelOptions.filter((model) => !model.route).map((model) => model.value)
   const emptyDraft = (): KeyPolicyDraft => ({ name: '', customValue: '', maxAmount: '', tokenLimit: '', rpm: '0', tpm: '0', modelQuotas: '', ipWhitelist: '', expiresAt: '', routeModels: [...routeModels], providerModels: [...providerModels], allowedGroups: [], modelGroups: [], excludedProviders: [], enabled: true, mcpEnabled: false, mcpWrite: false })
-  // Editing opens with the stored values; creating always starts from the
-  // default all-selected draft. Seed synchronously on mount (the parent keys
-  // the editing instance by key id) so the very first render already carries
-  // the stored values — an open-effect re-seed left one empty render that
-  // raced the console smoke test. The success reset keeps a reused instance
-  // clean for the next open.
+  // Each open mounts a fresh form. Later catalog updates only change the options.
   const [draft, setDraft] = useState<KeyPolicyDraft>(() => (initial ? { ...initial } : emptyDraft()))
   const [limitsOpen, setLimitsOpen] = useState(false)
   const [accessTab, setAccessTab] = useState<'modelGroups' | 'routeGroups' | 'keyModels' | 'keyGroups' | 'keyExcluded'>('modelGroups')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  // A reused instance (the create dialog) resets while hidden so a cancelled
-  // draft never leaks into the next open; the reset never races an open read.
-  useEffect(() => {
-    if (!open) { setDraft(initial ? { ...initial } : emptyDraft()); setError(''); setAccessTab('modelGroups'); setLimitsOpen(false) }
-  }, [open])
   const update = <K extends keyof KeyPolicyDraft>(key: K, value: KeyPolicyDraft[K]) => { setDraft((current) => ({ ...current, [key]: value })); setError('') }
   const toggleListItem = (key: 'routeModels' | 'providerModels' | 'allowedGroups', value: string) => update(key, draft[key].includes(value) ? draft[key].filter((item) => item !== value) : [...draft[key], value])
   const toggleExcludedProvider = (id: number) => update('excludedProviders', draft.excludedProviders.includes(id) ? draft.excludedProviders.filter((item) => item !== id) : [...draft.excludedProviders, id])
@@ -52,7 +42,12 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
     const members = group.id === ALL_ROUTES_GROUP_ID ? allRouteModels(routes) : group.members
     for (const member of members) if (!groupGranted.has(member)) groupGranted.set(member, name)
   }
-  const close = () => { setError(''); onClose() }
+  const grantHint = (value: string) => t('modelGroupFromGroup', { name: groupGranted.get(value) || t('modelGroups') })
+  const selectVisible = (field: 'routeModels' | 'providerModels', selected: boolean) => {
+    const visible = field === 'routeModels' ? routeModels : providerModels
+    setDraft((current) => setVisibleKeyModels(current, field, visible, groupGranted, selected))
+    setError('')
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (busy) return
@@ -60,7 +55,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
       const policy = parseKeyPolicy(draft)
       if (!policy.name) { setError(t('keyPolicyName')); return }
       setBusy(true)
-      try { await onCreate(policy); setDraft(emptyDraft()) }
+      try { await onCreate(policy) }
       catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
       finally { setBusy(false) }
     } catch (cause) {
@@ -77,7 +72,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
   const groupLabel = (id: string, fallback: string) => id === 'official' ? t('officialChannels') : id === 'free' ? t('freeChannels') : id === 'team' ? t('teamChannels') : fallback
   const missingExcluded = splitExcludedProviders(draft.excludedProviders, providers).missing
 
-  return <Modal open={open} onClose={close} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
+  return <Modal open onClose={onClose} title={initial ? t('editKeyTitle') : t('createKey')} description={initial ? t('editKeyDescription') : t('newKeyDescription')} descriptionTip size="key-policy-dialog key-editor-dialog">
     <form className="key-policy-form" onSubmit={submit}>
       <div className="key-policy-scroll">
         <section className="key-policy-section">
@@ -149,18 +144,18 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           <fieldset className="key-policy-field" hidden={accessTab !== 'routeGroups'}>
             <legend className="sr-only">{t('routeGroups')}</legend>
             <div className="key-selection-actions">
-              <button type="button" onClick={() => update('routeModels', [...routeModels])}>{t('selectAll')}</button>
-              <button type="button" onClick={() => update('routeModels', [])}>{t('clear')}</button>
+              <button type="button" onClick={() => selectVisible('routeModels', true)}>{t('selectAll')}</button>
+              <button type="button" onClick={() => selectVisible('routeModels', false)}>{t('clear')}</button>
               <span>{routeModels.filter((model) => draft.routeModels.includes(model) || groupGranted.has(model)).length} / {routeModels.length}</span>
             </div>
             <div className="key-option-grid">
               {modelOptions.filter((model) => model.route).map((model) => {
-                const granted = groupGranted.get(model.value)
-                const checked = draft.routeModels.includes(model.value) || !!granted
+                const granted = groupGranted.has(model.value)
+                const checked = draft.routeModels.includes(model.value) || granted
                 return (
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
-                    <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('routeModels', model.value)} />
-                    <span>{model.label}<small>{granted ? t('modelGroupFromGroup', { name: granted }) : model.detail}</small></span>
+                    <input type="checkbox" checked={checked} disabled={granted} onChange={() => toggleListItem('routeModels', model.value)} />
+                    <span>{model.label}<small>{granted ? grantHint(model.value) : model.detail}</small></span>
                   </label>
                 )
               })}
@@ -169,18 +164,18 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           <fieldset className="key-policy-field" hidden={accessTab !== 'keyModels'}>
             <legend className="sr-only">{t('keyModels')}</legend>
             <div className="key-selection-actions">
-              <button type="button" onClick={() => update('providerModels', [...providerModels])}>{t('selectAll')}</button>
-              <button type="button" onClick={() => update('providerModels', [])}>{t('clear')}</button>
+              <button type="button" onClick={() => selectVisible('providerModels', true)}>{t('selectAll')}</button>
+              <button type="button" onClick={() => selectVisible('providerModels', false)}>{t('clear')}</button>
               <span>{providerModels.filter((model) => draft.providerModels.includes(model) || groupGranted.has(model)).length} / {providerModels.length}</span>
             </div>
             <div className="key-option-grid">
               {modelOptions.filter((model) => !model.route).map((model) => {
-                const granted = groupGranted.get(model.value)
-                const checked = draft.providerModels.includes(model.value) || !!granted
+                const granted = groupGranted.has(model.value)
+                const checked = draft.providerModels.includes(model.value) || granted
                 return (
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
-                    <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('providerModels', model.value)} />
-                    <span>{model.label}{granted && <small>{t('modelGroupFromGroup', { name: granted })}</small>}</span>
+                    <input type="checkbox" checked={checked} disabled={granted} onChange={() => toggleListItem('providerModels', model.value)} />
+                    <span>{model.label}{granted && <small>{grantHint(model.value)}</small>}</span>
                   </label>
                 )
               })}
@@ -230,7 +225,7 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
         </section>
       </div>
       {error && <p className="key-policy-error" role="alert">{error}</p>}
-      <DialogActions onClose={close} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
+      <DialogActions onClose={onClose} label={initial ? t('saveChanges') : t('generateKey')} disabled={busy} />
     </form>
   </Modal>
 }
