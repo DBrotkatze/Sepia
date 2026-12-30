@@ -13,6 +13,7 @@ import {
   parseSwitchAccepted,
   parseTransitionStatus,
   phaseOutcome,
+  readTransitionId,
   rememberTransition,
   retryTransitionTracking,
   shouldReload,
@@ -280,4 +281,23 @@ test('session storage persists only the transition id, never a connection URL', 
   assert.equal(JSON.stringify(storage.entries()).includes('postgres://'), false)
   forgetTransition(storage)
   assert.deepEqual(storage.entries(), [])
+})
+
+test('a failed write keeps the latest transition in this tab until cleared or replaced', () => {
+  const storage = memoryStorage()
+  const write = storage.setItem
+  rememberTransition(storage, 'old')
+  storage.setItem = () => { throw new Error('storage unavailable') }
+  rememberTransition(storage, ' next ')
+  assert.equal(readTransitionId(storage), 'next')
+  assert.equal(readTransitionId(memoryStorage()), null)
+  forgetTransition(storage)
+  assert.equal(readTransitionId(storage), null)
+
+  rememberTransition(storage, 'retry')
+  assert.equal(readTransitionId(storage), 'retry')
+  storage.setItem = write
+  rememberTransition(storage, 'saved')
+  assert.equal(readTransitionId(storage), 'saved')
+  assert.equal(storage.getItem(transitionStorageKey), 'saved')
 })

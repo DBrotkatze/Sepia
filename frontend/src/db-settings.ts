@@ -371,7 +371,13 @@ export function transitionStillRunning(tracker: TransitionTracker, now: number):
 export const transitionStorageKey = 'sepia.database-transition.v1'
 export const transitionEventName = 'sepia-db-transition'
 
+// A failed write can leave an older id readable. Prefer this tab's pending
+// switch until persistence succeeds or tracking ends.
+const pendingTransitions = new WeakMap<Partial<Storage>, string>()
+
 export function readTransitionId(storage: Pick<Storage, 'getItem'>): string | null {
+  const pending = pendingTransitions.get(storage)
+  if (pending) return pending
   try {
     const id = storage.getItem(transitionStorageKey)
     return id ? id.trim() || null : null
@@ -385,12 +391,14 @@ export function rememberTransition(storage: Pick<Storage, 'setItem'>, id: string
   if (!trimmed) return
   try {
     storage.setItem(transitionStorageKey, trimmed)
+    pendingTransitions.delete(storage)
   } catch {
-    // Storage can be unavailable; observation still works for this tab.
+    pendingTransitions.set(storage, trimmed)
   }
 }
 
 export function forgetTransition(storage: Pick<Storage, 'removeItem'>): void {
+  pendingTransitions.delete(storage)
   try {
     storage.removeItem(transitionStorageKey)
   } catch {}
