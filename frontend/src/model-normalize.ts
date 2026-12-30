@@ -292,6 +292,11 @@ export function validateNormalizeRules(rules: NormalizeRulesInput): RuleError | 
       mappingsByKey.set(key, canonical)
     }
   }
+  for (let index = 0; index < mappings.length; index++) {
+    const canonical = mappings[index].canonical.trim().toLowerCase()
+    const explicitResult = explicitCanonical(canonical, compiled)
+    if (explicitResult !== null && explicitResult !== canonical) return { key: 'normalizeErrMappingUnstable', params: { index: index + 1, value: canonical } }
+  }
   return null
 }
 
