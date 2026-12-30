@@ -137,7 +137,7 @@ test('subscription mapper round-trips the masked wire shape and never pre-fills 
 test('subscription refresh jobs follow the wire shape and name the running phase', () => {
   const subscription = { id: 4, pool_id: 1, url_masked: 'https://example.com/…', format: 'auto', refresh_seconds: 3600, enabled: true, last_refreshed_at: '2026-12-30T00:00:00Z', last_error: '', last_imported: 2, last_skipped: 1 }
   const job = mapProxySubscriptionRefresh({ subscription_id: 4, pool_id: 1, started_at: '2026-12-30T00:00:00Z', phase: 'downloading', bytes_done: 300, bytes_total: 900, result: null, error: null })
-  assert.deepEqual(job, { subscriptionId: 4, poolId: 1, phase: 'downloading', bytesDone: 300, bytesTotal: 900, result: null, error: '' })
+  assert.deepEqual(job, { subscriptionId: 4, poolId: 1, startedAt: '2026-12-30T00:00:00Z', phase: 'downloading', bytesDone: 300, bytesTotal: 900, result: null, error: '' })
   assert.equal(proxySubscriptionRefreshRunning(job), true)
   // A known feed size gives the percentage; an unknown one shows no number.
   assert.deepEqual(proxySubscriptionRefreshProgress(job), { key: 'proxySubscriptionDownloadingPercent', percent: 33 })
@@ -159,7 +159,7 @@ test('subscription refresh jobs follow the wire shape and name the running phase
 
   // A gateway older than the job answers with the refreshed subscription
   // itself: that is the old synchronous success, already ended.
-  assert.deepEqual(mapProxySubscriptionRefreshAnswer(subscription), { subscriptionId: 4, poolId: 1, phase: 'done', bytesDone: 0, bytesTotal: 0, result: subscription, error: '' })
+  assert.deepEqual(mapProxySubscriptionRefreshAnswer(subscription), { subscriptionId: 4, poolId: 1, startedAt: null, phase: 'done', bytesDone: 0, bytesTotal: 0, result: subscription, error: '' })
 })
 test('import body validation only requires non-empty pasted links', () => {
   assert.equal(validateProxyImportBody('   ').key, 'proxyImportBodyRequired')

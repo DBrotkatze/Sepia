@@ -174,6 +174,7 @@ export function mapProxySubscription(subscription: ApiProxySubscription): ProxyS
 export type ProxySubscriptionRefresh = {
   subscriptionId: number
   poolId: number
+  startedAt: string | null
   phase: ApiProxyRefreshJob['phase']
   bytesDone: number
   bytesTotal: number
@@ -182,14 +183,14 @@ export type ProxySubscriptionRefresh = {
 }
 
 export function mapProxySubscriptionRefresh(raw: ApiProxyRefreshJob): ProxySubscriptionRefresh {
-  return { subscriptionId: raw.subscription_id, poolId: raw.pool_id, phase: raw.phase, bytesDone: raw.bytes_done, bytesTotal: raw.bytes_total, result: raw.result ?? null, error: raw.error ?? '' }
+  return { subscriptionId: raw.subscription_id, poolId: raw.pool_id, startedAt: raw.started_at, phase: raw.phase, bytesDone: raw.bytes_done, bytesTotal: raw.bytes_total, result: raw.result ?? null, error: raw.error ?? '' }
 }
 
 // A gateway older than the refresh job answers the refresh request with the
 // refreshed subscription itself; it is reported as a job that already ended.
 export function mapProxySubscriptionRefreshAnswer(raw: ApiProxyRefreshJob | ApiProxySubscription): ProxySubscriptionRefresh {
   if ('phase' in raw) return mapProxySubscriptionRefresh(raw)
-  return { subscriptionId: raw.id, poolId: raw.pool_id, phase: 'done', bytesDone: 0, bytesTotal: 0, result: raw, error: '' }
+  return { subscriptionId: raw.id, poolId: raw.pool_id, startedAt: null, phase: 'done', bytesDone: 0, bytesTotal: 0, result: raw, error: '' }
 }
 
 // A refresh is still running until its nodes were merged, a failure was recorded, or it was cancelled.
