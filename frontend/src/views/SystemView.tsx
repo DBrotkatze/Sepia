@@ -34,6 +34,7 @@ export function SystemView() {
   const [updateJob, setUpdateJob] = useState<UpdateStatus | null>(null)
   const [updateFailure, setUpdateFailure] = useState<FollowOutcome | null>(null)
   const following = useRef(false)
+  const observation = useRef<AbortSignal | null>(null)
 
   const checkUpdate = useCallback(async () => {
     setUpdatePhase('checking')
@@ -49,16 +50,17 @@ export function SystemView() {
 
   // One read of the gateway: its update snapshot and the version it serves.
   // Either request fails while the gateway restarts, which is expected.
-  const readUpdate = useCallback(async () => {
+  const readUpdate = useCallback(async (signal: AbortSignal) => {
     let status: UpdateStatus | null = null
     let running = ''
     try {
-      status = parseUpdateStatus(await api('/api/v1/update/status'))
+      status = parseUpdateStatus(await api('/api/v1/update/status', { signal }))
     } catch {
       // Unreachable, or a gateway that does not report update jobs.
     }
+    if (signal.aborted) return { status, version: running }
     try {
-      running = (await api<{ version: string }>('/api/v1/version')).version
+      running = (await api<{ version: string }>('/api/v1/version', { signal })).version
     } catch {
       // Unreachable.
     }
@@ -69,16 +71,18 @@ export function SystemView() {
   // answers or the update stops. Only one follow runs at a time: the System
   // page can be re-entered while an update is still in flight.
   const followRunningUpdate = useCallback(
-    async (previous: string, initialStatus?: UpdateStatus | null) => {
-      if (following.current) return
+    async (previous: string, signal: AbortSignal, initialStatus?: UpdateStatus | null) => {
+      if (signal.aborted || following.current) return
       following.current = true
-      const outcome = await followUpdate(previous, readUpdate, {
+      const outcome = await followUpdate(previous, () => readUpdate(signal), {
+        signal,
         initialStatus,
         onStatus: (status) => {
           setUpdateJob(status)
           if (status.phase === 'restarting') setUpdatePhase('restarting')
         },
       })
+      if (signal.aborted) return
       following.current = false
       if (outcome.kind === 'restarted') {
         window.location.reload()
@@ -94,22 +98,32 @@ export function SystemView() {
   )
 
   useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    observation.current = signal
     void (async () => {
       await checkUpdate()
+      if (signal.aborted) return
       // An update started before this page loaded (a reload, another tab)
       // keeps running in the gateway; follow it instead of showing an idle
       // console.
-      const { status } = await readUpdate()
+      const { status } = await readUpdate(signal)
+      if (signal.aborted) return
       const phase = status ? resumedUpdatePhase(status) : 'idle'
       if (phase === 'idle') return
       setUpdateJob(status)
       setUpdatePhase(phase)
-      void followRunningUpdate(version, status)
+      void followRunningUpdate(version, signal, status)
     })()
+    return () => {
+      controller.abort()
+      following.current = false
+    }
   }, [checkUpdate, readUpdate, followRunningUpdate])
 
   const applyUpdate = async () => {
-    if (!updateCheck?.update_available || !updateCheck.platform_supported) return
+    const signal = observation.current
+    if (!signal || !updateCheck?.update_available || !updateCheck.platform_supported) return
     setUpdatePhase('applying')
     setUpdateError('')
     setUpdateFailure(null)
@@ -131,7 +145,7 @@ export function SystemView() {
       setUpdateError(cause instanceof Error ? cause.message : String(cause))
       return
     }
-    await followRunningUpdate(version)
+    await followRunningUpdate(version, signal)
   }
 
   const updateProgress = updateJob && updateActive(updateJob) ? updatePercent(updateJob) : null

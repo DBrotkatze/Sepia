@@ -91,7 +91,7 @@ export function restartFinished(previousVersion: string, observedVersion: string
 }
 
 export type FollowOutcome =
-  { kind: 'restarted' } | { kind: 'failed'; error: string } | { kind: 'timeout' }
+  { kind: 'restarted' } | { kind: 'failed'; error: string } | { kind: 'timeout' } | { kind: 'cancelled' }
 
 // Follows the update the gateway runs in the background until the new version
 // answers, the job fails, or the restart exceeds `restartTimeoutMs`. A failed
@@ -103,6 +103,7 @@ export async function followUpdate(
   previousVersion: string,
   read: () => Promise<{ status: UpdateStatus | null; version: string }>,
   options: {
+    signal?: AbortSignal
     initialStatus?: UpdateStatus | null
     intervalMs?: number
     restartTimeoutMs?: number
@@ -119,7 +120,9 @@ export async function followUpdate(
   let deadline = sawRestart ? now() + restartTimeoutMs : null
   for (;;) {
     await sleep(intervalMs)
+    if (options.signal?.aborted) return { kind: 'cancelled' }
     const { status, version } = await read()
+    if (options.signal?.aborted) return { kind: 'cancelled' }
     if (status) options.onStatus?.(status)
     if (status?.phase === 'failed') return { kind: 'failed', error: status.error ?? '' }
     if (restartFinished(previousVersion, version)) return { kind: 'restarted' }
