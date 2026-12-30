@@ -160,6 +160,14 @@ impl ProxyRefreshJobs {
             .insert(job.subscription_id, job.clone());
         job
     }
+
+    /// Forgets the subscription's job once the subscription is deleted. A
+    /// job still running ends on its own and merges nothing; it only stops
+    /// being listed, so a later subscription that reuses the id never shows
+    /// the deleted one's outcome.
+    pub fn remove(&self, subscription_id: i64) {
+        self.0.lock().unwrap().remove(&subscription_id);
+    }
 }
 
 /// Starts (or joins) the manual refresh of the subscription and returns at
@@ -271,5 +279,14 @@ mod tests {
             Some("subscription fetch failed: connection failed")
         );
         assert!(jobs.get(7).unwrap().snapshot().result.is_none());
+
+        // A deleted subscription takes its job with it, finished or running.
+        jobs.remove(7);
+        jobs.remove(8);
+        assert!(jobs.get(7).is_none() && jobs.running(7).is_none());
+        let running = jobs.insert(fresh_job());
+        jobs.remove(7);
+        assert!(jobs.get(7).is_none());
+        assert!(running.is_running());
     }
 }

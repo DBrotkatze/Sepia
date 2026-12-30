@@ -1,4 +1,4 @@
-use crate::store::{AdminSession, UserRole};
+use crate::store::{AdminSession, ProviderListDetails, UserRole};
 use crate::updates::ProviderUpdate;
 use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
@@ -940,7 +940,7 @@ async fn backup_status(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::status_backups(&state.data_directory,&state.backup_jobs)})).into_response()
+    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::status_backups(&state.data_directory,&state.backup_jobs),"creations":state.backup_jobs.creations().iter().map(|job| job.snapshot()).collect::<Vec<_>>()})).into_response()
 }
 async fn backup_remote_create(
     State(state): State<AppState>,
@@ -1070,8 +1070,14 @@ async fn backup_create(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::create_backup(&state, input.include_bodies).await {
-        Ok(record) => Json(record).into_response(),
+    // The archive is written off the request: the answer is the job the
+    // console follows through the status listing.
+    match crate::backup::start_create(&state, input.include_bodies) {
+        Ok(job) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"create": job.snapshot()})),
+        )
+            .into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
@@ -1569,28 +1575,33 @@ async fn providers(
         Ok(providers) => providers,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let mut output = Vec::new();
+    // The keys, mode, addresses, sync state and monitor of every provider
+    // come from one read per table instead of five reads per provider.
+    let details = match state.store.provider_list_details().await {
+        Ok(details) => details,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    let ProviderListDetails {
+        mut keys,
+        modes,
+        mut endpoints,
+        mut sync_states,
+        mut monitors,
+    } = details;
+    let mut output = Vec::with_capacity(providers.len());
     for provider in providers {
-        let keys = match state.store.provider_keys(provider.id).await {
-            Ok(keys) => keys,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        // A provider deleted between the two reads is no longer listed.
+        let Some(mode) = modes.get(&provider.id) else {
+            continue;
         };
-        let mode = match state.store.provider_mode(provider.id).await {
-            Ok(mode) => mode,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let endpoints = match state.store.provider_endpoints(provider.id).await {
-            Ok(endpoints) => endpoints,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let sync = match state.store.provider_model_sync_state(provider.id).await {
-            Ok(sync) => sync,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let monitor = match state.store.provider_monitor(provider.id).await {
-            Ok(monitor) => monitor,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
+        let keys = keys.remove(&provider.id).unwrap_or_default();
+        let endpoints = endpoints.remove(&provider.id).unwrap_or_default();
+        let sync = sync_states
+            .remove(&provider.id)
+            .unwrap_or((false, None, String::new()));
+        let monitor = monitors
+            .remove(&provider.id)
+            .unwrap_or_else(|| crate::store::Store::default_provider_monitor(provider.id));
         let headers = if session.role == UserRole::Admin {
             provider.rewrite.headers.clone()
         } else {
@@ -1949,6 +1960,7 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
 pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, String> {
     let providers = state.store.providers().await?;
     let routes = state.store.routes().await?;
+    let mut keys = state.store.provider_keys_map().await?;
     // Display reads every price row (input-only embedding fills included);
     // billing and cost-optimized ordering keep the dual-price gate.
     let prices = state.store.channel_price_rows().await?;
@@ -1961,7 +1973,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
     let (source, fetched_at) = state.store.catalog_meta().await?;
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
-        let keys = state.store.provider_keys(provider.id).await?;
+        let keys = keys.remove(&provider.id).unwrap_or_default();
         for model in &provider.models {
             let price = prices.iter().find(|(provider_id, priced, _, _, _, _)| {
                 *provider_id == provider.id && priced == model
@@ -3982,6 +3994,7 @@ async fn provider_enabled(
             }
             StatusCode::OK.into_response()
         }
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4001,6 +4014,7 @@ async fn route_enabled(
             }
             StatusCode::OK.into_response()
         }
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4037,6 +4051,7 @@ async fn client_key_enabled(
         .unwrap_or(false);
     match state.store.set_client_key_enabled(id, enabled).await {
         Ok(()) => StatusCode::OK.into_response(),
+        Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4779,8 +4794,19 @@ async fn update_proxy_pool(
     }
 }
 async fn delete_proxy_pool(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    // The pool takes its subscriptions with it; their refresh jobs go too.
+    let subscriptions = state
+        .store
+        .proxy_subscriptions(id)
+        .await
+        .unwrap_or_default();
     match state.store.delete_proxy_pool(id).await {
-        Ok(()) => Json(json!({"id":id})).into_response(),
+        Ok(()) => {
+            for subscription in subscriptions {
+                state.proxy_refresh_jobs.remove(subscription.id);
+            }
+            Json(json!({"id":id})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4953,7 +4979,12 @@ async fn delete_proxy_subscription(
         .delete_proxy_subscription(id, subscription_id)
         .await
     {
-        Ok(()) => Json(json!({"id":subscription_id})).into_response(),
+        Ok(()) => {
+            // The subscription is gone, so its refresh job must not stay
+            // readable behind it.
+            state.proxy_refresh_jobs.remove(subscription_id);
+            Json(json!({"id":subscription_id})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }

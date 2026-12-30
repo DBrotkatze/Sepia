@@ -340,16 +340,7 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     assert_eq!(created.status(), 204);
 
     // Creating a backup before recovery is impossible, so this one succeeds.
-    let created: Value = client
-        .post(format!("{base}/api/v1/backups"))
-        .header("cookie", &admin)
-        .json(&json!({"include_bodies": true}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let created = start_backup(&client, &base, &admin, true).await;
     let id = created["id"].as_str().unwrap().to_string();
     assert!(sepia_gateway::backup::validate_id(&id).is_ok());
     assert_eq!(created["verified"], true);
@@ -521,16 +512,7 @@ async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
 
     let mut sizes = Vec::new();
     for include_bodies in [true, false] {
-        let record: Value = client
-            .post(format!("{base}/api/v1/backups"))
-            .header("cookie", &admin)
-            .json(&json!({"include_bodies": include_bodies}))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let record = start_backup(&client, &base, &admin, include_bodies).await;
         let id = record["id"].as_str().unwrap();
         let decrypted = directory.path().join(format!("{id}.decrypted.db"));
         decrypt_archive(
@@ -597,21 +579,141 @@ async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
     lean.close().await;
 }
 
-/// Creates one backup and returns its record once its remote copies have
-/// finished: the create request answers as soon as the archive exists, so
-/// the listed record is what carries the outcome of the uploads.
-async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
-    let created: Value = client
+/// The create request starts the backup and answers with its job instead of
+/// waiting for the archive; the status listing carries that same job, found
+/// by the start the request answered with.
+#[tokio::test]
+async fn creating_a_backup_answers_with_the_job_the_listing_carries() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let created = client
+        .post(format!("{base}/api/v1/backups/recovery"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 204);
+
+    let response = client
         .post(format!("{base}/api/v1/backups"))
-        .header("cookie", admin)
+        .header("cookie", &admin)
         .json(&json!({"include_bodies": false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        202,
+        "the request starts the backup and answers with its job"
+    );
+    let started: Value = response.json().await.unwrap();
+    let started_at = started["create"]["started_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!started_at.is_empty(), "{started}");
+    let status: Value = client
+        .get(format!("{base}/api/v1/backups"))
+        .header("cookie", &admin)
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let id = created["id"].as_str().unwrap().to_string();
+    assert!(
+        status["creations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["started_at"] == json!(started_at)),
+        "the listing carries the job the request answered with: {}",
+        status["creations"]
+    );
+}
+
+/// Starts one backup and follows its creation job to the end (at most 10 s):
+/// the create request answers at once with the job and the archive is written
+/// in the background. Returns the record as the listing carries it once the
+/// job ended, whose remote copies may still be running.
+async fn start_backup(
+    client: &reqwest::Client,
+    base: &str,
+    admin: &str,
+    include_bodies: bool,
+) -> Value {
+    let response = client
+        .post(format!("{base}/api/v1/backups"))
+        .header("cookie", admin)
+        .json(&json!({"include_bodies": include_bodies}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let started: Value = response.json().await.unwrap();
+    assert_eq!(
+        status, 202,
+        "the create request answers with its job: {started}"
+    );
+    let started_at = started["create"]["started_at"]
+        .as_str()
+        .expect("the job carries its start")
+        .to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let status: Value = client
+            .get(format!("{base}/api/v1/backups"))
+            .header("cookie", admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let creating = status["creations"]
+            .as_array()
+            .and_then(|jobs| {
+                jobs.iter()
+                    .find(|job| job["started_at"] == json!(started_at))
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        if creating["started_at"] == json!(started_at)
+            && matches!(creating["phase"].as_str(), Some("done") | Some("failed"))
+        {
+            assert_eq!(
+                creating["phase"],
+                json!("done"),
+                "the backup was not created: {creating}"
+            );
+            let id = creating["record_id"].as_str().unwrap();
+            return status["backups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["id"] == id)
+                .cloned()
+                .expect("the listing carries the created record");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the backup was not created in time: {creating}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Creates one backup and returns its record once its remote copies have
+/// finished: the remote state of the listed record is what carries the
+/// outcome of the uploads.
+async fn create_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
+    let id = start_backup(client, base, admin, false).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let status: Value = client

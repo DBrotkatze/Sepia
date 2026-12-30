@@ -167,24 +167,32 @@ pub struct SyncJobSnapshot {
 }
 
 impl SyncJob {
-    fn new(provider_id: i64, key_indexes: impl Iterator<Item = usize>) -> Arc<Self> {
+    /// The job of one provider's sync, registered before the provider is
+    /// read; [`Self::plan`] names its keys once they are known.
+    fn new(provider_id: i64) -> Arc<Self> {
         Arc::new(Self {
             provider_id,
             started_at: chrono::Utc::now().to_rfc3339(),
             progress: Mutex::new(JobProgress {
                 phase: "running",
-                keys: key_indexes
-                    .map(|key_index| KeyProgress {
-                        key_index,
-                        state: "pending",
-                        models: 0,
-                        error: None,
-                    })
-                    .collect(),
+                keys: Vec::new(),
             }),
             cancel: watch::channel(false).0,
             finished: watch::channel(None).0,
         })
+    }
+
+    /// Records the keys the job will probe, each not probed yet.
+    fn plan(&self, key_indexes: impl IntoIterator<Item = usize>) {
+        self.progress.lock().unwrap().keys = key_indexes
+            .into_iter()
+            .map(|key_index| KeyProgress {
+                key_index,
+                state: "pending",
+                models: 0,
+                error: None,
+            })
+            .collect();
     }
 
     pub fn snapshot(&self) -> SyncJobSnapshot {
@@ -302,7 +310,10 @@ pub async fn sync_provider(
 /// Starts (or joins) the model sync job of one provider and returns at once:
 /// the keys are probed in the background, a few at a time, and the catalog is
 /// applied once every key has answered. A job already running for the
-/// provider is returned instead of a second one.
+/// provider is returned instead of a second one. The job is registered
+/// before the provider is first read, so of two starters that both find no
+/// running job (the hourly sweep under a manual sync) the later one joins
+/// the earlier one's job rather than probing the same keys beside it.
 pub async fn start_sync(
     state: &crate::server::AppState,
     provider_id: i64,
@@ -310,6 +321,36 @@ pub async fn start_sync(
     if let Some(job) = state.model_sync_jobs.running(provider_id) {
         return Ok(job);
     }
+    let job = state.model_sync_jobs.insert(SyncJob::new(provider_id));
+    let plan = match plan_job(state, &job, provider_id).await {
+        Ok(plan) => plan,
+        Err(message) => {
+            // Whoever joined this job while it was being planned reads why
+            // nothing was probed, as the starter does.
+            job.end("done", Err(message.clone()));
+            return Err(message);
+        }
+    };
+    let ProviderDiscoveryPlan {
+        provider,
+        expected_config,
+        probes,
+    } = plan;
+    let task_state = state.clone();
+    let task_job = job.clone();
+    tokio::spawn(async move {
+        run_job(&task_state, task_job, provider, probes, expected_config).await;
+    });
+    Ok(job)
+}
+
+/// Reads what the job of `provider_id` probes with, naming the job's keys
+/// once they are known.
+async fn plan_job(
+    state: &crate::server::AppState,
+    job: &Arc<SyncJob>,
+    provider_id: i64,
+) -> Result<ProviderDiscoveryPlan, String> {
     state.store.begin_provider_model_sync(provider_id).await?;
     let plan = match discovery_plan(state, provider_id).await {
         Ok(plan) => plan,
@@ -321,21 +362,8 @@ pub async fn start_sync(
             return Err(message);
         }
     };
-    let ProviderDiscoveryPlan {
-        provider,
-        expected_config,
-        probes,
-    } = plan;
-    let job = state.model_sync_jobs.insert(SyncJob::new(
-        provider_id,
-        probes.iter().map(|probe| probe.key_index),
-    ));
-    let task_state = state.clone();
-    let task_job = job.clone();
-    tokio::spawn(async move {
-        run_job(&task_state, task_job, provider, probes, expected_config).await;
-    });
-    Ok(job)
+    job.plan(plan.probes.iter().map(|probe| probe.key_index));
+    Ok(plan)
 }
 
 /// What one sync needs before it can probe: the provider as it is right now,
@@ -624,7 +652,10 @@ mod tests {
 
     #[test]
     fn a_job_reports_each_key_and_its_outcome() {
-        let job = super::SyncJob::new(7, [1, 2, 3].into_iter());
+        // Registered before its keys are known, as a start registers it.
+        let job = super::SyncJob::new(7);
+        assert!(job.snapshot().keys.is_empty());
+        job.plan([1, 2, 3]);
         let snapshot = job.snapshot();
         assert_eq!(snapshot.phase, "running");
         assert_eq!(
@@ -662,7 +693,8 @@ mod tests {
         assert!(!job.is_running());
 
         // A finished job reports its applied result and ends the same phase.
-        let done = super::SyncJob::new(8, [1].into_iter());
+        let done = super::SyncJob::new(8);
+        done.plan([1]);
         done.end(
             "done",
             Ok(super::ModelSyncResult {

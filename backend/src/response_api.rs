@@ -685,8 +685,9 @@ async fn authenticate(
         )
     })?;
     let ip = crate::client_ip::client_ip(headers, peer, state.trusted_proxy);
+    // Answered like an unknown key: the response must not say the key exists.
     if !crate::Store::ip_allowed(&policy, ip) {
-        return Err((StatusCode::FORBIDDEN, "client IP is not allowed"));
+        return Err((StatusCode::UNAUTHORIZED, "invalid API key"));
     }
     Ok(client)
 }

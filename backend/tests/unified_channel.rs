@@ -1012,6 +1012,105 @@ async fn rejected_provider_save_rolls_back_addresses_keys_and_metadata() {
     );
 }
 
+/// Replacing several keys of one address in one save checks each new secret
+/// against the keys as this save leaves them: a bulk whose secrets collide
+/// is refused whole, and distinct secrets land on every key.
+#[tokio::test]
+async fn bulk_key_replacements_are_checked_as_one_save() {
+    let (first, _) = failing_upstream().await;
+    let (second, _) = healthy_upstream().await;
+    let (store, _, _directory) = unified_store("bulk-replacement.db", first, second).await;
+    let keys = KeyStore::testing();
+    let provider = store.providers().await.unwrap()[0].clone();
+    // The first address keeps two keys; the second key is on the other one.
+    let own = store.provider_endpoints(provider.id).await.unwrap()[0].id;
+    store
+        .add_provider_key(provider.id, "first-extra", None, Some(own), &keys)
+        .await
+        .unwrap();
+    let endpoints = store.provider_endpoints(provider.id).await.unwrap();
+    let key_ids: Vec<i64> = store
+        .provider_keys(provider.id)
+        .await
+        .unwrap()
+        .iter()
+        .map(|key| key.id)
+        .collect();
+    let (first_key, other_key, extra_key) = (key_ids[0], key_ids[1], key_ids[2]);
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    client
+        .post(format!("http://{address}/api/v1/auth/bootstrap"))
+        .json(&json!({"username":"root","password":"bulk-test-password","token":"test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let login = client
+        .post(format!("http://{address}/api/v1/auth/login"))
+        .json(&json!({"username":"root","password":"bulk-test-password"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let cookie = login.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let url = format!("http://{address}/api/v1/providers/{}", provider.id);
+    let save = |replacements: &[(i64, &str)]| {
+        let body = json!({
+            "name":provider.name,"protocol":"openai","endpoint":provider.endpoint,
+            "models":provider.models,"mode":"unified","secret":"",
+            "endpoints":endpoints.iter().map(|entry| json!({"id":entry.id,"endpoint":entry.endpoint})).collect::<Vec<_>>(),
+            "key_replacements":replacements.iter().map(|(key_id, secret)| json!({"key_id":key_id,"secret":secret})).collect::<Vec<_>>()
+        });
+        let (client, url, cookie) = (client.clone(), url.clone(), cookie.clone());
+        async move {
+            client
+                .put(&url)
+                .header("cookie", &cookie)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    let secret = |key_id: i64| {
+        let store = store.clone();
+        let keys = keys.clone();
+        async move {
+            store
+                .upstream_key_by_id(provider.id, key_id, &keys)
+                .await
+                .unwrap()
+        }
+    };
+    // Distinct secrets for both keys of the address land in one save.
+    let saved = save(&[(first_key, "rotated-a"), (extra_key, "rotated-b")]).await;
+    assert_eq!(saved, 200);
+    assert_eq!(secret(first_key).await, "rotated-a");
+    assert_eq!(secret(extra_key).await, "rotated-b");
+    assert_eq!(secret(other_key).await, "second-secret");
+    assert_eq!(store.provider_keys(provider.id).await.unwrap().len(), 3);
+    // A later replacement that repeats an earlier one's new secret is a
+    // duplicate, and nothing of that save is kept.
+    let collided = save(&[(first_key, "shared"), (extra_key, "shared")]).await;
+    assert_eq!(collided, 400);
+    assert_eq!(secret(first_key).await, "rotated-a");
+    assert_eq!(secret(extra_key).await, "rotated-b");
+    // The secret of a key the save leaves alone counts as well.
+    let repeated = save(&[(first_key, "rotated-b")]).await;
+    assert_eq!(repeated, 400);
+    assert_eq!(secret(first_key).await, "rotated-a");
+}
+
 #[tokio::test]
 async fn explicit_endpoint_identity_preserves_credentials_across_edits() {
     let (first, _) = failing_upstream().await;

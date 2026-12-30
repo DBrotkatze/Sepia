@@ -1198,16 +1198,24 @@ async fn acquire_lock_raw(
     let task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if !matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    sqlx::query("SELECT 1").execute(&mut connection),
-                )
-                .await,
-                Ok(Ok(_))
-            ) {
+            let probe = tokio::time::timeout(
+                Duration::from_secs(5),
+                sqlx::query("SELECT 1").execute(&mut connection),
+            )
+            .await;
+            // The probe's own reason goes with the loss: a server that is
+            // restarting, out of disk space or out of connection slots reads
+            // differently from a network that merely timed out.
+            let lost = match probe {
+                Ok(Ok(_)) => None,
+                Err(_) => Some("database connection timed out".to_string()),
+                Ok(Err(error)) => Some(sanitize_error(&error.to_string())),
+            };
+            if let Some(reason) = lost {
                 if stop_serving_gateway {
-                    eprintln!("database instance lock connection lost; stopping gateway");
+                    eprintln!(
+                        "database instance lock connection lost ({reason}); stopping gateway"
+                    );
                     std::process::exit(1);
                 }
                 let _ = lost_tx.send(true);
@@ -1674,7 +1682,11 @@ pub fn sanitize_message(message: &str) -> String {
     }
 }
 
-fn sanitize_error(error: &str) -> String {
+/// A driver error named by what went wrong, in one of the fixed phrases a
+/// log or the status API may show: the error itself can carry the account,
+/// the host or the password. An error of a kind not listed here stays the
+/// generic failure.
+pub fn sanitize_error(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
         "database connection timed out".into()
@@ -1699,6 +1711,30 @@ fn sanitize_error(error: &str) -> String {
         || lower.contains("failed to lookup")
     {
         "target database is unreachable".into()
+    } else if lower.contains("in recovery mode")
+        || lower.contains("not yet accepting connections")
+        || lower.contains("in startup process")
+    {
+        "target database is restarting and not accepting connections yet".into()
+    } else if lower.contains("no space left on device")
+        || lower.contains("disk full")
+        || lower.contains("out of disk space")
+        || lower.contains("database or disk is full")
+    {
+        "target database host has no free disk space".into()
+    } else if lower.contains("too many clients")
+        || lower.contains("too many connections")
+        || lower.contains("connection slots are reserved")
+    {
+        "target database has no free connection slots".into()
+    } else if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("closed the connection")
+        || lower.contains("unexpected end of file")
+        || lower.contains("unexpected eof")
+        || lower.contains("terminating connection")
+    {
+        "database server closed the connection".into()
     } else if lower.contains("already exists") || lower.contains("duplicate") {
         "target database schema is not empty".into()
     } else {

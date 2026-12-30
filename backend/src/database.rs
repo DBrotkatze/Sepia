@@ -106,12 +106,11 @@ impl DatabasePool {
         Ok(Some(InstanceLock(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if sqlx::query("SELECT 1")
-                    .execute(&mut *connection)
-                    .await
-                    .is_err()
-                {
-                    eprintln!("database instance lock connection lost; stopping gateway");
+                if let Err(error) = sqlx::query("SELECT 1").execute(&mut *connection).await {
+                    eprintln!(
+                        "database instance lock connection lost ({}); stopping gateway",
+                        crate::db_settings::sanitize_error(&error.to_string())
+                    );
                     std::process::exit(1);
                 }
             }

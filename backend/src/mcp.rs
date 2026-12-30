@@ -86,19 +86,22 @@ async fn authorize(
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "key store unavailable"),
     };
-    if !client.mcp_enabled {
-        return error(StatusCode::FORBIDDEN, "this API key has no MCP access");
-    }
+    // The address is judged before anything the key itself may lack, such as
+    // MCP access: answered like an unknown key, the response must not say
+    // the key exists.
     let ip = crate::client_ip::client_ip(request.headers(), peer.ip(), state.trusted_proxy);
     match state.store.client_policy(client.id).await {
         Ok(policy) if crate::Store::ip_allowed(&policy, ip) => {}
-        Ok(_) => return error(StatusCode::FORBIDDEN, "client IP is not allowed"),
+        Ok(_) => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
         Err(_) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "client policy unavailable",
             );
         }
+    }
+    if !client.mcp_enabled {
+        return error(StatusCode::FORBIDDEN, "this API key has no MCP access");
     }
     request
         .extensions_mut()
@@ -572,6 +575,30 @@ fn route_json(route: &crate::Route) -> Value {
     })
 }
 
+/// Every candidate names a provider that serves its model, as the console's
+/// route editor offers. Checked before any write, so a pair that cannot
+/// serve is refused without storing a route (or changing one) that only
+/// fails once the candidate is used.
+async fn check_route_candidates(
+    state: &AppState,
+    candidates: &[(i64, String)],
+) -> Result<(), String> {
+    let providers = state.store.providers().await?;
+    for (provider_id, model) in candidates {
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id == *provider_id)
+            .ok_or_else(|| format!("provider {provider_id} not found"))?;
+        if !provider.models.iter().any(|stored| stored == model) {
+            return Err(format!(
+                "provider {} does not serve model {model}",
+                provider.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
     crate::ProviderProtocol::parse(value)
 }
@@ -966,12 +993,19 @@ fn definitions() -> Vec<McpTool> {
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let providers = state.store.providers().await?;
+                // One read per table for every provider, not three per provider.
+                let modes = state.store.provider_modes().await?;
+                let mut keys = state.store.provider_keys_map().await?;
+                let mut endpoints = state.store.provider_endpoints_map().await?;
                 let mut rows = Vec::new();
                 for provider in &providers {
-                    let mode = state.store.provider_mode(provider.id).await?;
-                    let keys = state.store.provider_keys(provider.id).await?;
-                    let endpoints = state.store.provider_endpoints(provider.id).await?;
-                    let mut row = provider_json(provider, &mode);
+                    // A provider deleted between the reads is left out.
+                    let Some(mode) = modes.get(&provider.id) else {
+                        continue;
+                    };
+                    let keys = keys.remove(&provider.id).unwrap_or_default();
+                    let endpoints = endpoints.remove(&provider.id).unwrap_or_default();
+                    let mut row = provider_json(provider, mode);
                     row["proxy_pool_id"] = json!(provider.proxy_pool_id);
                     row["headers"] =
                         json!(crate::rewrite::redacted_headers(&provider.rewrite.headers));
@@ -1549,6 +1583,7 @@ fn definitions() -> Vec<McpTool> {
                     .optional_candidates("candidates")?
                     .filter(|candidates| !candidates.is_empty())
                     .ok_or("at least one candidate required")?;
+                check_route_candidates(&state, &candidates).await?;
                 let strategy = args
                     .optional_non_empty_str("strategy")?
                     .unwrap_or(crate::strategy::DEFAULT_STRATEGY);
@@ -1646,9 +1681,14 @@ fn definitions() -> Vec<McpTool> {
                     .await?
                     .ok_or("route not found")?;
                 let rewrite = rewrite_patch(&args, &existing.rewrite)?;
-                let candidates = args
-                    .optional_candidates("candidates")?
-                    .unwrap_or_else(|| existing.candidates.clone());
+                // Only a candidate list the caller passes is checked: an edit
+                // that keeps the stored one does not fail on a pair the
+                // provider has stopped serving since.
+                let candidates = args.optional_candidates("candidates")?;
+                if let Some(candidates) = &candidates {
+                    check_route_candidates(&state, candidates).await?;
+                }
+                let candidates = candidates.unwrap_or_else(|| existing.candidates.clone());
                 let weights = args.optional_i64s("weights")?;
                 if let Some(weights) = weights.as_deref()
                     && weights.len() != candidates.len()

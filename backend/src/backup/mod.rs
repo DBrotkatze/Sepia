@@ -162,7 +162,13 @@ pub struct BackupJobs(Arc<Mutex<JobRegistry>>);
 struct JobRegistry {
     uploads: Vec<BackupJob>,
     checks: Vec<Arc<CheckJob>>,
+    /// The manual backups this process ran, oldest first: the one running,
+    /// if any, and the newest few that ended.
+    creations: Vec<Arc<CreateJob>>,
 }
+
+/// How many ended manual backups stay listed; a running one always does.
+const KEPT_CREATIONS: usize = 8;
 
 struct BackupJob {
     record: String,
@@ -307,6 +313,98 @@ impl BackupJobs {
         jobs.checks.retain(|known| known.record != job.record);
         jobs.checks.push(job.clone());
         job
+    }
+
+    /// The manual backups this process ran, oldest first.
+    pub fn creations(&self) -> Vec<Arc<CreateJob>> {
+        self.0.lock().unwrap().creations.clone()
+    }
+
+    /// Tracks `job` as the newest manual backup this process started and
+    /// forgets the oldest one beyond [`KEPT_CREATIONS`].
+    fn track_create(&self, job: Arc<CreateJob>) -> Arc<CreateJob> {
+        let mut jobs = self.0.lock().unwrap();
+        jobs.creations.push(job.clone());
+        if jobs.creations.len() > KEPT_CREATIONS {
+            jobs.creations.remove(0);
+        }
+        job
+    }
+}
+
+/// A manual backup this process is running or last ran. Its local stage —
+/// recovery read, database snapshot, encrypted archive and the record —
+/// works off the request; the console follows the job through the status
+/// listing, then the remote copies of the record it names. The durable
+/// outcome is the record, so nothing of the job is persisted.
+pub struct CreateJob {
+    started_at: String,
+    state: Mutex<CreateState>,
+}
+
+/// Where the local stage has got: taking the database snapshot, writing the
+/// encrypted archive, or ended.
+#[derive(Clone, Copy, Default)]
+enum CreatePhase {
+    #[default]
+    Snapshotting,
+    Archiving,
+    Done,
+    Failed,
+}
+
+impl CreatePhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshotting => "snapshotting",
+            Self::Archiving => "archiving",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Default)]
+struct CreateState {
+    phase: CreatePhase,
+    /// The record the backup wrote, once its archive and record exist.
+    record_id: Option<String>,
+    /// Why no archive exists, once the local stage failed.
+    error: Option<String>,
+}
+
+impl CreateJob {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            started_at: chrono::Utc::now().to_rfc3339(),
+            state: Mutex::new(CreateState::default()),
+        })
+    }
+
+    fn set_phase(&self, phase: CreatePhase) {
+        self.state.lock().unwrap().phase = phase;
+    }
+
+    /// Ends the job with the id of the record the backup wrote, or with the
+    /// reason no archive exists.
+    fn end(&self, phase: CreatePhase, outcome: Result<String, String>) {
+        let mut state = self.state.lock().unwrap();
+        state.phase = phase;
+        match outcome {
+            Ok(record_id) => state.record_id = Some(record_id),
+            Err(message) => state.error = Some(message),
+        }
+    }
+
+    /// The job as the status listing and the create endpoint carry it.
+    pub fn snapshot(&self) -> serde_json::Value {
+        let state = self.state.lock().unwrap();
+        serde_json::json!({
+            "started_at": self.started_at,
+            "phase": state.phase.as_str(),
+            "record_id": state.record_id,
+            "error": state.error,
+        })
     }
 }
 
@@ -1455,15 +1553,63 @@ async fn sqlite_snapshot_without_bodies(source: &Path, destination: &Path) -> Re
     Ok(())
 }
 
-/// An operator-triggered backup. It never touches the schedule bookkeeping, so
-/// backing up by hand cannot suppress that day's scheduled run. It returns
-/// once the archive exists; remote copies keep running on their own (see
-/// [`BackupJobs`]).
+/// An operator-triggered backup that waits for its local stage. It never
+/// touches the schedule bookkeeping, so backing up by hand cannot suppress
+/// that day's scheduled run. It returns once the archive exists; remote
+/// copies keep running on their own (see [`BackupJobs`]). The console's
+/// request does not wait: it starts the backup with [`start_create`].
 pub async fn create_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
 ) -> Result<BackupRecord, String> {
-    Ok(run_backup(state, include_bodies).await?.0)
+    let guards = acquire_backup_guards(state)?;
+    Ok(run_backup(state, include_bodies, guards, None).await?.0)
+}
+
+/// Starts a manual backup and returns at once; the local stage runs as a
+/// [`CreateJob`] the console follows through the status listing. The
+/// maintenance guards are taken here, so a backup, restore or database
+/// transition already running is refused now and not in the background, and
+/// they stay with this backup until its last copy has landed.
+pub fn start_create(
+    state: &crate::server::AppState,
+    include_bodies: bool,
+) -> Result<Arc<CreateJob>, String> {
+    let guards = acquire_backup_guards(state)?;
+    let job = state.backup_jobs.track_create(CreateJob::new());
+    let (task_state, task_job) = (state.clone(), job.clone());
+    tokio::spawn(async move {
+        // The copies of a finished archive keep running on their own, as
+        // they do for a backup the schedule runs.
+        match run_backup(&task_state, include_bodies, guards, Some(&task_job)).await {
+            Ok((record, _)) => task_job.end(CreatePhase::Done, Ok(record.id)),
+            Err(message) => task_job.end(CreatePhase::Failed, Err(message)),
+        }
+    });
+    Ok(job)
+}
+
+/// The two maintenance guards a backup holds: from before its recovery read
+/// until its last remote copy has landed, or until its local stage failed.
+/// No database switch, update or second backup overlaps a running backup.
+struct BackupGuards {
+    activity: crate::maintenance::Activity,
+    operation: crate::maintenance::OperationGuard,
+}
+
+fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards, String> {
+    let activity = state
+        .maintenance()
+        .try_activity()
+        .ok_or("database maintenance in progress")?;
+    let operation = state
+        .maintenance()
+        .try_operation()
+        .map_err(|_| "backup or database transition active")?;
+    Ok(BackupGuards {
+        activity,
+        operation,
+    })
 }
 
 /// The scheduled run: records one attempt per day before it starts and the
@@ -1477,7 +1623,15 @@ pub async fn create_scheduled_backup(
     status.last_attempt_date = chrono::Local::now().format("%Y-%m-%d").to_string();
     status.attempts = status.attempts.saturating_add(1);
     save_schedule_status(&state.data_directory, &status)?;
-    match run_backup(state, config(&state.data_directory).include_bodies).await {
+    let guards = acquire_backup_guards(state)?;
+    match run_backup(
+        state,
+        config(&state.data_directory).include_bodies,
+        guards,
+        None,
+    )
+    .await
+    {
         Ok((record, uploads)) => {
             let record = match uploads {
                 Some(uploads) => match uploads.await {
@@ -1502,23 +1656,23 @@ pub async fn create_scheduled_backup(
     }
 }
 
-/// Runs one backup in two stages. The first — recovery read, snapshot,
-/// encryption and the record — is what the caller waits for. The second —
-/// the copies to every enabled destination and retention — is returned as a
-/// task the caller may keep waiting for or leave running: `None` when there
-/// is nothing to upload.
+/// Runs one backup in two stages with the guards its caller took (see
+/// [`acquire_backup_guards`]). The first — recovery read, snapshot,
+/// encryption and the record — is what the caller waits for, and a manual
+/// backup's `progress` job is told as it passes from the snapshot to the
+/// archive. The second — the copies to every enabled destination and
+/// retention — is returned as a task the caller may keep waiting for or
+/// leave running: `None` when there is nothing to upload.
 async fn run_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
+    guards: BackupGuards,
+    progress: Option<&CreateJob>,
 ) -> Result<(BackupRecord, Option<JoinHandle<BackupRecord>>), String> {
-    let activity = state
-        .maintenance()
-        .try_activity()
-        .ok_or("database maintenance in progress")?;
-    let job = state
-        .maintenance()
-        .try_operation()
-        .map_err(|_| "backup or database transition active")?;
+    let BackupGuards {
+        activity,
+        operation,
+    } = guards;
     let recovery = {
         let (directory, keys) = (state.data_directory.clone(), state.keys.clone());
         blocking(move || saved_recovery(&directory, &keys)).await?
@@ -1546,6 +1700,9 @@ async fn run_backup(
         // Server engines are read in one consistent snapshot and written to
         // a portable SQLite file, so every archive restores into any engine.
         crate::restore::snapshot_from_store(&state.store, &snapshot, include_bodies).await?;
+    }
+    if let Some(progress) = progress {
+        progress.set_phase(CreatePhase::Archiving);
     }
     let salt: [u8; SALT_LEN] = recovery[..SALT_LEN].try_into().unwrap();
     let key: [u8; KEY_LEN] = recovery[SALT_LEN..].try_into().unwrap();
@@ -1595,7 +1752,7 @@ async fn run_backup(
         destinations,
         record.clone(),
         activity,
-        job,
+        operation,
     ));
     Ok((record, Some(uploads)))
 }

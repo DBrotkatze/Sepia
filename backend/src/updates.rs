@@ -111,7 +111,47 @@ pub(crate) fn validate_provider_endpoint(
 }
 
 impl Store {
+    /// `group` names a channel group a provider can be on: a built-in one, or
+    /// one saved in the console.
+    pub(crate) async fn ensure_channel_group(&self, group: &str) -> Result<(), String> {
+        if crate::policy::is_builtin_channel_group(group) {
+            return Ok(());
+        }
+        let saved = sqlx::query("SELECT id FROM channel_groups WHERE id = ?")
+            .bind(group)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if saved.is_none() {
+            return Err("channel group not found".into());
+        }
+        Ok(())
+    }
+
+    /// A provider moves only onto a channel group that exists; one on a group
+    /// that is gone stays on it through an edit that keeps it there. Read
+    /// before the caller's transaction, not in it: a read inside a deferred
+    /// transaction that then writes fails with SQLITE_BUSY_SNAPSHOT when a
+    /// request wrote in between, instead of waiting for that writer.
+    pub(crate) async fn check_provider_group(
+        &self,
+        provider_id: i64,
+        group: &str,
+    ) -> Result<(), String> {
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT group_id FROM providers WHERE id = ?")
+                .bind(provider_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        if stored.as_deref() != Some(group) {
+            self.ensure_channel_group(group).await?;
+        }
+        Ok(())
+    }
+
     pub async fn update_provider(&self, input: ProviderUpdate<'_>) -> Result<(), String> {
+        self.check_provider_group(input.id, input.group).await?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
         tx.commit().await.map_err(|e| e.to_string())
@@ -286,6 +326,8 @@ impl Store {
                 return Err("provider endpoint must be HTTP(S)".into());
             }
         }
+        self.check_provider_group(id, patch.group.unwrap_or(&existing.group_id))
+            .await?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(
             &mut tx,

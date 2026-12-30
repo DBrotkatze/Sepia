@@ -100,8 +100,11 @@ async fn enable_backups(client: &reqwest::Client, base: &str, admin: &str) {
     assert_eq!(response.status(), 204);
 }
 
-/// Starts one backup; the answer carries the archive and, with destinations
-/// enabled, a record whose remote uploads are still running.
+/// Starts one backup and follows its creation job to the end (at most 10 s):
+/// the create request answers at once with the job and the archive is written
+/// in the background, so a slow destination never holds the request. Returns
+/// the record as the listing carries it once the job ended, which with
+/// destinations enabled is one whose remote uploads are still running.
 async fn start_backup(client: &reqwest::Client, base: &str, admin: &str) -> Value {
     let response = client
         .post(format!("{base}/api/v1/backups"))
@@ -111,9 +114,57 @@ async fn start_backup(client: &reqwest::Client, base: &str, admin: &str) -> Valu
         .await
         .unwrap();
     let status = response.status();
-    let record: Value = response.json().await.unwrap();
-    assert_eq!(status, 200, "backup must be created: {record}");
-    record
+    let started: Value = response.json().await.unwrap();
+    assert_eq!(
+        status, 202,
+        "the create request answers with its job: {started}"
+    );
+    let started_at = started["create"]["started_at"]
+        .as_str()
+        .expect("the job carries its start")
+        .to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let listing: Value = client
+            .get(format!("{base}/api/v1/backups"))
+            .header("cookie", admin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let creating = listing["creations"]
+            .as_array()
+            .and_then(|jobs| {
+                jobs.iter()
+                    .find(|job| job["started_at"] == json!(started_at))
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        if creating["started_at"] == json!(started_at)
+            && matches!(creating["phase"].as_str(), Some("done") | Some("failed"))
+        {
+            assert_eq!(
+                creating["phase"],
+                json!("done"),
+                "the backup was not created: {creating}"
+            );
+            let id = creating["record_id"].as_str().unwrap();
+            return listing["backups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["id"] == id)
+                .cloned()
+                .expect("the listing carries the created record");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the backup was not created in time: {creating}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn listed_backup(client: &reqwest::Client, base: &str, admin: &str, id: &str) -> Value {

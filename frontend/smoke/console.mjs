@@ -49,6 +49,47 @@ async function login(username) {
   console.log('Login:', username)
   return page
 }
+async function checkKeyRestore() {
+  const page = await browser.newPage()
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.addInitScript(() => sessionStorage.setItem('sepia.key-login.v1', 'smoke-tab-key'))
+  await page.route('**/api/v1/auth/session', (route) => route.fulfill({ status: 401, json: {} }))
+  let checks = 0
+  await page.route('**/api/v1/auth/status', (route) => {
+    checks++
+    return route.fulfill({ json: { initialized: true, theme: null } })
+  })
+  let failing = true
+  const panel = Promise.withResolvers()
+  await page.route('**/api/v1/auth/key', async (route) => {
+    if (failing) return route.fulfill({ status: 500, json: { error: { message: 'private panel error' } } })
+    await panel.promise
+    return route.fulfill({ json: {
+      key: { id: 1, name: 'Restored key', models: ['*'], expires_at: null, token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0 },
+      usage: { requests: 0, successful: 0, input_tokens: 0, output_tokens: 0, cost_micros: 0, avg_first_byte_ms: null, last_active: null, retention_days: 0 },
+      quota: { token_limit_used: 0, amount_used_today_micros: 0, rpm_used: 0, tpm_used: 0 },
+    } })
+  })
+  await page.goto(vite.resolvedUrls.local[0])
+  const retry = button(page, 'Retry with saved key')
+  await retry.waitFor()
+  assert.match(await page.getByRole('alert').innerText(), /saved key/)
+  assert.doesNotMatch(await page.locator('body').innerText(), /smoke-tab-key|private panel error/)
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('sepia.key-login.v1')), 'smoke-tab-key')
+  assert(await page.locator('#gateway-username').isEnabled())
+  assert(await page.locator('form button[type=submit]').isEnabled())
+  failing = false
+  checks = 0
+  const requested = page.waitForRequest('**/api/v1/auth/key')
+  await retry.evaluate((element) => { element.click(); element.click() })
+  assert((await requested).headers().authorization === 'Bearer smoke-tab-key')
+  assert.equal(checks, 1)
+  assert.equal(await page.getByRole('alert').count(), 0)
+  panel.resolve()
+  await page.locator('.key-panel').getByText('Restored key', { exact: true }).waitFor()
+  await page.close()
+  console.log('Saved key panel restored after a manual retry')
+}
 async function management(page, path, data) {
   const response = await page.request.fetch(new URL('/api/v1/' + path, page.url()).href, {
     method: data ? 'POST' : 'GET', data,
@@ -101,6 +142,31 @@ async function checkManualRoute(page, providerId, routeId) {
   await page.keyboard.press('Escape')
   await dialog.waitFor({ state: 'hidden' })
   console.log('Cleared wildcard and manual candidates survived sync and reload')
+}
+async function checkKeySignsInAlone(base, secret) {
+  // The console session cookie belongs to the browser, not to a tab: a tab
+  // that signs in with a client key ends it, whichever tab signed in.
+  const signedIn = await fetch(base + '/api/v1/auth/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password }),
+  })
+  assert.equal(signedIn.status, 200)
+  const token = signedIn.headers.get('set-cookie').split(';')[0].slice('sepia_session='.length)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  page.setDefaultTimeout(20000)
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.goto(vite.resolvedUrls.local[0])
+  // This tab is at the sign-in screen when another tab signs in.
+  await page.locator('#gateway-username').waitFor()
+  await context.addCookies([{ name: 'sepia_session', value: token, url: vite.resolvedUrls.local[0] }])
+  await page.locator('.gateway-login-mode button').nth(1).click()
+  await page.locator('#gateway-client-key').fill(secret)
+  await page.locator('form button[type=submit]').click()
+  await page.locator('.key-panel').waitFor()
+  assert.equal((await context.cookies()).some((cookie) => cookie.name === 'sepia_session'), false)
+  assert.equal((await page.request.get(new URL('/api/v1/keys', page.url()).href)).status(), 401)
+  await context.close()
+  console.log('Key sign-in ended the console session of the browser')
 }
 async function checkViewer() {
   const viewer = await login('viewer')
@@ -163,6 +229,7 @@ try {
   browser = executablePath
     ? await chromium.launch({ executablePath, args: launchArgs })
     : await chromium.launch({ channel: 'chrome', args: launchArgs }).catch(() => chromium.launch({ args: launchArgs }))
+  await checkKeyRestore()
   const page = await login('admin')
   const provider = await management(page, 'providers', {
     name: 'Source', protocol: 'openai', endpoint, secret: randomBytes(16).toString('hex'), models: ['smoke-model', 'smoke-old'],
@@ -171,6 +238,7 @@ try {
     name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model'], [provider.id, 'smoke-old']],
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
+  await checkKeySignsInAlone(base, secret)
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
   await page.reload()
   await page.locator('.nav-item').first().waitFor()
