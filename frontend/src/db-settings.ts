@@ -371,13 +371,21 @@ export function transitionStillRunning(tracker: TransitionTracker, now: number):
 export const transitionStorageKey = 'sepia.database-transition.v1'
 export const transitionEventName = 'sepia-db-transition'
 
-// A failed write can leave an older id readable. Prefer this tab's pending
-// switch until persistence succeeds or tracking ends.
-const pendingTransitions = new WeakMap<Partial<Storage>, string>()
+// Keep one identity for the tab even when the sessionStorage getter throws.
+// Resolve it lazily inside the guarded read, write and removal below.
+export const transitionSession = {
+  getItem: (key: string) => window.sessionStorage.getItem(key),
+  setItem: (key: string, value: string) => window.sessionStorage.setItem(key, value),
+  removeItem: (key: string) => window.sessionStorage.removeItem(key),
+}
+
+// A failed mutation can leave an older id readable. null means tracking was
+// cleared in this page; only a successful mutation can release that override.
+const pendingTransitions = new WeakMap<Partial<Storage>, string | null>()
 
 export function readTransitionId(storage: Pick<Storage, 'getItem'>): string | null {
   const pending = pendingTransitions.get(storage)
-  if (pending) return pending
+  if (pending !== undefined) return pending
   try {
     const id = storage.getItem(transitionStorageKey)
     return id ? id.trim() || null : null
@@ -398,10 +406,12 @@ export function rememberTransition(storage: Pick<Storage, 'setItem'>, id: string
 }
 
 export function forgetTransition(storage: Pick<Storage, 'removeItem'>): void {
-  pendingTransitions.delete(storage)
   try {
     storage.removeItem(transitionStorageKey)
-  } catch {}
+    pendingTransitions.delete(storage)
+  } catch {
+    pendingTransitions.set(storage, null)
+  }
 }
 
 export function databaseStatusPath() {

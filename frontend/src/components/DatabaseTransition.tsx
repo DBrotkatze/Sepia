@@ -14,6 +14,7 @@ import {
   transitionEventName,
   transitionOutcome,
   transitionPhaseLabels,
+  transitionSession,
   transitionPollDelay,
   type TransitionObservation,
   type TransitionTracker,
@@ -27,7 +28,7 @@ function errorText(cause: unknown): string {
 
 export function DatabaseTransition() {
   const t = useTranslation()
-  const [transitionId, setTransitionId] = useState<string | null>(() => readTransitionId(sessionStorage))
+  const [transitionId, setTransitionId] = useState<string | null>(() => readTransitionId(transitionSession))
   const [tracker, setTracker] = useState<TransitionTracker | null>(null)
   const [retryToken, setRetryToken] = useState(0)
   const reloaded = useRef(false)
@@ -35,7 +36,7 @@ export function DatabaseTransition() {
   // The tab that requested the switch publishes the id; a reload (or a new
   // mount during the restart) rehydrates it from sessionStorage.
   useEffect(() => {
-    const sync = () => setTransitionId(readTransitionId(sessionStorage))
+    const sync = () => setTransitionId(readTransitionId(transitionSession))
     window.addEventListener(transitionEventName, sync)
     return () => window.removeEventListener(transitionEventName, sync)
   }, [])
@@ -83,7 +84,7 @@ export function DatabaseTransition() {
         if (shouldReload(outcome)) {
           if (reloaded.current) return
           reloaded.current = true
-          forgetTransition(sessionStorage)
+          forgetTransition(transitionSession)
           window.location.reload()
         }
         return

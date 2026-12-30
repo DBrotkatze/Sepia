@@ -22,6 +22,7 @@ import {
   transitionOutcome,
   transitionPollDelay,
   transitionPolling,
+  transitionSession,
   transitionStorageKey,
   validateDatabaseTarget,
 } from './db-settings.ts'
@@ -300,4 +301,67 @@ test('a failed write keeps the latest transition in this tab until cleared or re
   rememberTransition(storage, 'saved')
   assert.equal(readTransitionId(storage), 'saved')
   assert.equal(storage.getItem(transitionStorageKey), 'saved')
+})
+
+test('failed removal masks a stale transition until a successful write or removal', () => {
+  for (const recovery of ['write', 'remove']) {
+    const storage = memoryStorage()
+    const other = memoryStorage()
+    const { setItem, removeItem } = storage
+    rememberTransition(storage, 'old')
+    rememberTransition(other, 'independent')
+    storage.setItem = storage.removeItem = () => { throw new DOMException('blocked', 'SecurityError') }
+    rememberTransition(storage, 'new')
+    assert.equal(readTransitionId(storage), 'new')
+    forgetTransition(storage)
+    assert.equal(storage.getItem(transitionStorageKey), 'old')
+    assert.equal(readTransitionId(storage), null)
+    assert.equal(readTransitionId(other), 'independent')
+
+    storage.setItem = setItem
+    storage.removeItem = removeItem
+    assert.equal(readTransitionId(storage), null)
+    if (recovery === 'write') {
+      rememberTransition(storage, 'saved')
+      assert.equal(readTransitionId(storage), 'saved')
+    } else {
+      forgetTransition(storage)
+      assert.equal(storage.getItem(transitionStorageKey), null)
+    }
+    storage.setItem(transitionStorageKey, 'later')
+    assert.equal(readTransitionId(storage), 'later')
+  }
+})
+
+test('a blocked sessionStorage getter preserves page tracking through access changes', (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const storage = memoryStorage()
+  let blocked = true
+  const page = {
+    get sessionStorage() {
+      if (blocked) throw new DOMException('blocked', 'SecurityError')
+      return storage
+    },
+  }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: page })
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'window', original)
+    else delete globalThis.window
+  })
+
+  storage.setItem(transitionStorageKey, 'old')
+  assert.equal(readTransitionId(transitionSession), null)
+  rememberTransition(transitionSession, 'new')
+  assert.equal(readTransitionId(transitionSession), 'new')
+  blocked = false
+  assert.equal(readTransitionId(transitionSession), 'new')
+  blocked = true
+  forgetTransition(transitionSession)
+  blocked = false
+  assert.equal(readTransitionId(transitionSession), null)
+  rememberTransition(transitionSession, 'saved')
+  assert.equal(storage.getItem(transitionStorageKey), 'saved')
+  assert.equal(readTransitionId(transitionSession), 'saved')
+  forgetTransition(transitionSession)
+  assert.equal(storage.getItem(transitionStorageKey), null)
 })
