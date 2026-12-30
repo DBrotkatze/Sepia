@@ -294,15 +294,13 @@ impl Store {
         Ok(())
     }
     pub async fn set_provider_group(&self, provider_id: i64, group_id: &str) -> Result<(), String> {
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        Self::ensure_channel_group_tx(&mut tx, group_id).await?;
+        self.ensure_channel_group(group_id).await?;
         sqlx::query("UPDATE providers SET group_id = ? WHERE id = ?")
             .bind(group_id)
             .bind(provider_id)
-            .execute(&mut tx)
+            .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
     /// Current members of the virtual all-routes group (slugs first, then

@@ -1174,6 +1174,7 @@ impl Store {
         enabled: bool,
         group: &str,
     ) -> Result<Provider, String> {
+        self.ensure_channel_group(group).await?;
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let id = self
             .insert_provider_tx(&mut transaction, input, keys, key_store, enabled, group)
@@ -1201,6 +1202,7 @@ impl Store {
                 input.plugin_id.as_deref(),
             )?;
         }
+        self.ensure_channel_group(options.group).await?;
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let id = self
             .insert_provider_tx(
@@ -1251,7 +1253,6 @@ impl Store {
             .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
-        Self::ensure_channel_group_tx(transaction, group).await?;
         let endpoint = input.endpoint.trim_end_matches('/');
         let headers_json =
             serde_json::to_string(&input.rewrite.headers).map_err(|e| e.to_string())?;
@@ -1881,6 +1882,7 @@ impl Store {
                 crate::updates::validate_provider_endpoint(&endpoint.endpoint, input.plugin_id)?;
             }
         }
+        self.check_provider_group(id, input.group).await?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
