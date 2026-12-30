@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
-import { api, providerInput, type ProviderKeyDraft } from '../api'
+import { ApiError, api, providerInput, type ApiProvider, type ProviderKeyDraft } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { ChannelGroupsDialog } from '../components/ChannelGroupsDialog'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
@@ -56,12 +56,36 @@ export function ProvidersView() {
   const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
     const existing = providers.some((item) => item.id === provider.id)
     const input = providerInput(provider, keys, existing ? removedKeyIds : undefined)
-    await run(() =>
-      api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
-        method: existing ? 'PUT' : 'POST',
-        body: JSON.stringify(input),
-      }), ['providers', 'routes'],
-    )
+    try {
+      await run(() =>
+        api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
+          method: existing ? 'PUT' : 'POST',
+          body: JSON.stringify(input),
+        }), ['providers', 'routes'],
+      )
+    } catch (cause) {
+      // The gateway commits a new provider before its follow-up steps (the
+      // monitor row and the runtime snapshot refresh) run, and answers 500
+      // when one of those fails although the provider already exists. This
+      // dialog would otherwise stay in its "new provider" state, so a retry
+      // either posts the provider a second time or fails on the name it now
+      // shares. Re-read the list: a provider of the submitted name means the
+      // create went through and only the follow-up did not.
+      const message = cause instanceof Error ? cause.message : String(cause)
+      const created =
+        !existing && cause instanceof ApiError && cause.status === 500
+          ? await api<ApiProvider[]>('/api/v1/providers').then(
+              (list) => list.find((item) => item.name === provider.name),
+              () => undefined,
+            )
+          : undefined
+      if (!created) throw cause
+      await run(async () => undefined, ['providers', 'routes'])
+      setDialogOpen(false)
+      setEditing(null)
+      notify(message)
+      return
+    }
     setDialogOpen(false)
     setEditing(null)
     notify(
