@@ -1,7 +1,14 @@
 use crate::{Provider, server::AppState, store::ProviderMonitor};
 use chrono::Utc;
 use serde_json::Value;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 fn setting_u64(settings: &HashMap<String, Value>, key: &str) -> Option<u64> {
     settings.get(key).and_then(Value::as_u64)
@@ -88,15 +95,29 @@ pub async fn check_provider(
             }
         };
         let snapshot = state.snapshots.get();
+        // A pooled connection could bypass the connector entirely. Use a
+        // one-probe client so this flag belongs to exactly this request.
+        let connected = Arc::new(AtomicBool::new(false));
         let selection = state
             .proxies
-            .select(
+            .select_with_client(
                 &state.store,
                 &state.keys,
                 provider.proxy_pool_id,
                 snapshot.proxy_pool_enabled,
-                snapshot.connect_timeout_seconds,
                 state.http(),
+                |candidate| {
+                    let connected = Arc::clone(&connected);
+                    candidate
+                        .client_builder(snapshot.connect_timeout_seconds, false)?
+                        .connector_layer(tower::util::MapResponseLayer::new(move |connection| {
+                            // reqwest has completed TCP and any CONNECT/TLS handshake.
+                            connected.store(true, Ordering::Relaxed);
+                            connection
+                        }))
+                        .build()
+                        .map_err(|error| error.to_string())
+                },
             )
             .await;
         let started = std::time::Instant::now();
@@ -136,9 +157,12 @@ pub async fn check_provider(
             Ok(response) => response,
             Err(error) => {
                 let message = error.to_string();
-                // As in the relay, only connection or handshake failures implicate
-                // the proxy. Waiting for upstream headers can also time out here.
-                if error.is_connect() {
+                // The total deadline can expire before the connector's own
+                // timeout, in which case reqwest omits the connect error.
+                let handshake_timeout = selection.entry_id.is_some()
+                    && error.is_timeout()
+                    && !connected.load(Ordering::Relaxed);
+                if error.is_connect() || handshake_timeout {
                     state
                         .proxies
                         .record(&state.store, &selection, false, latency, &message)

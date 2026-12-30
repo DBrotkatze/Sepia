@@ -320,11 +320,15 @@ impl MonitorFixture {
     }
 
     async fn check(&self, exempt_codes: &[u16]) -> bool {
+        self.check_with_timeout(1, exempt_codes).await
+    }
+
+    async fn check_with_timeout(&self, seconds: i64, exempt_codes: &[u16]) -> bool {
         check_provider(
             &self.state,
             self.provider.clone(),
             self.monitor().await,
-            1,
+            seconds,
             exempt_codes,
         )
         .await
@@ -356,10 +360,15 @@ async fn connected_proxy_timeout_only_counts_against_provider() {
 
     assert!(fixture.check(&[]).await);
     assert!(forwarded.load(Ordering::SeqCst));
+    assert_only_provider_failed(&fixture).await;
+}
+
+async fn assert_only_provider_failed(fixture: &MonitorFixture) {
     let health = fixture.health().await;
     assert_eq!(health.consecutive_failures, 1);
     assert!(health.cooldown_until.is_none());
     assert_eq!(health.last_error, "previous failure");
+    assert_eq!(health.last_latency_ms, Some(5));
     let monitor = fixture.monitor().await;
     assert_eq!(monitor.status, "offline");
     assert_eq!(monitor.consecutive_failures, 1);
@@ -385,6 +394,70 @@ async fn proxy_request(listener: &TcpListener, prefix: &str) -> TcpStream {
 async fn reply(socket: &mut TcpStream, status: StatusCode) {
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_response_headers_only_count_against_provider() {
+    let (fixture, listener) = MonitorFixture::loopback(2).await;
+    fixture.seed_failure().await;
+    let serve = async {
+        let mut socket = proxy_request(&listener, "GET http:").await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Len")
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    };
+    let (changed, ()) = tokio::join!(fixture.check(&[]), serve);
+    assert!(changed);
+    assert_only_provider_failed(&fixture).await;
+}
+
+async fn assert_stalled_connect_cools_proxy(connect_seconds: u64, monitor_seconds: i64) {
+    use std::time::{Duration, Instant};
+
+    let (fixture, listener) = MonitorFixture::loopback(1).await;
+    fixture.set_probes(&["https:"]).await;
+    let state = &fixture.state;
+    state
+        .store
+        .set_setting("connect_timeout_seconds", &Value::from(connect_seconds))
+        .await
+        .unwrap();
+    state.snapshots.refresh(&state.store).await.unwrap();
+    assert_eq!(
+        state.snapshots.get().connect_timeout_seconds,
+        connect_seconds
+    );
+
+    let serve = async {
+        let socket = proxy_request(&listener, "CONNECT ").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(socket);
+    };
+    let probe = async {
+        let started = Instant::now();
+        fixture.check_with_timeout(monitor_seconds, &[]).await;
+        started.elapsed()
+    };
+    let (elapsed, ()) = tokio::join!(probe, serve);
+    assert!(
+        (Duration::from_millis(900)..Duration::from_secs(2)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 1);
+    assert!(health.cooldown_until.is_some());
+}
+
+#[tokio::test]
+async fn monitor_deadline_during_proxy_connect_cools_proxy() {
+    assert_stalled_connect_cools_proxy(8, 1).await;
+}
+
+#[tokio::test]
+async fn proxy_connect_timeout_before_monitor_deadline_cools_proxy() {
+    assert_stalled_connect_cools_proxy(1, 5).await;
 }
 
 async fn assert_only_proxy_challenges(second_scheme: &str, second_request: &str) {
