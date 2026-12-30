@@ -924,7 +924,6 @@ async fn startup_recovery_closes_orphaned_realtime_sessions_once() {
 }
 
 #[tokio::test]
-#[tokio::test]
 async fn startup_recovery_closes_orphaned_realtime_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("orphaned-realtime.db");
