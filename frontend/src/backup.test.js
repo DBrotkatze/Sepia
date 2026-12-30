@@ -82,6 +82,17 @@ test('schedule draft serializes to the gateway wire shape', () => {
   })
 })
 
+test('only the first successful backup status initializes the schedule draft', () => {
+  const { config } = parseBackupStatus({ config: { daily_time: '03:30', keep_daily: 14 } })
+  const initial = scheduleDraft(config, null)
+  assert.equal(initial.dailyTime, '03:30')
+  assert.equal(initial.keepDaily, '14')
+
+  const edited = { ...initial, dailyTime: '04:15', keepDaily: '' }
+  const refreshed = parseBackupStatus({ config: { daily_time: '02:00', keep_daily: 7 } })
+  assert.equal(scheduleDraft(refreshed.config, edited), edited)
+})
+
 test('schedule draft rejects impossible time, retention and capacity', () => {
   assert.deepEqual(backupConfigRequest(draft({ dailyTime: '24:00' })), { issue: 'backupTimeInvalid' })
   assert.deepEqual(backupConfigRequest(draft({ dailyTime: '2:00' })), { issue: 'backupTimeInvalid' })

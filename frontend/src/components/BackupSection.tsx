@@ -54,9 +54,7 @@ export function BackupSection() {
   const [status, setStatus] = useState<BackupStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [statusError, setStatusError] = useState('')
-  const [draft, setDraft] = useState<BackupScheduleDraft>(() =>
-    scheduleDraft({ enabled: false, daily_time: '02:00', include_bodies: true, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, max_bytes: 10 * 1024 ** 3 }),
-  )
+  const [draft, setDraft] = useState<BackupScheduleDraft | null>(null)
   const [scheduleIssue, setScheduleIssue] = useState<BackupIssue | null>(null)
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryConfirm, setRecoveryConfirm] = useState('')
@@ -76,16 +74,15 @@ export function BackupSection() {
   // background and the status listing reports how each one ends.
   const watchedChecks = useRef<WatchedCheck[]>([])
 
-  // `keepDrafts` re-reads the list after an action without discarding edits the
-  // operator typed into the schedule or destination forms.
-  const loadStatus = async (keepDrafts = false) => {
-    if (!keepDrafts) setLoading(true)
+  const loadStatus = async (background = false) => {
+    if (!background) setLoading(true)
     try {
       const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
       setStatus(next)
       watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
       watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
-      if (!keepDrafts) setDraft(scheduleDraft(next.config))
+      // Only the first successful load seeds the form, even if edits arrive mid-request.
+      setDraft((current) => scheduleDraft(next.config, current))
       setStatusError('')
     } catch (cause) {
       setStatusError(errorText(cause))
@@ -136,6 +133,7 @@ export function BackupSection() {
 
   const saveSchedule = () =>
     run('schedule', async () => {
+      if (!draft) return
       const outcome = backupConfigRequest(draft)
       if ('issue' in outcome) {
         setScheduleIssue(outcome.issue)
@@ -370,7 +368,7 @@ export function BackupSection() {
           </>
         )}
 
-        {status && (
+        {status && draft && (
           <fieldset className="settings-readonly-group backup-form" disabled={locked}>
             <div className="setting-row backup-row-title">
               <div>

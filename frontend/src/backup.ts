@@ -273,8 +273,8 @@ export function parseBackupStatus(raw: unknown): BackupStatus {
   }
 }
 
-export function scheduleDraft(config: BackupConfig): BackupScheduleDraft {
-  return {
+export function scheduleDraft(config: BackupConfig, current: BackupScheduleDraft | null = null): BackupScheduleDraft {
+  return current ?? {
     enabled: config.enabled,
     dailyTime: config.daily_time,
     includeBodies: config.include_bodies,
