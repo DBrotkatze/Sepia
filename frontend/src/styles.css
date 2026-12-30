@@ -906,7 +906,7 @@ kbd { font-family: var(--font-mono); }
 .route-chain-segment { display: contents; }
 .route-chain-node { position: relative; min-width: 0; flex: 1; padding: 14px 16px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-recessed); }
 .route-chain-node small { display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
-.route-chain-node > span:not(.provider-cell) { display: block; margin-top: 5px; color: var(--text-muted); font-size: 12px; }
+.route-chain-node > span:not(.provider-cell):not(.route-chain-actions) { display: block; margin-top: 5px; color: var(--text-muted); font-size: 12px; }
 .route-chain-node > code { display: block; margin-top: 8px; color: var(--text); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .route-chain-node .provider-cell { margin-top: 8px; }
 .route-chain-connector { position: relative; flex: 0 0 44px; align-self: center; display: flex; align-items: center; justify-content: center; }
@@ -923,6 +923,19 @@ kbd { font-family: var(--font-mono); }
 .route-chain-more { align-self: center; flex: 0 0 auto; margin: 4px 0; padding: 7px 14px; border: 1px dashed var(--border); border-radius: 999px; background: transparent; color: var(--text-secondary); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .route-chain-more:hover { border-color: var(--accent); color: var(--accent); }
 .route-chain.dense .route-chain-more, .route-chain.compact .route-chain-more { display: block; margin: 10px 0 0 17px; }
+/* Inline candidate editing (Routing detail): a compact action cluster pinned to
+   each candidate's top-right corner, plus drag-to-reorder affordances. */
+.route-chain-node.is-editable { cursor: grab; }
+.route-chain-node.is-editable:active { cursor: grabbing; }
+.route-chain-node.is-editable > small { padding-right: 80px; }
+.route-chain-node.is-drag-over { border-color: var(--accent); background: var(--accent-soft); }
+.route-chain-actions { position: absolute; top: 8px; right: 8px; z-index: 2; display: inline-flex; gap: 2px; }
+.route-chain-actions .icon-button { min-width: 24px; min-height: 24px; padding: 3px; }
+.route-chain-empty { margin: 10px 0 0; color: var(--text-muted); font-size: 12px; }
+@media (max-width: 700px) {
+  .route-chain-node.is-editable > small { padding-right: 118px; }
+  .route-chain-actions .icon-button { min-width: 36px; min-height: 36px; padding: 6px; }
+}
 
 .overview-channel { display: inline-flex; align-items: center; gap: 10px; }
 .overview-type-badge { flex-shrink: 0; padding: 2px 7px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-muted); font-size: 11px; }
