@@ -1663,7 +1663,7 @@ async fn paste_import_admin_api_round_trips_and_requires_admin() {
         .unwrap();
     let pool_id = pool["id"].as_i64().unwrap();
 
-    let body = "trojan://pass@edge.example:8443\nhttp://127.0.0.1:8080\n";
+    let body = "trojan://pass@edge.example:8443\nhttp://127.0.0.1:8080\nhttp://two.example:0\n";
     let anonymous = reqwest::Client::new()
         .post(format!(
             "{base}/api/v1/proxy-pools/{pool_id}/entries/import"
@@ -1683,11 +1683,13 @@ async fn paste_import_admin_api_round_trips_and_requires_admin() {
         .send()
         .await
         .unwrap()
+        .error_for_status()
+        .unwrap()
         .json()
         .await
         .unwrap();
     assert_eq!(imported["imported"], json!(2));
-    assert_eq!(imported["skipped"], json!(0));
+    assert_eq!(imported["skipped"], json!(1));
 
     let entries: Value = client
         .get(format!("{base}/api/v1/proxy-pools/{pool_id}/entries"))
@@ -2527,21 +2529,27 @@ async fn empty_feed_refresh_fails_and_keeps_existing_nodes() {
         .refresh_proxy_subscription(subscription.id, &client, &keys, None)
         .await
         .unwrap();
-    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
-    // The feed now parses but yields zero usable nodes (unsupported scheme).
-    *body.lock().unwrap() = "not-a-proxy://x\n".to_string();
-    let failure = store
-        .refresh_proxy_subscription(subscription.id, &client, &keys, None)
-        .await
-        .unwrap_err();
-    assert!(failure.contains("no usable nodes"), "{failure}");
-    // The previously imported node survives; last_error records the failure.
-    assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
-    let refreshed = store
-        .proxy_subscription(pool.id, subscription.id)
-        .await
-        .unwrap();
-    assert!(refreshed.last_error.contains("no usable nodes"));
+    let original = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(original.len(), 1);
+    for invalid in ["http://two.example:0", "not-a-proxy://x"] {
+        *body.lock().unwrap() = invalid.to_string();
+        let failure = store
+            .refresh_proxy_subscription(subscription.id, &client, &keys, None)
+            .await
+            .unwrap_err();
+        assert!(failure.contains("no usable nodes"), "{failure}");
+        let entries = store.proxy_entries(pool.id).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, original[0].id);
+        assert_eq!(entries[0].host, original[0].host);
+        assert_eq!(entries[0].port, 8080);
+        assert!(entries[0].enabled);
+        let refreshed = store
+            .proxy_subscription(pool.id, subscription.id)
+            .await
+            .unwrap();
+        assert_eq!(refreshed.last_error, failure);
+    }
 }
 
 /// M3: catalog discovery through a pool records proxy health against the
