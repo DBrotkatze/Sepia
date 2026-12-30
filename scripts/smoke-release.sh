@@ -21,6 +21,10 @@ if [[ ! -f "$package/LICENSE" || ! -f "$package/frontend/THIRD_PARTY_NOTICES.md"
   echo "package is missing LICENSE, third-party notices or console assets" >&2
   exit 1
 fi
+if [[ ! -x "$package/bin/$executable" || ! -f "$package/bin/$executable" ]]; then
+  echo "package is missing the gateway executable" >&2
+  exit 1
+fi
 
 # Probe the gateway's exact address so dual-stack listeners are caught too.
 if command -v python3 >/dev/null 2>&1; then
