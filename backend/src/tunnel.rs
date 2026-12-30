@@ -312,10 +312,17 @@ impl TunnelSupervisor {
             let config_path = sing_box_directory(data_directory).join("config.json");
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
-            self.inner.lock().unwrap().config_path = Some(config_path.clone());
+            let previous_config = self
+                .inner
+                .lock()
+                .unwrap()
+                .config_path
+                .replace(config_path.clone());
             if let Err(message) = write_config(&config_path, &config).await {
+                // The temp guard owns cleanup. No rename took place, so keep
+                // any previously published file and its shutdown tracking.
+                self.inner.lock().unwrap().config_path = previous_config;
                 self.set_status("error", &message);
-                remove_config(&config_path).await;
                 return;
             }
             // Re-check terminal/pause state immediately before spawning: a
@@ -623,6 +630,8 @@ fn default_binary_path(data_directory: &Path) -> PathBuf {
 /// startup. The temp file is CREATED owner-only — never world-readable even
 /// for the write window. The file is removed again once the inlets are up.
 async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -643,9 +652,17 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
         .open(&temporary)
         .await
         .map_err(|e| format!("sing-box config: {e}"))?;
-    tokio::io::AsyncWriteExt::write_all(&mut file, text.as_bytes())
+    file.write_all(text.as_bytes())
         .await
         .map_err(|e| format!("sing-box config: {e}"))?;
+    // Tokio may still have the final write in flight. Observe its result
+    // before syncing the file and publishing it with an atomic rename.
+    file.flush()
+        .await
+        .map_err(|e| format!("sing-box config flush: {e}"))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("sing-box config sync: {e}"))?;
     drop(file);
     tokio::fs::rename(&temporary, path)
         .await
@@ -986,6 +1003,85 @@ pub fn spawn_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A single small write is accepted by Tokio before the backing write
+    // fails with ENOSPC. The directory still allows a successful rename.
+    #[cfg(target_os = "linux")]
+    fn config_with_failing_temp(directory: &Path) -> PathBuf {
+        std::fs::create_dir_all(directory).unwrap();
+        let path = directory.join("config.json");
+        std::fs::write(&path, b"previous").unwrap();
+        std::os::unix::fs::symlink("/dev/full", path.with_extension("json.tmp")).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn final_write_failure_does_not_publish_the_temp_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = config_with_failing_temp(directory.path());
+        let error = write_config(&path, &json!({}))
+            .await
+            .expect_err("published a failed write");
+        assert!(error.starts_with("sing-box config"));
+        assert!(!path.with_extension("json.tmp").exists());
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn final_write_failure_preserves_old_config_and_prevents_spawn() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({"type": "direct"})),
+        };
+        store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        // A harmless executable makes an accidental spawn succeed and leave
+        // running_binary set even if the process has already exited.
+        store
+            .set_setting("sing_box_path", &json!("/bin/true"))
+            .await
+            .unwrap();
+        let path = config_with_failing_temp(&sing_box_directory(directory.path()));
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+
+        {
+            let inner = supervisor.inner.lock().unwrap();
+            assert!(
+                inner.running_binary.is_empty(),
+                "spawned after a failed write"
+            );
+            assert!(inner.child.is_none());
+            assert!(inner.config_path.is_none());
+        }
+        assert_eq!(supervisor.status().state, "error");
+        assert!(supervisor.status().error.starts_with("sing-box config"));
+        assert!(!path.with_extension("json.tmp").exists());
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+    }
 
     /// The core routing contract: every inlet must carry an explicit route rule
     /// binding it to its OWN outbound. Without rules sing-box sends all inlets
