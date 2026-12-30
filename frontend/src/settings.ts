@@ -227,9 +227,16 @@ function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unkn
       return parseProviderMonitorStatusCodes(settings.providerMonitorExemptStatusCodes)
     case 'bodyRetentionDays':
       return Number(settings.bodyRetentionDays)
+    case 'keyLoginMaxFailed':
+      return parseKeyLoginMaxFailed(settings.keyLoginMaxFailed)
     default:
       return settings[key]
   }
+}
+
+export function parseKeyLoginMaxFailed(value: string): number | null {
+  const limit = Number(value)
+  return Number.isInteger(limit) && limit >= 1 && limit <= 100 ? limit : null
 }
 
 export function parseProviderMonitorStatusCodes(value: string): number[] | null {

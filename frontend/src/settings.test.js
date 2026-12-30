@@ -4,6 +4,7 @@ import {
   changedServerSettings,
   defaultSettings,
   mergeSettingsDraft,
+  parseKeyLoginMaxFailed,
   pickInterfacePreferences,
   readBrowserSettings,
   serverSettingKeys,
@@ -37,6 +38,22 @@ test('provider monitor settings serialize global thresholds and HTTP exemptions'
     provider_monitor_recovery_threshold: 3,
     provider_monitor_exempt_status_codes: [401, 403],
   })
+})
+
+test('failed sign-in limits are JSON integers in the same update as the workspace name', () => {
+  for (const limit of [1, 7, 100]) {
+    const draft = { ...defaultSettings, workspace: 'Changed', keyLoginMaxFailed: String(limit) }
+    assert.deepEqual(changedServerSettings(draft, defaultSettings), {
+      workspace_name: 'Changed',
+      key_login_max_failed: limit,
+    })
+  }
+})
+
+test('failed sign-in limits outside 1–100 or not whole numbers fail validation', () => {
+  for (const value of ['0', '101', '-1', '1.5', '', 'invalid']) {
+    assert.equal(parseKeyLoginMaxFailed(value), null)
+  }
 })
 
 test('external settings replace untouched fields without manufacturing a dirty draft', () => {
