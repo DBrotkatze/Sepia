@@ -148,10 +148,12 @@ export class ReadCache {
   }
 
   /** Memory first, then the persisted store. */
-  async get<Value>(url: string): Promise<CacheEntry<Value> | undefined> {
+  async get<Value>(url: string, accept?: (value: Value) => boolean): Promise<CacheEntry<Value> | undefined> {
     const held = this.peek<Value>(url)
-    if (held) return held
+    if (held) return accept?.(held.value) === false ? undefined : held
     const stored = await this.storage.get<Value>(url).catch(() => undefined)
+    // A superseded read must not promote an old persisted answer over fresh data.
+    if (stored && accept?.(stored.value) === false) return undefined
     if (stored) this.memory.set(url, stored as CacheEntry)
     return stored
   }
