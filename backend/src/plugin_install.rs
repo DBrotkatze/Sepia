@@ -168,7 +168,9 @@ pub fn start_install(
     });
     state.plugin_install_jobs.set(job.clone());
     let (task_state, task_job) = (state.clone(), job.clone());
+    let activity = state.maintenance().track();
     tokio::spawn(async move {
+        let _activity = activity;
         let outcome = run(
             &task_state,
             &task_job,

@@ -103,7 +103,9 @@ pub fn start_clear(state: &crate::server::AppState) -> Arc<RequestClearJob> {
     let job = state.request_clear_jobs.insert(RequestClearJob::new());
     let task_state = state.clone();
     let task_job = job.clone();
+    let activity = state.maintenance().track();
     tokio::spawn(async move {
+        let _activity = activity;
         let outcome = task_state.store.clear_requests(Some(&task_job)).await;
         match outcome {
             Ok(()) => {

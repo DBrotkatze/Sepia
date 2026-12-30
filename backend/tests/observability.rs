@@ -408,6 +408,12 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
     assert_eq!(started.status(), 202);
     let started: Value = started.json().await.unwrap();
     assert_eq!(started["phase"], "deleting", "{started}");
+    // The response body has drained, but the clear still owns its activity.
+    let maintenance = store.maintenance();
+    {
+        let mut drain = std::pin::pin!(maintenance.enter(std::time::Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut drain).is_pending());
+    }
     // A second DELETE while the clear runs returns the running job.
     let again = client
         .delete(url("/api/v1/requests"))
@@ -445,6 +451,10 @@ async fn clear_requests_batches_and_keeps_concurrent_inserts_alive() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     assert!(job["error"].is_null(), "{job}");
+    maintenance
+        .enter(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
     let remaining = store.requests().await.unwrap();
     // Every pre-existing row is gone; rows created during the clear may
     // survive (the clear is a point-in-time sweep, not a table lock).

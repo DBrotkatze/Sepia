@@ -1476,21 +1476,27 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
     );
 
     // POST answers at once while the feed holds the rest of its body.
-    let job: Value = tokio::time::timeout(
+    let accepted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         client.post(&path).header("cookie", &cookie).send(),
     )
     .await
     .expect("POST must answer while the feed is slow")
-    .unwrap()
-    .json()
-    .await
     .unwrap();
+    assert_eq!(accepted.status(), 202);
+    let job: Value = accepted.json().await.unwrap();
     assert_eq!(job["phase"], json!("downloading"), "{job}");
     assert_eq!(job["subscription_id"], json!(sub_id));
     assert_eq!(job["pool_id"], json!(pool_id));
     assert!(job["result"].is_null() && job["error"].is_null());
     started.await.unwrap();
+    let maintenance = state.maintenance();
+    assert!(
+        maintenance
+            .enter(std::time::Duration::from_millis(20))
+            .await
+            .is_err()
+    );
     // GET follows the download: the bytes read so far and the known total.
     let mut snapshot = Value::Null;
     for _ in 0..50 {
@@ -1528,6 +1534,10 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
         json!("proxy subscription refresh cancelled")
     );
     assert!(ended["result"].is_null());
+    maintenance
+        .enter(std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
     let subscription = store.proxy_subscription(pool_id, sub_id).await.unwrap();
     assert_eq!(subscription.last_error, "", "a cancel records no error");
     assert!(

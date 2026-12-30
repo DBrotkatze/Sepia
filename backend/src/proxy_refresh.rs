@@ -180,7 +180,9 @@ pub fn start_refresh(
         .insert(ProxyRefreshJob::new(subscription_id, pool_id));
     let task_state = state.clone();
     let task_job = job.clone();
+    let activity = state.maintenance().track();
     tokio::spawn(async move {
+        let _activity = activity;
         let outcome = task_state
             .store
             .refresh_proxy_subscription(subscription_id, &client, &task_state.keys, Some(&task_job))
