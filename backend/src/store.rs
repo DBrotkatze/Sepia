@@ -390,6 +390,81 @@ pub struct Store {
     /// Lets one retention sweep run at a time (`enforce_retention`).
     pub(crate) retention_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// Runs `migrations` before the gateway listens, naming in the log each
+/// upgrade migration it applies and how long that one took: an index build
+/// or a column type change on a large table can keep the gateway from
+/// listening for a while, and the log is the only place that time is
+/// accounted for.
+async fn migrate(
+    pool: &crate::database::DatabasePool,
+    migrations: &sqlx::migrate::Migrator,
+) -> Result<(), String> {
+    use sqlx::migrate::Migrate;
+
+    /// Every applied migration as `(version, execution time in nanoseconds)`.
+    /// The table is created first, as the migrator itself does, so a database
+    /// without it yet reads as nothing applied.
+    async fn applied(pool: &crate::database::DatabasePool) -> Result<Vec<(i64, i64)>, String> {
+        let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
+        connection
+            .ensure_migrations_table()
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT version, execution_time FROM _sqlx_migrations")
+            .fetch_all(pool.raw())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let version: i64 = row.get("version");
+                let nanoseconds: i64 = row.get("execution_time");
+                (version, nanoseconds)
+            })
+            .collect())
+    }
+
+    let before = applied(pool).await?;
+    let pending: Vec<(i64, String)> = migrations
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .filter(|migration| {
+            !before
+                .iter()
+                .any(|(version, _)| *version == migration.version)
+        })
+        .map(|migration| (migration.version, migration.description.to_string()))
+        .collect();
+    if !pending.is_empty() {
+        if before.is_empty() {
+            println!("creating the database schema: {} migrations", pending.len());
+        } else {
+            for (version, description) in &pending {
+                println!("applying database migration {version} ({description})");
+            }
+        }
+    }
+    migrations
+        .run(pool.raw())
+        .await
+        .map_err(|e| e.to_string())?;
+    if before.is_empty() {
+        return Ok(());
+    }
+    let after = applied(pool).await?;
+    for (version, description) in pending {
+        match after.iter().find(|(done, _)| *done == version) {
+            Some((_, nanoseconds)) => println!(
+                "database migration {version} ({description}) applied in {:.1}s",
+                *nanoseconds as f64 / 1_000_000_000.0
+            ),
+            None => println!("database migration {version} ({description}) applied"),
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn acquire_instance_lock(
         &self,
@@ -452,32 +527,19 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         let pool = crate::database::DatabasePool::new(pool, kind);
-        match kind {
-            crate::database::DatabaseKind::Sqlite => {
-                crate::MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            crate::database::DatabaseKind::Postgres => {
-                crate::POSTGRES_MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            crate::database::DatabaseKind::MySql => {
-                crate::MYSQL_MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        let migrations = match kind {
+            crate::database::DatabaseKind::Sqlite => &crate::MIGRATIONS,
+            crate::database::DatabaseKind::Postgres => &crate::POSTGRES_MIGRATIONS,
+            crate::database::DatabaseKind::MySql => &crate::MYSQL_MIGRATIONS,
+        };
+        migrate(&pool, migrations).await?;
         Ok(Self {
             pool,
             rollup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             retention_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
+
     pub async fn verify_keystore(&self, keys: &KeyStore) -> Result<(), String> {
         let marker = sqlx::query("SELECT nonce, ciphertext FROM keystore_metadata WHERE id = 1")
             .fetch_optional(&self.pool)
