@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Fingerprint,
   KeyRound,
@@ -342,6 +342,8 @@ export function UserManagementSection() {
   const t = useTranslation()
   const locale = useLocale()
   const [users, setUsers] = useState<ConsoleUser[]>([])
+  const alive = useRef(true)
+  const listRequest = useRef(0)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<UserRole>('viewer')
@@ -360,15 +362,24 @@ export function UserManagementSection() {
   }))
 
   const load = async () => {
+    if (!alive.current) return
+    const request = ++listRequest.current
     try {
-      setUsers((await api<{ users: ConsoleUser[] }>('/api/v1/users')).users)
+      const result = await api<{ users: ConsoleUser[] }>('/api/v1/users')
+      if (alive.current && request === listRequest.current) setUsers(result.users)
     } catch (cause) {
+      if (!alive.current || request !== listRequest.current) return
       notify(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
   useEffect(() => {
+    alive.current = true
     void load()
+    return () => {
+      alive.current = false
+      listRequest.current++
+    }
   }, [])
 
   const createUser = async () => {
@@ -382,15 +393,16 @@ export function UserManagementSection() {
         method: 'POST',
         body: JSON.stringify({ username: username.trim(), password, role }),
       })
+      if (!alive.current) return
       setUsername('')
       setPassword('')
       setRole('viewer')
       await load()
-      notify(t('userCreated'))
+      if (alive.current) notify(t('userCreated'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (alive.current) notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setBusy(false)
+      if (alive.current) setBusy(false)
     }
   }
 
@@ -400,11 +412,12 @@ export function UserManagementSection() {
         method: 'POST',
         body: JSON.stringify({ role: next }),
       })
-      await load()
+      // A change to our own role still affects the session after leaving this tab.
+      if (alive.current) await load()
       if (session?.username === user.username) await checkGateway()
-      notify(t('userRoleUpdated'))
+      if (alive.current) notify(t('userRoleUpdated'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (alive.current) notify(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
@@ -422,13 +435,14 @@ export function UserManagementSection() {
         method: 'POST',
         body: JSON.stringify({ password: resetValue }),
       })
+      if (!alive.current) return
       setResetTarget(null)
       setResetValue('')
       notify(t('userPasswordUpdated'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (alive.current) notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setResetBusy(false)
+      if (alive.current) setResetBusy(false)
     }
   }
 
@@ -439,18 +453,18 @@ export function UserManagementSection() {
     setDeleteBusy(true)
     try {
       await api(`/api/v1/users/${deleteTarget.id}`, { method: 'DELETE' })
+      if (alive.current) setDeleteTarget(null)
       if (session?.username === deleteTarget.username) {
-        setDeleteTarget(null)
         await logout()
         return
       }
-      setDeleteTarget(null)
+      if (!alive.current) return
       await load()
-      notify(t('userRemoved'))
+      if (alive.current) notify(t('userRemoved'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (alive.current) notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setDeleteBusy(false)
+      if (alive.current) setDeleteBusy(false)
     }
   }
 

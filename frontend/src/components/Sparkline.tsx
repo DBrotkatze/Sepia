@@ -41,7 +41,7 @@ const TONE_VARIABLE: Record<SparkTone, string> = {
   neutral: 'var(--ov-muted)',
 }
 
-type Hover = { index: number; hostWidth: number }
+type Hover = { index: number; t: number; hostWidth: number }
 type TouchGesture = { x: number; y: number; wasVisible: boolean; index: number | null; moved: boolean }
 
 export type SparklineProps = {
@@ -72,20 +72,29 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
   const [isTouch, setIsTouch] = useState(false)
   const [tooltipWidth, setTooltipWidth] = useState(TOOLTIP_FALLBACK_WIDTH)
   const gesture = useRef<TouchGesture | null>(null)
+  const count = geometry.points.length
+  // The same array slot can belong to a different bucket after a window change.
+  const index = hover && geometry.points[hover.index]?.t === hover.t ? hover.index : null
+  const hasSelection = index !== null
 
   const dismiss = useCallback(() => {
+    gesture.current = null
     setHover(null)
     setIsTouch(false)
   }, [])
 
+  useLayoutEffect(() => {
+    if (!hasSelection && (hover || isTouch)) dismiss()
+  }, [hasSelection, hover, isTouch, dismiss])
+
   // A finger's reading stays until the reader taps elsewhere, scrolls, leaves or presses Escape.
   useEffect(() => {
-    if (!isTouch) return undefined
+    if (!hasSelection || !isTouch) return
     const onOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && !hostRef.current?.contains(event.target)) dismiss()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') dismiss()
+      if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) dismiss()
     }
     document.addEventListener('pointerdown', onOutside, true)
     document.addEventListener('scroll', dismiss, { capture: true, passive: true })
@@ -99,10 +108,8 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
       window.removeEventListener('blur', dismiss)
       document.removeEventListener('keydown', onKey, true)
     }
-  }, [isTouch, dismiss])
+  }, [hasSelection, isTouch, dismiss])
 
-  const count = geometry.points.length
-  const index = hover !== null && hover.index >= 0 && hover.index < count ? hover.index : null
   const active = index === null ? null : geometry.points[index]
   const formatHeading = label ?? ((at: number) => new Date(at).toLocaleString())
   const heading = active ? formatHeading(active.t) : ''
@@ -114,21 +121,26 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
     if (width > 0 && width !== tooltipWidth) setTooltipWidth(width)
   }, [index, heading, valueText, tooltipWidth])
 
-  if (samples.length === 0) {
+  if (count === 0) {
     return <div className="ov-chart-placeholder" style={{ height }} aria-hidden="true" />
   }
 
-  const readHostWidth = (): number => hostRef.current?.getBoundingClientRect().width || LOGICAL_WIDTH
+  const hoverAt = (index: number, hostWidth = hostRef.current?.getBoundingClientRect().width || LOGICAL_WIDTH): Hover => ({
+    index, t: geometry.points[index].t, hostWidth,
+  })
 
   const pick = (clientX: number): Hover | null => {
     const rect = hostRef.current?.getBoundingClientRect()
     if (!rect) return null
     const hostWidth = rect.width > 0 ? rect.width : LOGICAL_WIDTH
     const at = resolveSparklineIndex(clientX - rect.left, hostWidth, count)
-    return at === null ? null : { index: at, hostWidth }
+    return at === null ? null : hoverAt(at, hostWidth)
   }
 
-  const show = (next: Hover | null) => setHover((prev) => (prev && next && prev.index === next.index && Math.abs(prev.hostWidth - next.hostWidth) < 1 ? prev : next))
+  const show = (next: Hover | null) => setHover((prev) => (
+    prev && next && prev.index === next.index && prev.t === next.t &&
+    Math.abs(prev.hostWidth - next.hostWidth) < 1 ? prev : next
+  ))
 
   const hostWidth = hover?.hostWidth ?? LOGICAL_WIDTH
   const cursorX = active ? sparklineViewBoxToHostX(active.x, hostWidth, LOGICAL_WIDTH) : hostWidth / 2
@@ -150,17 +162,18 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
           if (hover !== null || count === 0) return
           // Keyboard focus reveals the latest bucket; a mouse focus rings nothing.
           if (typeof event.target.matches === 'function' && !event.target.matches(':focus-visible')) return
-          setHover({ index: count - 1, hostWidth: readHostWidth() })
+          setHover(hoverAt(count - 1))
         }}
         onBlur={() => {
           if (!isTouch) setHover(null)
         }}
         onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
           if (count === 0) return
+          if (event.ctrlKey || event.metaKey || event.altKey) return
           if (event.key === 'Escape') {
             if (hover !== null) {
               event.preventDefault()
-              setHover(null)
+              dismiss()
             }
             return
           }
@@ -171,7 +184,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
           else if (event.key === 'End') next = count - 1
           if (next !== null) {
             event.preventDefault()
-            setHover({ index: next, hostWidth: readHostWidth() })
+            setHover(hoverAt(next))
           }
         }}
         onPointerDown={(event: ReactPointerEvent<HTMLDivElement>) => {
@@ -192,7 +205,6 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
             if (dx > 6 || dy > 6) held.moved = true
             // A vertical drag is the page's scroll, not a reading.
             if (dy > 10 && dy > dx) {
-              gesture.current = null
               dismiss()
               return
             }
