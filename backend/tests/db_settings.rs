@@ -557,6 +557,48 @@ fn transition_complete_and_reset_never_persist_urls() {
     assert!(reset.message.contains("reset"));
 }
 
+#[test]
+fn database_errors_are_named_by_what_went_wrong_without_echoing_details() {
+    use sepia_gateway::db_settings::sanitize_error;
+
+    for (error, expected) in [
+        (
+            "error returned from database: the database system is in recovery mode",
+            "target database is restarting and not accepting connections yet",
+        ),
+        (
+            "error returned from database: the database system is not yet accepting connections",
+            "target database is restarting and not accepting connections yet",
+        ),
+        (
+            "could not extend file \"base/16384/16384.4\": No space left on device (SQLSTATE 53100)",
+            "target database host has no free disk space",
+        ),
+        (
+            "ERROR 1040 (08004): Too many connections",
+            "target database has no free connection slots",
+        ),
+        (
+            "FATAL: remaining connection slots are reserved for non-replication superuser connections",
+            "target database has no free connection slots",
+        ),
+        (
+            "Connection reset by peer",
+            "database server closed the connection",
+        ),
+        (
+            "error communicating with database: password authentication failed for user \"probe\"",
+            "database authentication failed",
+        ),
+        (
+            "postgres://probe-user:hunter2-test-secret@127.0.0.1:1/sepia",
+            "database connection or preflight failed",
+        ),
+    ] {
+        assert_eq!(sanitize_error(error), expected, "{error}");
+    }
+}
+
 #[tokio::test]
 async fn unreachable_remote_preflight_does_not_echo_connection_details() {
     let directory = tempfile::tempdir().unwrap();
