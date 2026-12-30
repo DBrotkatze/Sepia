@@ -91,13 +91,13 @@ export function togglePrivacyKind(policy: PrivacyPolicy, kind: PrivacyKind): Pri
 }
 
 /** The request body for POST /api/v1/settings: only the privacy keys. */
-export function privacyPolicyInput(policy: PrivacyPolicy): Record<string, unknown> {
+export function privacyPolicyInput(policy: PrivacyPolicy, allowlistText?: string): Record<string, unknown> {
   return {
     privacy_enabled: policy.enabled,
     privacy_action: policy.action,
     privacy_restore: policy.restore,
     privacy_kinds: policy.kinds,
-    privacy_allowlist: policy.allowlist,
+    privacy_allowlist: allowlistText === undefined ? policy.allowlist : parseAllowlist(allowlistText),
     privacy_custom_rules: policy.customRules,
   }
 }
