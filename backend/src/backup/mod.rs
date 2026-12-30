@@ -456,7 +456,7 @@ pub fn fail_interrupted_uploads(directory: &Path) {
         } else {
             format!("remote upload failed: {}", failed.join("; "))
         };
-        let _ = write_record(directory, &record);
+        let _ = save_upload_state(directory, &mut record);
     }
 }
 
@@ -1337,6 +1337,46 @@ fn write_record(directory: &Path, record: &BackupRecord) -> Result<(), String> {
         &serde_json::to_vec(record).map_err(|_| "backup record encoding failed")?,
     )
 }
+fn read_record(directory: &Path, id: &str) -> Result<BackupRecord, String> {
+    let bytes = fs::read(record_path(directory, id)?).map_err(|_| "backup not found")?;
+    let record: BackupRecord =
+        serde_json::from_slice(&bytes).map_err(|_| "backup record invalid")?;
+    if record.id != id {
+        return Err("backup record invalid".into());
+    }
+    Ok(record)
+}
+
+/// Serialize record publication with deletion, including the reads that
+/// decide what to keep. Never hold this guard across a job or an await.
+fn lock_records() -> std::sync::MutexGuard<'static, ()> {
+    static RECORDS: Mutex<()> = Mutex::new(());
+    RECORDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn update_record(
+    directory: &Path,
+    id: &str,
+    edit: impl FnOnce(&mut BackupRecord),
+) -> Result<BackupRecord, String> {
+    let _serial = lock_records();
+    let mut latest = read_record(directory, id)?;
+    edit(&mut latest);
+    write_record(directory, &latest)?;
+    Ok(latest)
+}
+
+fn save_upload_state(directory: &Path, record: &mut BackupRecord) -> Result<(), String> {
+    *record = update_record(directory, &record.id, |latest| {
+        latest.remote.clone_from(&record.remote);
+        latest.remotes.clone_from(&record.remotes);
+        latest.error.clone_from(&record.error);
+    })?;
+    Ok(())
+}
+
 pub fn list(directory: &Path) -> Vec<BackupRecord> {
     let Ok(entries) = fs::read_dir(directory.join("backups")) else {
         return Vec::new();
@@ -1629,7 +1669,7 @@ fn plan_remote_copies(
         })
         .collect();
     record.remote = "pending".into();
-    if write_record(directory, record).is_err() {
+    if save_upload_state(directory, record).is_err() {
         record.remote = "failed".into();
         record.error = "backup status could not be saved".into();
         return None;
@@ -1866,7 +1906,7 @@ async fn record_remote_result(
     for (index, stored) in destinations.iter().enumerate() {
         let sent = jobs.begin(&record.id, &stored.id);
         record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive, &sent).await;
-        let _ = write_record(directory, record);
+        let _ = save_upload_state(directory, record);
     }
     let failed: Vec<String> = record
         .remotes
@@ -1885,7 +1925,7 @@ async fn record_remote_result(
     } else {
         format!("remote upload failed: {}", failed.join("; "))
     };
-    let _ = write_record(directory, record);
+    let _ = save_upload_state(directory, record);
 }
 
 pub async fn verify_archive(
@@ -1905,11 +1945,7 @@ async fn verify_archive_checked(
     password: &str,
     job: Option<&Arc<CheckJob>>,
 ) -> Result<BackupRecord, String> {
-    validate_id(id)?;
-    let mut record = list(directory)
-        .into_iter()
-        .find(|r| r.id == id)
-        .ok_or("backup not found")?;
+    read_record(directory, id)?;
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let guard = Cleanup(Some(temp.clone()));
@@ -1955,13 +1991,11 @@ async fn verify_archive_checked(
     {
         return Err(CANCELLED.into());
     }
-    record.verified = true;
-    record.error.clear();
-    write_record(directory, &record)?;
-    Ok(record)
+    update_record(directory, id, |record| record.verified = true)
 }
 pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
     validate_id(id)?;
+    let _serial = lock_records();
     let records = list(directory);
     let rec = records
         .iter()
@@ -1976,6 +2010,7 @@ pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), String> {
+    let _serial = lock_records();
     let records = list(directory);
     let mut keep = std::collections::HashSet::new();
     for r in records.iter().take(2) {
@@ -2032,6 +2067,87 @@ pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_record_cleanup(run: impl Fn(&Path, &str, fn(&Path, &str))) {
+        fn prune(path: &Path, _: &str) {
+            let config = BackupConfig {
+                keep_daily: 1,
+                keep_weekly: 1,
+                keep_monthly: 1,
+                ..Default::default()
+            };
+            apply_retention(path, &config).unwrap();
+        }
+        for cleanup in [prune as fn(&Path, &str), |path, id| {
+            delete(path, id).unwrap()
+        }] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            let backups = path.join("backups");
+            fs::create_dir(&backups).unwrap();
+            let mut ids = Vec::new();
+            for year in [2022, 2021, 2020] {
+                let record = BackupRecord {
+                    id: format!("{year}0101T000000Z-0123456789ab"),
+                    created_at: format!("{year}-01-01T00:00:00Z"),
+                    verified: true,
+                    remote: "uploaded".into(),
+                    ..Default::default()
+                };
+                fs::write(backups.join(format!("{}.sepia", record.id)), b"archive").unwrap();
+                write_record(path, &record).unwrap();
+                ids.push(record.id);
+            }
+            let oldest = ids.pop().unwrap();
+            run(path, &oldest, cleanup);
+
+            let listed: Vec<_> = list(path).into_iter().map(|r| r.id).collect();
+            assert_eq!(listed, ids);
+            assert_eq!(fs::read_dir(&backups).unwrap().count(), 2 * ids.len());
+            for id in ids {
+                for ext in ["json", "sepia"] {
+                    assert!(backups.join(format!("{id}.{ext}")).is_file());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_before_update_does_not_recreate_the_record() {
+        check_record_cleanup(|path, id, cleanup| {
+            let mut stale = read_record(path, id).unwrap();
+            cleanup(path, id);
+            assert_eq!(
+                save_upload_state(path, &mut stale).unwrap_err(),
+                "backup not found"
+            );
+        });
+    }
+
+    #[test]
+    fn cleanup_during_update_waits_for_publication() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        check_record_cleanup(|path, id, cleanup| {
+            thread::scope(|scope| {
+                let (started, ready) = mpsc::channel();
+                let (finished, done) = mpsc::channel();
+                update_record(path, id, |record| {
+                    record.verified = true;
+                    scope.spawn(move || {
+                        started.send(()).unwrap();
+                        cleanup(path, id);
+                        let _ = finished.send(());
+                    });
+                    ready.recv().unwrap();
+                    // Give an unlocked cleaner time to remove both files before publication.
+                    let _ = done.recv_timeout(Duration::from_millis(200));
+                })
+                .unwrap();
+            });
+        });
+    }
+
     #[test]
     fn reading_the_staged_key_keeps_it_until_it_is_cleared() {
         let directory = tempfile::tempdir().unwrap();
