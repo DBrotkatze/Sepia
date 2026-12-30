@@ -1217,3 +1217,87 @@ async fn manual_sync_runs_as_a_job_with_phases() {
         "the last configuration stays"
     );
 }
+
+#[tokio::test]
+async fn promotion_waits_for_a_sync_in_flight_so_its_snapshot_cannot_undo_later_saves() {
+    let upstream = chat_upstream().await;
+    let primary = gateway("primary", None, [11; 32]).await;
+    let replica = gateway("replica", Some("replica"), [12; 32]).await;
+    create_provider(&primary, "mirror", &format!("http://{upstream}")).await;
+    let (_, token) = issue_pairing(&primary, "office").await;
+    let (holding, held) = watch::channel(false);
+    let arrived = Arc::new(Notify::new());
+    let stand_in = held_snapshot_primary(primary.address, held, arrived.clone()).await;
+    let (status, _) = replica
+        .request(
+            reqwest::Method::POST,
+            "/api/v1/site/pair",
+            json!({"primary_url":format!("http://{stand_in}"),"token":token,"confirm":false}),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    // A manual sync is in its snapshot stage, held at the stand-in, when
+    // the administrator promotes the replica.
+    holding.send_replace(true);
+    let (status, _) = replica.sync_now().await;
+    assert_eq!(status, 202);
+    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+        .await
+        .expect("the sync asks for the snapshot");
+    let (address, cookie) = (replica.address, replica.cookie.clone());
+    let promotion = tokio::spawn(async move {
+        let response = reqwest::Client::new()
+            .request(
+                reqwest::Method::PUT,
+                format!("http://{address}/api/v1/site/promote"),
+            )
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        (
+            response.status().as_u16(),
+            response.json::<Value>().await.unwrap(),
+        )
+    });
+
+    // The promotion does not answer while the cycle is in flight: the
+    // snapshot it is downloading still describes the replica's configuration.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !promotion.is_finished(),
+        "the promotion answered while the snapshot was still held"
+    );
+    assert_eq!(
+        replica.store.site_role().await,
+        sepia_gateway::replication::SiteRole::Replica
+    );
+
+    // Released, the cycle applies its snapshot to the replica, then the
+    // promotion goes through.
+    holding.send_replace(false);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(10), promotion)
+        .await
+        .expect("the promotion ends with the sync cycle")
+        .unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["role"], "primary", "{body}");
+    assert_eq!(
+        replica.store.site_role().await,
+        sepia_gateway::replication::SiteRole::Primary
+    );
+    assert_eq!(replica.store.providers().await.unwrap().len(), 1);
+
+    // What the promoted site saves is its own: nothing mirrors a snapshot
+    // over it afterwards.
+    let own = create_provider(&replica, "own", &format!("http://{upstream}")).await;
+    let (status, body) = replica.sync_now().await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], "not_a_replica", "{body}");
+    assert!(
+        replica.store.provider(own).await.is_ok(),
+        "the provider saved after the promotion is gone"
+    );
+    assert_eq!(replica.store.providers().await.unwrap().len(), 2);
+}

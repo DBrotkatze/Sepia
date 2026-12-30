@@ -776,6 +776,11 @@ async fn site_promote(
     if let Some(response) = admin_only(&session) {
         return response;
     }
+    // A sync cycle in flight would still apply the primary's snapshot after
+    // the promotion and drop whatever this site saved as a primary in
+    // between. The promotion waits for the cycle to end; the next cycle
+    // finds no replica link and does nothing.
+    let _turn = crate::site_sync::sync_turn().await;
     match state.store.promote_to_primary().await {
         Ok(()) => Json(json!({"role": "primary", "link": null})).into_response(),
         Err(message) => site_internal_error(message),
