@@ -53,7 +53,7 @@ export function splitExcludedProviders(
   return { valid, missing }
 }
 export function parseTokenLimit(value: string) {
-  const normalized = value.trim().toLowerCase().replace(/,/g, '')
+  const normalized = value.trim().toLowerCase().replace(/,/g, '').replace('億', '亿')
   if (!normalized) return null
   const match = normalized.match(/^(\d+(?:\.\d+)?)(w|万|亿)?$/)
   if (!match) throw new Error('Invalid Token limit')

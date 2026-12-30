@@ -7,13 +7,21 @@ const defaults = { name: 'bot', customValue: '', maxAmount: '', tokenLimit: '', 
 
 test('accepts human-friendly token limits', () => {
   assert.equal(parseTokenLimit('100w'), 1000000)
-  assert.equal(parseTokenLimit('5亿'), 500000000)
+  assert.equal(parseTokenLimit('100万'), 1000000)
   assert.equal(parseTokenLimit('1000000'), 1000000)
   assert.equal(parseTokenLimit(''), null)
 })
 
+test('Chinese and Japanese hundred-million units use the same token limit multiplier', () => {
+  for (const unit of ['亿', '億']) {
+    assert.equal(parseTokenLimit(`5${unit}`), 500000000)
+    assert.equal(parseKeyPolicy({ ...defaults, tokenLimit: `1.5${unit}` }).tokenLimit, 150000000)
+  }
+})
+
 test('rejects invalid token limits', () => {
   assert.throws(() => parseTokenLimit('many'), /Token/)
+  assert.throws(() => parseTokenLimit('5億万'), /Token/)
 })
 
 test('defaults to no per-model quotas', () => {
