@@ -1,3 +1,4 @@
+import { ApiError } from './api.ts'
 import type { RouteRule } from './workspace'
 
 /** A route patch, or a function computing one from the latest committed/pending route. */
@@ -8,23 +9,30 @@ type Entry = {
   edited: Partial<RouteRule>
   /** Optimistic route: latest committed state plus every pending edit. */
   current: RouteRule
-  /** There are edits not yet included in a save call. */
+  /** Full form snapshots are FIFO. Later card edits can still coalesce. */
+  submissions: RouteRule[]
   pending: Partial<RouteRule> | null
   saving: boolean
+  /** Only the latest submission may close the form after reconciliation. */
+  onSaved?: (earlierWriteFailed: boolean) => void
 }
 
 type RouteUpdateQueueOptions = {
   save: (route: RouteRule, changes: Partial<RouteRule>) => Promise<void>
   reload: () => Promise<void>
   onChange?: (overlays: ReadonlyMap<number, RouteRule>) => void
-  onError?: (cause: unknown) => void
+  onError?: (cause: unknown, routeName?: string) => void
+}
+
+function accessDenied(cause: unknown) {
+  return cause instanceof ApiError && (cause.status === 401 || cause.status === 403)
 }
 
 /**
  * Serializes and coalesces full-route PUTs per route. Each save is built from
- * the latest committed or pending route, additional edits during a save merge
+ * the latest committed or pending route, additional card edits during a save merge
  * into one follow-up save, server refreshes rebase pending edits rather than
- * discarding them, and a failed save drops the optimistic state and re-reads.
+ * discarding them, and a failed save is reconciled before the next form.
  */
 export class RouteUpdateQueue {
   private entries = new Map<number, Entry>()
@@ -49,20 +57,27 @@ export class RouteUpdateQueue {
 
   /**
    * Apply an edit immediately against the latest route state, expose it as an
-   * overlay, and queue a save. Rapid edits on the same route coalesce.
+   * overlay, and queue a save. Explicit form submissions (onSaved) must
+   * persist even when they match the values from when the editor opened.
    */
-  enqueue(route: RouteRule, edit: RouteEdit): void {
+  enqueue(route: RouteRule, edit: RouteEdit, onSaved?: Entry['onSaved']): void {
     const id = route.id
     const existing = this.entries.get(id)
     const current = existing?.current ?? route
     const patch = typeof edit === 'function' ? edit(current) : edit
     const next = { ...current, ...patch }
-    if (JSON.stringify(next) === JSON.stringify(current)) return
-    const entry = existing ?? { edited: {}, current: route, pending: null, saving: false }
+    if (!onSaved && JSON.stringify(next) === JSON.stringify(current)) return
+    const entry: Entry = existing ?? { edited: {}, current: route, submissions: [], pending: null, saving: false }
     if (!existing) this.entries.set(id, entry)
     entry.current = next
     entry.edited = { ...entry.edited, ...patch }
-    entry.pending = { ...entry.pending, ...patch }
+    if (onSaved) {
+      entry.submissions.push(next)
+      entry.onSaved = onSaved
+      entry.pending = null // The snapshot already includes pending card edits.
+    } else {
+      entry.pending = { ...entry.pending, ...patch }
+    }
     this.publish()
     if (!entry.saving) this.schedule(id)
   }
@@ -107,40 +122,41 @@ export class RouteUpdateQueue {
     const entry = this.entries.get(id)
     if (!entry || entry.saving) return
     entry.saving = true
+    let earlierWriteFailed = false
+    const discard = () => {
+      if (this.entries.get(id) !== entry) return
+      this.entries.delete(id)
+      this.publish()
+    }
     try {
       while (this.entries.get(id) === entry) {
-        if (entry.pending) {
-          const changes = entry.pending
-          entry.pending = null
-          const target = entry.current
+        const submission = entry.submissions.shift()
+        const changes = submission ?? entry.pending
+        if (changes) {
+          if (!submission) entry.pending = null
+          const route = submission ?? entry.current
           try {
-            await this.options.save(target, changes)
+            await this.options.save(route, changes)
+            continue
           } catch (cause) {
-            // Drop pending edits and re-read the authoritative route.
-            if (this.entries.get(id) === entry) this.entries.delete(id)
-            this.publish()
-            this.options.onError?.(cause)
-            try {
-              await this.options.reload()
-            } catch (reloadCause) {
-              this.options.onError?.(reloadCause)
-            }
-            return
+            // The failed write was already consumed. Only a later complete
+            // form can stand on its own after a failed optimistic edit.
+            earlierWriteFailed = true
+            if (accessDenied(cause) || !entry.submissions.length) discard()
+            this.options.onError?.(cause, route.name)
           }
-          continue
         }
-        // No unsent edits: reconcile the optimistic state with the server once.
+        // Read back after a failure or after the last successful write.
         try {
           await this.options.reload()
         } catch (cause) {
           this.options.onError?.(cause)
-          if (this.entries.get(id) === entry) this.entries.delete(id)
-          this.publish()
-          return
+          if (accessDenied(cause) || (!entry.pending && !entry.submissions.length)) discard()
+          continue
         }
-        if (!entry.pending) {
-          if (this.entries.get(id) === entry) this.entries.delete(id)
-          this.publish()
+        if (this.entries.get(id) === entry && !entry.pending && !entry.submissions.length) {
+          discard()
+          entry.onSaved?.(earlierWriteFailed)
           return
         }
       }
