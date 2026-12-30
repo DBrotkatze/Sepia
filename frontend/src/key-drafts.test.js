@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { mapProvider, providerInput } from './api.ts'
-import { applyKeyScopeDetection, detectedKeyScope, invalidateEndpointKeys, planProviderKeySave, updateProviderKeyValue } from './key-drafts.ts'
+import { detectedKeyScope, planProviderKeySave, providerTestTargets, updateProviderKeyValue } from './key-drafts.ts'
 
 const remoteProvider = {
   id: 7,
@@ -24,10 +24,9 @@ const endpointDraftsWithSecond = [
 const storedKey = {
   id: 1,
   value: '',
-  sourceRevision: 0,
   configured: true,
   models: ['m'],
-  error: null,
+  scopeError: null,
   check: null,
   probe: null,
   endpointId: 100,
@@ -36,10 +35,9 @@ const storedKey = {
 const addedKey = {
   id: 2,
   value: 'added',
-  sourceRevision: 0,
   configured: false,
   models: ['m2'],
-  error: null,
+  scopeError: null,
   check: null,
   probe: null,
   endpointId: 100,
@@ -56,80 +54,17 @@ test('a limited scope starts from the provider models the key itself can see', (
   assert.deepEqual(detectedKeyScope(['m'], ['other']), [])
 })
 
-test('late key detection cannot replace or drop a manual scope update on save', () => {
-  const provider = mapProvider(remoteProvider)
-  const edited = { ...storedKey, models: ['m2'] }
-  for (const models of [['m', 'm2'], ['m']]) {
-    const drafts = applyKeyScopeDetection([edited], storedKey, { models, error: null })
-    const plan = planProviderKeySave(drafts, endpointDrafts, 'single', [], true)
-    const wire = providerInput(provider, plan.wireKeys, plan.removed)
-    assert.deepEqual(wire.key_updates, [{ id: 11, models: ['m2'] }])
-  }
-})
-
-test('replacing a key during detection saves the replacement and the manual scope together', () => {
-  const start = { ...storedKey, models: ['m', 'm2'] }
-  const replaced = updateProviderKeyValue([start], start.id, 'replacement')
-  const drafts = applyKeyScopeDetection(replaced, start, { models: ['m2'], error: null })
-  const plan = planProviderKeySave(drafts, endpointDrafts, 'single', [], true)
-  const wire = providerInput(mapProvider(remoteProvider), plan.wireKeys, plan.removed)
-  assert.deepEqual(wire.key_replacements, [{ key_id: 11, secret: 'replacement' }])
-  assert.deepEqual(wire.key_updates, [{ id: 11, models: ['m', 'm2'] }])
-})
-
-test('editing an address invalidates detection only for keys at that endpoint', () => {
-  const start = { ...storedKey, models: ['m', 'm2'] }
-  const other = { ...addedKey, endpointId: 200 }
-  const edited = invalidateEndpointKeys([start, other], start.endpointId)
-  const drafts = applyKeyScopeDetection(edited, start, { models: ['m2'], error: null })
-  const endpoints = [{ ...endpointDrafts[0], endpoint: 'http://new.test/v1' }, endpointDraftsWithSecond[1]]
-  const plan = planProviderKeySave(drafts, endpoints, 'unified', [], true)
-  const wire = providerInput(mapProvider(remoteProvider), plan.wireKeys, plan.removed)
-  assert.deepEqual(wire.key_updates, [{ id: 11, models: ['m', 'm2'] }])
-  assert.deepEqual(applyKeyScopeDetection(drafts, other, { models: ['m'], error: null })[1].models, ['m'])
-})
-
-test('changing a key or its address clears old errors and ignores late failures', () => {
-  const start = { ...storedKey, error: 'previous error' }
-  const replaced = updateProviderKeyValue([start], start.id, 'replacement')
-  const restored = updateProviderKeyValue(replaced, start.id, '')
-  const moved = invalidateEndpointKeys([start], start.endpointId)
-  for (const drafts of [replaced, restored, moved]) {
-    assert.equal(drafts[0].error, null)
-    assert.equal(applyKeyScopeDetection(drafts, start, { error: 'late failure' })[0], drafts[0])
-  }
-})
-
-test('clearing, unchecking all or reselecting the same models invalidates pending detection', () => {
-  for (const models of [null, [], ['m']]) {
-    const edited = { ...storedKey, models }
-    assert.equal(applyKeyScopeDetection([edited], storedKey, { models: ['m2'], error: null })[0], edited)
-    assert.equal(applyKeyScopeDetection([edited], storedKey, { error: 'boom' })[0], edited)
-  }
-})
-
-test('detection fills only the unchanged limited row and keeps its scope on failure', () => {
-  const limited = { ...storedKey, models: [] }
-  const other = { ...addedKey, models: limited.models }
-  const detected = applyKeyScopeDetection([limited, other], limited, { models: ['m2'], error: null })
-  assert.deepEqual(detected[0].models, ['m2'])
-  assert.equal(detected[1], other)
-  const failed = applyKeyScopeDetection(detected, detected[0], { error: 'boom' })
-  assert.deepEqual(failed[0].models, ['m2'])
-  assert.equal(failed[0].error, 'boom')
-})
-
 test('editing a stored key value preserves its model scope and clears feedback', () => {
   const withFeedback = {
     ...storedKey,
-    error: 'boom',
+    scopeError: 'boom',
     check: { ok: true, models: ['m'], latency_ms: 10, error: null },
     probe: { ok: true, model: 'm', latency_ms: 10, endpoint: '', error: null },
   }
   const typed = updateProviderKeyValue([withFeedback], 1, 'replacement')
   assert.equal(typed[0].value, 'replacement')
   assert.deepEqual(typed[0].models, ['m'])
-  assert.equal(typed[0].error, null)
+  assert.equal(typed[0].scopeError, null)
   assert.equal(typed[0].check, null)
   assert.equal(typed[0].probe, null)
   const cleared = updateProviderKeyValue(typed, 1, '')
@@ -254,4 +189,29 @@ test('dropping an endpoint in single mode removes its stored keys once', () => {
   assert.deepEqual(plan.removed, [12])
   const explicit = planProviderKeySave([storedKey, secondKey], endpointDraftsWithSecond, 'single', [12], true)
   assert.deepEqual(explicit.removed, [12])
+})
+
+test('saving an unchanged unrestricted scope omits the update, an explicit empty selection does not', () => {
+  const provider = mapProvider(remoteProvider)
+  const save = (models) => {
+    const draft = { ...storedKey, storedId: 12, models }
+    const plan = planProviderKeySave([draft], endpointDrafts, 'single', [], true)
+    return providerInput(provider, plan.wireKeys, plan.removed).key_updates
+  }
+  assert.deepEqual(save(null), [])
+  assert.deepEqual(save([]), [{ id: 12, models: [] }])
+  assert.deepEqual(save(['m']), [{ id: 12, models: ['m'] }])
+})
+
+test('batch tests use visible addresses and skip empty new rows and unbound addresses', () => {
+  const second = { ...addedKey, id: 3, endpointId: 200 }
+  const blank = { ...addedKey, id: 4, value: '  ' }
+  const rows = [storedKey, addedKey, second, blank]
+  const targets = (visible, plugin = false) => providerTestTargets(rows, visible, plugin).map((row) => row.id)
+  assert.deepEqual(targets(endpointDraftsWithSecond), [1, 2, 3])
+  assert.deepEqual(targets(endpointDrafts), [1, 2])
+  assert.deepEqual(providerTestTargets([second, blank], endpointDrafts, false), [])
+  const incomplete = [...endpointDrafts, { id: 200, endpoint: '  ' }]
+  assert.deepEqual(targets(incomplete), [1, 2])
+  assert.deepEqual(targets(incomplete, true), [1, 2, 3])
 })

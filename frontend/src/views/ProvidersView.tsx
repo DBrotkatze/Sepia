@@ -294,10 +294,11 @@ export function ProvidersView() {
         }}
         provider={editing}
         onSave={save}
-        onTest={async (provider, keyId, secret) =>
+        onTest={async (provider, keyId, secret, signal) =>
           (
             await api<{ models: string[] }>(`/api/v1/providers/${provider.id}/test`, {
               method: 'POST',
+              signal,
               body: JSON.stringify({
                 protocol: provider.type,
                 endpoint: provider.endpoint,

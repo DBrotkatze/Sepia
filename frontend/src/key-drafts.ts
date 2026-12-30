@@ -1,10 +1,9 @@
 export type ProviderKeyDraftState<Check = unknown, Probe = unknown> = {
   id: number
   value: string
-  sourceRevision: number
   configured: boolean
   models: string[] | null
-  error: string | null
+  scopeError: string | null
   check: Check | null
   probe: Probe | null
   endpointId: number
@@ -23,25 +22,27 @@ export type ProviderKeyWireDraft = {
   endpointId: number
 }
 
-// Keep the selected models, but invalidate requests even if the operator
-// restores the original key or address before detection finishes.
-function resetKeySource<Check, Probe>(key: ProviderKeyDraftState<Check, Probe>, value = key.value) {
-  return { ...key, value, sourceRevision: key.sourceRevision + 1, error: null, check: null, probe: null }
+// Only test rows with a usable address and a stored or newly entered key.
+// A blank secondary address must never fall back to the first address.
+export function providerTestTargets<Key extends ProviderKeyDraftState>(
+  keys: Key[],
+  visibleEndpoints: { id: number; endpoint: string }[],
+  viaPlugin: boolean,
+): Key[] {
+  const ids = new Set(visibleEndpoints.filter((entry) => viaPlugin || entry.endpoint.trim()).map((entry) => entry.id))
+  return keys.filter((key) => ids.has(key.endpointId) && (key.storedId !== null || key.value.trim()))
 }
 
+// Typing into a key field only changes the value: a stored key's detected
+// model scope survives both editing and clearing the input back to blank.
 export function updateProviderKeyValue<Check, Probe>(
   drafts: ProviderKeyDraftState<Check, Probe>[],
   id: number,
   value: string,
 ): ProviderKeyDraftState<Check, Probe>[] {
-  return drafts.map((key) => key.id === id ? resetKeySource(key, value) : key)
-}
-
-export function invalidateEndpointKeys<Check, Probe>(
-  drafts: ProviderKeyDraftState<Check, Probe>[],
-  endpointId: number,
-): ProviderKeyDraftState<Check, Probe>[] {
-  return drafts.map((key) => key.endpointId === endpointId ? resetKeySource(key) : key)
+  return drafts.map((key) =>
+    key.id === id ? { ...key, value, scopeError: null, check: null, probe: null } : key,
+  )
 }
 
 // A key can only serve the provider models its own catalog lists, so a
@@ -50,21 +51,6 @@ export function invalidateEndpointKeys<Check, Probe>(
 export function detectedKeyScope(catalog: string[], detected: string[]): string[] {
   const available = new Set(detected)
   return catalog.filter((model) => available.has(model))
-}
-
-// Checkbox edits replace the scope array. Both the scope and its source
-// must still match for a detection result or error to apply.
-export function applyKeyScopeDetection<Check, Probe>(
-  drafts: ProviderKeyDraftState<Check, Probe>[],
-  atStart: ProviderKeyDraftState<Check, Probe>,
-  result: { models?: string[]; error: string | null },
-): ProviderKeyDraftState<Check, Probe>[] {
-  return drafts.map((key) =>
-    key.id === atStart.id && key.sourceRevision === atStart.sourceRevision &&
-    key.models !== null && key.models === atStart.models
-      ? { ...key, ...result }
-      : key,
-  )
 }
 
 // A stored key with a non-empty value is replaced in place by its stored id
