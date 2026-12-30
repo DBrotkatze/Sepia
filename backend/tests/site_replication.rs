@@ -140,7 +140,7 @@ async fn held_snapshot_primary(
             if path.ends_with("/replica/snapshot") && *holding.borrow() {
                 arrived.notify_one();
                 let mut holding = holding;
-                while !*holding.borrow() {
+                while *holding.borrow() {
                     if holding.changed().await.is_err() {
                         break;
                     }
