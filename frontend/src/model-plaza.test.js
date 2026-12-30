@@ -280,6 +280,52 @@ test('groupFamilies keeps dated snapshots under one trunk and strips date from t
   assert.deepEqual(v4.variants.map((model) => model.model), ['deepseek-v4-flash-0731'])
 })
 
+test('attached snapshots merge only on real Gregorian dates, including leap centuries', () => {
+  const stem = '文心4模型'
+  const valid = ['20240229', '20000229', '20241022']
+  const invalid = ['20230229', '20240431', '19000229', '21000229', '20240015', '20240100']
+  const models = ['', ...valid, ...invalid].map((suffix) => ({
+    model: stem + suffix, base_model: stem,
+    metadata: meta({ display_name: stem + suffix }), channels: [channel()],
+  }))
+  const families = groupFamilies(mapCatalog(models))
+  assert.equal(families.length, invalid.length + 1)
+  const trunk = families.find((family) => family.base === stem)
+  assert.deepEqual(trunk.variants.map((item) => item.model).sort(), ['', ...valid].map((s) => stem + s).sort())
+  for (const suffix of invalid) {
+    const family = families.find((item) => item.base === stem + suffix)
+    assert.equal(family.displayName, stem + suffix)
+    assert.equal(family.variants.length, 1)
+  }
+})
+
+test('calendar validation agrees for family keys and metadata titles with default or custom suffixes', () => {
+  const cases = [
+    ['gpt-4o-20249999', 'GPT-4o 20249999', false],
+    ['gpt-4o20249999', 'GPT-4o20249999', false],
+    ['gpt-4o-2024-04-31', 'GPT-4o 2024-04-31', false],
+    ['gpt-4o-2023-02-29', 'GPT-4o-2023-02-29', false],
+    ['gpt-4o-v2024', 'GPT-4o-v2024', false],
+    ['gpt-4o-2024-11-20', 'GPT-4o 2024-11-20', true],
+    ['gpt-4o-2024-02-29', 'GPT-4o-2024-02-29', true],
+    ['gpt-4o20240229', 'GPT-4o20240229', true],
+    ['gpt-4o-0229', 'GPT-4o 0229', true],
+    ['gpt-4o-0431', 'GPT-4o 0431', false],
+    ['gpt-4o-230229', 'GPT-4o 230229', false],
+    ['gpt-4o-240229', 'GPT-4o 240229', true],
+  ]
+  for (const [model, title, merges] of cases) {
+    const catalog = mapCatalog([{
+      model, base_model: 'gpt-4o', metadata: meta({ display_name: title }), channels: [channel()],
+    }])
+    for (const rules of [{}, { functionalSuffixes: ['-cc'] }]) {
+      const [family] = groupFamilies(catalog, rules)
+      assert.equal(family.base, merges ? 'gpt-4o' : model, model)
+      assert.equal(family.displayName, merges ? 'GPT-4o' : title, model)
+    }
+  }
+})
+
 test('explicit canonical names keep their own families and unmapped dated variants still merge', () => {
   const families = groupFamilies(mapCatalog([
     {
@@ -374,6 +420,31 @@ test('modelKind classifies by naming convention', () => {
   assert.equal(modelKind('whisper-1'), 'audio')
   assert.equal(modelKind('sora-2'), 'video')
   assert.equal(modelKind('kimi-k3'), 'chat')
+})
+
+test('namespaced media keep their badge kind in filters and their original id in results', () => {
+  const media = [
+    ['openai/whisper-1', 'audio'],
+    ['openai/dall-e-3', 'image'],
+    ['openai/sora-2', 'video'],
+    ['video/vendor/gpt-x', 'chat'],
+  ]
+  const families = groupFamilies(media.map(([model]) => ({ model, channels: [{ provider: 'alpha' }] })))
+  for (const [model, kind] of media) {
+    const matches = filterFamilies(families, [], { query: '', kind })
+    assert.deepEqual(matches.map((family) => modelKind(family.base)), [kind])
+    assert.equal(matches[0].variants[0].model, model)
+    assert.equal(modelKind(model), kind)
+  }
+})
+
+test('an explicit family mapping determines the kind shown and filtered', () => {
+  const families = groupFamilies([{ model: 'studio-v2', channels: [{ provider: 'alpha' }] }], {
+    explicitMappings: [{ variant: 'studio-v2', canonical: 'sora-2' }],
+  })
+  assert.equal(modelKind(families[0].base), 'video')
+  assert.equal(filterFamilies(families, [], { query: '', kind: 'video' }).length, 1)
+  assert.equal(filterFamilies(families, [], { query: '', kind: 'chat' }).length, 0)
 })
 
 test('filterFamilies combines query, kind, group, provider, routable and availability', () => {

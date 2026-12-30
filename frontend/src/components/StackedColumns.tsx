@@ -225,6 +225,7 @@ export function StackedColumns({
   const columnsRef = useRef<HTMLDivElement | null>(null)
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return
     // A key pressed on a pinned readout's row belongs to that button; Escape lets the reading go
     // and hands focus back to the plot first.
     if (isInReadout(event.target)) {

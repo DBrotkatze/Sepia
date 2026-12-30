@@ -12,21 +12,11 @@ import {
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { api } from '../api'
-import { pluginConfigRequest } from '../plugin-config'
+import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
+import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
+import { createPluginEditors, type PluginEditor } from '../plugin-editor'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
-
-type ConfigSchema = {
-  type?: string
-  properties?: Record<string, { type?: string; description?: string; default?: unknown }>
-}
-
-/** The install job an accepted package starts (`POST /plugins/install` → `202`). */
-type InstallJob = {
-  startedAt: string
-  phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
-  error: string
-}
 
 // How long to wait before reading the install job again.
 const INSTALL_POLL_MS = 1500
@@ -54,7 +44,8 @@ function parseInstallJob(raw: unknown): InstallJob | null {
   }
 }
 
-function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) {
+function ConfigEditor({ editor, onClose }: { editor: PluginEditor; onClose: () => void }) {
+  const { plugin } = editor
   const { notify, run } = useWorkspace()
   const t = useTranslation()
   const schema = plugin.configSchema as ConfigSchema
@@ -78,7 +69,7 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
     const outcome = pluginConfigRequest(plugin.config, properties, draft)
     if (!outcome) return
     if ('issue' in outcome) {
-      notify(t(outcome.issue))
+      notify(outcome.issue === 'pluginConfigIntegerInvalid' ? t(outcome.issue, { field: outcome.field }) : t(outcome.issue))
       return
     }
     setSaving(true)
@@ -87,13 +78,14 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
         api(`/api/v1/plugins/${plugin.id}/config`, {
           method: 'PUT',
           body: JSON.stringify(outcome.request),
-        }), ['plugins'],
+        }), ['plugins'], editor.isCurrent,
       )
+      if (!editor.isCurrent()) return
       notify(t('pluginConfigSaved'))
       onClose()
     } catch (cause) {
+      if (!editor.isCurrent()) return
       notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
       setSaving(false)
     }
   }
@@ -214,7 +206,12 @@ export function PluginsView() {
   // The running install's phase, shown as the button's label and status line.
   const [installPhase, setInstallPhase] = useState<TranslationKey | ''>('')
   const [installFailure, setInstallFailure] = useState('')
-  const [configTarget, setConfigTarget] = useState<Plugin | null>(null)
+  const [configEditors] = useState(createPluginEditors)
+  const [configTarget, setConfigTarget] = useState<PluginEditor | null>(null)
+  const closeConfig = () => {
+    configEditors.close()
+    setConfigTarget(null)
+  }
   const [uiTarget, setUiTarget] = useState<Plugin | null>(null)
   const [uninstallTarget, setUninstallTarget] = useState<Plugin | null>(null)
   const [busyId, setBusyId] = useState('')
@@ -227,8 +224,9 @@ export function PluginsView() {
     alive.current = true
     return () => {
       alive.current = false
+      configEditors.close()
     }
-  }, [])
+  }, [configEditors])
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -255,6 +253,7 @@ export function PluginsView() {
       const form = new FormData()
       form.append('package', packageFile)
       let job = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
+      let emptyPolls = 0
       // The gateway validates, migrates, stores and reloads the plugin as a
       // job; follow it to its end.
       while (job && job.phase !== 'done' && job.phase !== 'failed') {
@@ -262,7 +261,15 @@ export function PluginsView() {
         await new Promise((resume) => setTimeout(resume, INSTALL_POLL_MS))
         if (!alive.current) return
         const next = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { cache: 'no-store' }))
-        if (next && next.startedAt === job.startedAt) job = next
+        if (!alive.current) return
+        const poll = nextInstallPoll(job, next, emptyPolls)
+        if (!poll) {
+          await refresh(undefined, ['plugins'])
+          notify(t('pluginInstallStatusUnknown'))
+          return
+        }
+        job = poll.job
+        emptyPolls = poll.emptyPolls
       }
       if (job?.phase === 'failed') {
         // A failed migration stored nothing: the installed version is unchanged.
@@ -404,7 +411,7 @@ export function PluginsView() {
                     className="button text-button"
                     title={t('pluginConfigure')}
                     disabled={!canManage}
-                    onClick={() => setConfigTarget(plugin)}
+                    onClick={() => setConfigTarget(configEditors.open(plugin))}
                   >
                     <Settings2 size={15} />
                     <span>{t('pluginConfigure')}</span>
@@ -482,12 +489,12 @@ export function PluginsView() {
 
       <Modal
         open={canManage && configTarget !== null}
-        onClose={() => setConfigTarget(null)}
-        title={configTarget ? `${t('pluginConfigure')} · ${configTarget.name}` : ''}
+        onClose={closeConfig}
+        title={configTarget ? `${t('pluginConfigure')} · ${configTarget.plugin.name}` : ''}
         description={t('pluginConfigDescription')}
       >
         {configTarget && (
-          <ConfigEditor plugin={configTarget} onClose={() => setConfigTarget(null)} />
+          <ConfigEditor key={configTarget.id} editor={configTarget} onClose={closeConfig} />
         )}
       </Modal>
 

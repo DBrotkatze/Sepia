@@ -68,11 +68,27 @@ export function isReservedHeader(name: string) {
   return RESERVED_HEADERS.includes(name.trim().toLowerCase())
 }
 
+function expandReplacement(template: string, captures: Array<string | undefined>, groups?: Record<string, string | undefined>): string {
+  // Rust regex scans left to right. Consume $$ before references, and
+  // leave a dollar literal if it starts neither a braced nor an ASCII name.
+  return template.replace(/\$(?:\$|\{([^}]*)\}|([A-Za-z0-9_]+))/g, (reference, braced, bare) => {
+    if (reference === '$$') return '$'
+    const name = braced ?? bare
+    return (/^\+?\d+$/.test(name) ? captures[Number(name)] : groups?.[name]) ?? ''
+  })
+}
+
 export function testRegex(pattern: string, replacement: string, sample: string) {
-  // The gateway substitutes ${1} and ${name}; browsers only understand $1 and
-  // $<name>, so translate before previewing to mirror the server result.
-  const browser = replacement.replace(/\$\{(\d+)\}/g, '$$$1').replace(/\$\{(\w+)\}/g, '$<$1>')
-  return sample.replace(new RegExp(pattern, 'g'), browser)
+  return sample.replace(new RegExp(pattern, 'g'), (...args: unknown[]) => {
+    // JS passes [full match, ...captures, offset, input, groups?]. Keep
+    // index zero and never expose offset or input as an out-of-range group.
+    const last = args[args.length - 1]
+    const groups = last && typeof last === 'object'
+      ? last as Record<string, string | undefined>
+      : undefined
+    const captures = args.slice(0, groups ? -3 : -2) as Array<string | undefined>
+    return expandReplacement(replacement, captures, groups)
+  })
 }
 
 function isUnsafeNumber(value: number): boolean {

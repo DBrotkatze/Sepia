@@ -19,6 +19,7 @@ import {
   selectableModes,
   transitionEventName,
   transitionPhaseLabels,
+  transitionSession,
   validateDatabaseTarget,
   type DatabaseKind,
   type DatabaseMode,
@@ -220,7 +221,7 @@ export function DatabaseSection() {
         body: JSON.stringify(databaseSwitchRequest(prepared.transitionId, Boolean(prepared.bootstrapToken) && bootstrapSaved)),
       })
       const accepted = parseSwitchAccepted(raw, prepared.transitionId)
-      rememberTransition(sessionStorage, accepted.transitionId)
+      rememberTransition(transitionSession, accepted.transitionId)
       window.dispatchEvent(new Event(transitionEventName))
       setConfirmation(null)
       setModalError('')

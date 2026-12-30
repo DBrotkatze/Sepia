@@ -221,8 +221,7 @@ function HeatPopup({
       onClose()
     }
     const dismissEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      onClose()
+      if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) onClose()
     }
     document.addEventListener('pointerdown', dismissOutside, true)
     document.addEventListener('keydown', dismissEscape)
@@ -683,6 +682,7 @@ export function OverviewTokenHeatmap({
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!resolvedFocus) return
+    if (event.ctrlKey || event.metaKey || event.altKey) return
     if (!(event.target instanceof Element) || !event.target.matches('[role="gridcell"]')) return
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()

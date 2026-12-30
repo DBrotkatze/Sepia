@@ -6,12 +6,13 @@ import { ArrowDown, ArrowUp, ChevronRight, Receipt } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useLocale, useTranslation } from '../workspace'
 import { chartTimeLabel } from '../analytics'
-import { formatCostMicros, formatCount } from '../usage'
+import { formatCount } from '../usage'
 import {
   changeTrend,
   costCaption,
   formatChange,
   formatFull,
+  formatOverviewCost,
   formatPercent,
   formatPerRequest,
   formatRateCompact,
@@ -44,6 +45,7 @@ export type TileData = {
   tpm: number | null
   cacheRate: number | null
   points: TrendPoint[]
+  usagePoints: TrendPoint[]
   bucketMinutes: number
   /** Comparison against the previous window; null when the comparison is off or unavailable. */
   deltas: { requests: Change; tokens: Change; cost: Change } | null
@@ -199,7 +201,7 @@ export function OverviewTile({
           </div>
           <Sparkline
             ariaLabel={t('dashTotalTokens')}
-            samples={data.points.map((point) => ({ t: at(point), value: point.tokens }))}
+            samples={data.usagePoints.map((point) => ({ t: at(point), value: point.tokens }))}
             tone="accent"
             height={64}
             label={time}
@@ -233,7 +235,7 @@ export function OverviewTile({
           </div>
           <Sparkline
             ariaLabel={t('dashTpm')}
-            samples={data.points.map((point) => ({ t: at(point), value: point.tokens / data.bucketMinutes }))}
+            samples={data.usagePoints.map((point) => ({ t: at(point), value: point.tokens / data.bucketMinutes }))}
             tone="warn"
             height={44}
             label={time}
@@ -251,7 +253,7 @@ export function OverviewTile({
           </div>
           <Sparkline
             ariaLabel={t('dashCacheRate')}
-            samples={data.points.map((point) => ({ t: at(point), value: point.input > 0 ? (point.cacheRead / point.input) * 100 : null, weight: point.input }))}
+            samples={data.usagePoints.map((point) => ({ t: at(point), value: point.input > 0 ? (point.cacheRead / point.input) * 100 : null, weight: point.input }))}
             tone="neutral"
             height={44}
             fit={CACHE_RATE_FIT}
@@ -269,8 +271,8 @@ export function OverviewTile({
           link={<TileLink onClick={onOpenReceipt} icon={<Receipt size={12} aria-hidden="true" />}>{t('dashReceiptOpen')}</TileLink>}
         >
           <div className="ov-tile-value">
-            {formatCostMicros(data.costMicros)}
-            {data.deltas && <Delta change={data.deltas.cost} previous={data.previous?.costMicros ?? null} format={formatCostMicros} tip={tip} />}
+            {formatOverviewCost(data.costMicros)}
+            {data.deltas && <Delta change={data.deltas.cost} previous={data.previous?.costMicros ?? null} format={formatOverviewCost} tip={tip} />}
           </div>
           <div className="ov-tile-caption">
             {caption.kind === 'per_request' ? (
@@ -298,11 +300,11 @@ export function OverviewTile({
           </div>
           <Sparkline
             ariaLabel={t('dashTotalCost')}
-            samples={data.points.map((point) => ({ t: at(point), value: point.costMicros / 1_000_000 }))}
+            samples={data.usagePoints.map((point) => ({ t: at(point), value: point.costMicros / 1_000_000 }))}
             tone="neutral"
             height={44}
             label={time}
-            format={(value) => formatCostMicros(Math.round(value * 1_000_000))}
+            format={(value) => formatOverviewCost(Math.round(value * 1_000_000))}
           />
         </Tile>
       )

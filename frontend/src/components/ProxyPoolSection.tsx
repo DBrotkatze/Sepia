@@ -1,18 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
-import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
+import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import {
+  createProxySubscriptionLoader,
   emptyProxyEntryDraft,
   emptyProxyPoolDraft,
   emptyProxySubscriptionDraft,
   mapProxyEntry,
   mapProxyHealth,
   mapProxyPool,
-  mapProxySubscription,
   proxyAddress,
   proxyCoolingDown,
   proxyEntryDraftFrom,
@@ -170,6 +170,9 @@ export function ProxyPoolSection() {
   const [entries, setEntries] = useState<Record<number, ProxyEntry[]>>({})
   const [health, setHealth] = useState<Record<number, Record<string, ProxyHealth>>>({})
   const [subscriptions, setSubscriptions] = useState<Record<number, ProxySubscription[]>>({})
+  const [subscriptionLoader] = useState(() => createProxySubscriptionLoader(api, (poolId, rows) => {
+    setSubscriptions((current) => ({ ...current, [poolId]: rows }))
+  }))
   const [poolEditing, setPoolEditing] = useState<ProxyPool | null>(null)
   const [poolFormOpen, setPoolFormOpen] = useState(false)
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
@@ -185,14 +188,13 @@ export function ProxyPoolSection() {
   }
   const loadEntries = async (poolId: number) => {
     try {
-      const [list, healthMap, subs] = await Promise.all([
+      const [list, healthMap] = await Promise.all([
         api<ApiProxyEntry[]>(`/api/v1/proxy-pools/${poolId}/entries`),
         api<Record<string, ApiProxyHealth>>(`/api/v1/proxy-pools/${poolId}/health`),
-        api<ApiProxySubscription[]>(`/api/v1/proxy-pools/${poolId}/subscriptions`),
+        subscriptionLoader.load(poolId),
       ])
       setEntries((current) => ({ ...current, [poolId]: list.map(mapProxyEntry) }))
       setHealth((current) => ({ ...current, [poolId]: Object.fromEntries(Object.entries(healthMap).map(([id, value]) => [id, mapProxyHealth(value)])) }))
-      setSubscriptions((current) => ({ ...current, [poolId]: subs.map(mapProxySubscription) }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   // Reload when a refresh touched the providers domain (SSE pushes included),
@@ -229,7 +231,8 @@ export function ProxyPoolSection() {
     try {
       await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' })
       forgetRefreshes(Object.entries(refreshJobs).filter(([, job]) => job !== 'starting' && job.poolId === pool.id).map(([id]) => Number(id)))
-      await load(); notify(t('proxyPoolRemoved'))
+      await load()
+      notify(t('proxyPoolRemoved'))
     }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
@@ -254,11 +257,13 @@ export function ProxyPoolSection() {
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const settleRefresh = async (job: ProxySubscriptionRefresh) => {
+    // The tracker clears the job itself once this returns, so the row is not
+    // removed here as well.
     if (job.phase === 'cancelled') {
       await loadEntries(job.poolId)
       notify(t('proxySubscriptionRefreshCancelled'))
     } else if (job.phase !== 'done' || !job.result) {
-      notify(job.error || t('proxySubscriptionRefreshFailed'))
+      subscriptionLoader.reportFailure(job, (error) => notify(error || t('proxySubscriptionRefreshFailed')))
     } else {
       await loadEntries(job.poolId)
       await load()

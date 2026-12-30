@@ -15,6 +15,7 @@
 //! features is rejected here. The frontend already documents save-time
 //! validation as authoritative.
 
+use chrono::{Datelike, NaiveDate};
 use regex::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Look};
 use serde_json::Value;
@@ -111,6 +112,9 @@ const BUILTIN_ROUTER_PREFIXES: &[&str] = &[
     "\\[[^\\]]+\\]-?",
 ];
 
+const COMPACT_DATE_SUFFIX: &str = r"-[0-9]{8}";
+const DASHED_DATE_SUFFIX: &str = r"-[0-9]{4}-[0-9]{2}-[0-9]{2}";
+
 /// Builtin functional suffixes — keep in sync with
 /// `BUILTIN_FUNCTIONAL_SUFFIXES` in model-normalize.ts.
 const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
@@ -124,9 +128,9 @@ const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
     "-guan",
     "-all",
     "-:batch",
-    "-\\d+off",
-    "-\\d{8}",
-    "-\\d{4}-\\d{2}-\\d{2}",
+    "-[0-9]+off",
+    COMPACT_DATE_SUFFIX,
+    DASHED_DATE_SUFFIX,
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -242,8 +246,8 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
             ));
         }
     }
-    let normalizer = ModelNormalizer::without_mappings(rules);
-    let mut mappings_by_key: HashMap<String, String> = HashMap::new();
+    let normalizer = ModelNormalizer::new(rules);
+    let mut mappings_by_key = HashMap::new();
     for (index, (raw_variant, raw_canonical)) in rules.explicit_mappings.iter().enumerate() {
         let variant = raw_variant.trim();
         let canonical = raw_canonical.trim().to_lowercase();
@@ -268,15 +272,53 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
             if key.is_empty() {
                 return Err(format!("explicit mapping {} must not be empty", index + 1));
             }
-            if let Some(previous) = mappings_by_key.get(&key)
-                && previous != &canonical
-            {
+            let (previous, _) = mappings_by_key
+                .entry(key.clone())
+                .or_insert_with(|| (canonical.clone(), index + 1));
+            if previous != &canonical {
                 return Err(format!(
                     "mapping conflict on '{key}': '{previous}' vs '{canonical}'"
                 ));
             }
-            mappings_by_key.insert(key, canonical.clone());
         }
+    }
+
+    // Check original names after conflicts, even for previously visited targets.
+    // An alias resolving to itself (a-cc → a) is a valid fixed point.
+    let mut checked = HashSet::new();
+    for (index, (variant, canonical)) in rules.explicit_mappings.iter().enumerate() {
+        let source = variant.trim().to_lowercase();
+        let mut current = canonical.trim().to_lowercase();
+        if source == current {
+            return Err(format!(
+                "explicit mapping {} maps '{source}' to itself",
+                index + 1
+            ));
+        }
+        if checked.contains(&current) {
+            continue;
+        }
+
+        // Follow the same single hop as catalog lookup. Cache completed paths
+        // so shared tails are traversed only once, without recursion.
+        let mut path = HashSet::from([source]);
+        while !checked.contains(&current) {
+            let next = normalizer.names(&current).1;
+            if next == current {
+                path.insert(current);
+                break;
+            }
+            if path.contains(&next) {
+                // Stable targets have identical full and base lookup keys.
+                let edge = mappings_by_key[&dot_dash_key(&current)].1;
+                return Err(format!(
+                    "explicit mapping {edge} closes a cycle at '{next}'"
+                ));
+            }
+            path.insert(current);
+            current = next;
+        }
+        checked.extend(path);
     }
     Ok(())
 }
@@ -309,6 +351,7 @@ struct Rule {
     text: String,
     regex: Option<Regex>,
     at_regex: Option<Regex>,
+    builtin_date_format: Option<&'static str>,
 }
 
 fn compile_rules(custom: &[String], defaults: &[&str], prefix: bool) -> Vec<Rule> {
@@ -324,10 +367,18 @@ fn compile_rules(custom: &[String], defaults: &[&str], prefix: bool) -> Vec<Rule
         } else {
             None
         };
+        // A custom regex may intentionally strip arbitrary numeric IDs, even
+        // when its text is identical to one of the builtin date patterns.
+        let builtin_date_format = match (custom.is_empty() && !prefix, text) {
+            (true, COMPACT_DATE_SUFFIX) => Some("-%Y%m%d"),
+            (true, DASHED_DATE_SUFFIX) => Some("-%Y-%m-%d"),
+            _ => None,
+        };
         Rule {
             text: text.to_string(),
             regex,
             at_regex,
+            builtin_date_format,
         }
     };
     if custom.is_empty() {
@@ -472,6 +523,21 @@ fn strip_functional_suffixes(name: &str, suffixes: &[Rule]) -> String {
 }
 
 fn match_suffix_candidate<'a>(lower: &'a str, rule: &Rule) -> Option<&'a str> {
+    if let Some(format) = rule.builtin_date_format {
+        let found = rule.regex.as_ref()?.find(lower)?;
+        if found.is_empty() || found.end() != lower.len() {
+            return None;
+        }
+        // JS \d only matches ASCII. Chrono accepts year zero, but the
+        // frontend's isValidModelDate requires a positive Gregorian year.
+        let suffix = found.as_str();
+        if suffix.is_ascii()
+            && NaiveDate::parse_from_str(suffix, format).is_ok_and(|date| date.year() > 0)
+        {
+            return Some(&lower[..found.start()]);
+        }
+        return None;
+    }
     let suffix = rule.text.to_lowercase();
     let alternate = suffix.starts_with("-:") || (suffix.starts_with("-(") && suffix.ends_with(')'));
     if !suffix.is_empty()
@@ -1262,6 +1328,104 @@ mod tests {
     }
 
     #[test]
+    fn mapping_conflicts_precede_original_self_loops() {
+        let conflict = rules(&[], &[], &[("a", "a"), ("A", "b")]);
+        assert!(
+            validate(&conflict)
+                .unwrap_err()
+                .contains("mapping conflict")
+        );
+
+        // A previous path may already have reached this fixed point.
+        let self_loop = rules(&[], &[], &[("start", "a"), (" A ", " a ")]);
+        assert_eq!(
+            validate(&self_loop).unwrap_err(),
+            "explicit mapping 2 maps 'a' to itself"
+        );
+    }
+
+    #[test]
+    fn mapping_cycles_are_rejected_in_either_order() {
+        for pairs in [
+            vec![("A", "a")],
+            vec![("a", "b"), ("b", "a")],
+            vec![("a-cc", "b"), ("b", "a")],
+            vec![("a-５０off-cc", "b"), ("b", "a.５０off")],
+            vec![("a-50off", "b"), ("b", "a")],
+            vec![("openai-a", "b"), ("b", "a")],
+            vec![("org/a", "b"), ("b", "a")],
+            vec![("a-b", "c"), ("c", "a.b")],
+            vec![("org/openai-a-cc", "b"), ("b", "c"), ("c", "a")],
+        ] {
+            let mut candidate = rules(&[], &[], &pairs);
+            for _ in 0..2 {
+                assert!(validate(&candidate).is_err(), "{candidate:?}");
+                candidate.explicit_mappings.reverse();
+            }
+        }
+
+        let chain = rules(&[], &[], &[("start", "a"), (" A ", "B"), ("b", " A ")]);
+        assert_eq!(
+            validate(&chain).unwrap_err(),
+            "explicit mapping 3 closes a cycle at 'a'"
+        );
+    }
+
+    #[test]
+    fn mapping_fixed_points_and_chains_preserve_one_hop_lookup() {
+        for pairs in [
+            vec![("a-cc", "a")],
+            vec![("a-b", "a.b")],
+            vec![("a", "b"), ("b", "c")],
+            vec![("a", "b"), ("c", "b")],
+            vec![("a-５０off", "b"), ("b", "a")],
+            vec![("a-50off-cc", "b"), ("b", "a.50off")],
+        ] {
+            let mut candidate = rules(&[], &[], &pairs);
+            for _ in 0..2 {
+                validate(&candidate).unwrap();
+                let normalizer = ModelNormalizer::new(&candidate);
+                for &(source, target) in &pairs {
+                    assert_eq!(normalizer.names(source).1, target);
+                }
+                candidate.explicit_mappings.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn merged_suffix_update_can_create_a_mapping_cycle() {
+        let mut settings = HashMap::from([(
+            MAPPINGS_KEY.to_string(),
+            serde_json::json!([
+                {"variant": "a-extra", "canonical": "b"},
+                {"variant": "b", "canonical": "a"}
+            ]),
+        )]);
+        validate(&rules_from_settings(&settings).unwrap()).unwrap();
+        settings.insert(SUFFIXES_KEY.to_string(), serde_json::json!(["-extra"]));
+        let merged = rules_from_settings(&settings).unwrap();
+        assert!(validate(&merged).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn long_alias_chain_and_tail_cycle_are_checked_iteratively() {
+        let mut candidate = NormalizeRules {
+            explicit_mappings: (0..20_000)
+                .map(|i| (format!("org/openai-m{i}-cc"), format!("m{}", i + 1)))
+                .collect(),
+            ..Default::default()
+        };
+        validate(&candidate).unwrap();
+        candidate.explicit_mappings.last_mut().unwrap().1 = "m1234".to_string();
+        assert!(validate(&candidate).unwrap_err().contains("cycle"));
+        candidate.explicit_mappings.reverse();
+        assert!(validate(&candidate).unwrap_err().contains("cycle"));
+        candidate.explicit_mappings[0].1 = "m20000".to_string();
+        validate(&candidate).unwrap();
+    }
+
+    #[test]
     fn bracket_prefix_strips_without_the_hyphen() {
         // '[官B]-' also matches '[官B]claude…' — the mapping key must fold both.
         let normalizer = ModelNormalizer::new(&rules(&["\\[[^\\]]+\\]-?"], &[], &[]));
@@ -1309,6 +1473,64 @@ mod tests {
         assert!(validate(&rules(&[], &[], &[("dmxapi-a", "a"), ("a", "b")])).is_err());
         // A canonical stable under the builtins passes with empty lists.
         validate(&rules(&[], &[], &[("v-cc", "gpt-4o")])).unwrap();
+    }
+
+    #[test]
+    fn builtin_snapshot_suffixes_require_real_calendar_dates() {
+        let normalizer = ModelNormalizer::new(&NormalizeRules::default());
+        for date in ["20240229", "2024-11-20", "2000-02-29", "00010101"] {
+            let model = format!("gpt-4o-{date}");
+            assert_eq!(normalizer.names(&model), (model, "gpt-4o".to_string()));
+        }
+        for date in [
+            "20249999",
+            "20230229",
+            "20240431",
+            "2024-04-31",
+            "1900-02-29",
+            "0000-01-01",
+            "２０２４０２２９",
+        ] {
+            let model = format!("gpt-4o-{date}");
+            assert_eq!(normalizer.names(&model).1, model);
+            assert_eq!(normalizer.names(&format!("openai-{model}-cc")).1, model);
+        }
+        assert!(validate(&rules(&[], &[], &[("x", "gpt-4o-20240229")])).is_err());
+    }
+
+    #[test]
+    fn invalid_dates_remain_distinct_in_mapping_validation_and_lookup() {
+        let dated = "gpt-4o-20249999";
+        let base = "gpt-4o";
+        let target = rules(&[], &[], &[("x", dated)]);
+        validate(&target).unwrap();
+        let normalizer = ModelNormalizer::new(&target);
+        assert_eq!(normalizer.names("x").1, dated);
+        assert_eq!(normalizer.names(dated).1, dated);
+        assert_eq!(normalizer.names(base).1, base);
+
+        for (mappings, expected_base) in [
+            (vec![(dated, "x"), (base, "y")], "y"),
+            (vec![(dated, "x")], base),
+        ] {
+            let source = rules(&[], &[], &mappings);
+            validate(&source).unwrap();
+            let normalizer = ModelNormalizer::new(&source);
+            assert_eq!(normalizer.names(dated).1, "x");
+            assert_eq!(normalizer.names(base).1, expected_base);
+        }
+    }
+
+    #[test]
+    fn custom_numeric_suffixes_do_not_require_calendar_dates() {
+        let suffixes = [r"-\d{8}", r"-\d{4}-\d{2}-\d{2}"];
+        let custom = rules(&[], &suffixes, &[]);
+        validate(&custom).unwrap();
+        let normalizer = ModelNormalizer::new(&custom);
+        for model in ["gpt-4o-20249999", "gpt-4o-2023-02-29"] {
+            assert_eq!(normalizer.names(model).1, "gpt-4o");
+            assert!(validate(&rules(&[], &suffixes, &[("x", model)])).is_err());
+        }
     }
 
     #[test]

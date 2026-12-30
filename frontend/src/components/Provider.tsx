@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { api, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
+import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
+import { pollSyncJob } from '../sync-poll'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
-import { KEY_PROBE_CONCURRENCY, addSelectedModels, filterModels, mergeDetectedModels, runWithConcurrency } from '../fetch-models'
+import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
-import { applyKeyScopeDetection, detectedKeyScope, invalidateEndpointKeys, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
+import { detectedKeyScope, planProviderKeySave, providerTestTargets, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 import { copyText } from '../clipboard'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
@@ -19,9 +20,7 @@ type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
 type EndpointDraft = ProviderEndpointDraftState & { endpoint: string }
 let keyDraftId = 0
 let endpointDraftId = 0
-/** How often the dialog reads a running model sync job. */
-const MODEL_SYNC_POLL_MS = 1500
-const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', sourceRevision: 0, configured, models, error: null, check: null, probe: null, endpointId, storedId })
+const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, scopeError: null, check: null, probe: null, endpointId, storedId })
 const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]; keys: KeyDraft[] } => {
   if (!provider) {
     const first = ++endpointDraftId
@@ -44,7 +43,7 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
 }
 
-export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string) => Promise<string[]>; provider?: Provider | null }) {
+export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string, signal?: AbortSignal) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
   const { channelGroups, plugins, notify, run } = useWorkspace()
   const t = useTranslation()
@@ -56,7 +55,13 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [pluginId, setPluginId] = useState('')
   const [endpointDrafts, setEndpointDrafts] = useState<EndpointDraft[]>(() => initialDrafts(provider).endpoints)
   const [enabled, setEnabled] = useState(provider?.enabled ?? true)
-  const [testing, setTesting] = useState(false)
+  const [runs, setRuns] = useState<ProbeRun[]>([])
+  const [probes] = useState(() => createProbeSession(setRuns, (cause) => {
+    notify(cause instanceof Error ? cause.message : String(cause))
+  }))
+  const testing = runs.find((run) => run.kind === 'check')
+  const probing = runs.find((run) => run.kind === 'probe')
+  const fetching = runs.some((run) => run.kind === 'fetch')
   const [keyDrafts, setKeyDrafts] = useState<KeyDraft[]>(() => initialDrafts(provider).keys)
   const [groupOpen, setGroupOpen] = useState(false)
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
@@ -69,14 +74,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // request and the dialog reads the job's progress until it ends.
   const [modelSyncJob, setModelSyncJob] = useState<ModelSyncJob | null>(null)
   const [modelDraft, setModelDraft] = useState('')
-  const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
+  // null closes the dialog. Expanding a row only reveals its checkboxes:
+  // the saved scope changes on a detection result or an explicit edit.
+  const [expandedScopes, setExpandedScopes] = useState<number[] | null>(null)
+  const modelSettingsOpen = expandedScopes !== null
   const [fetchOpen, setFetchOpen] = useState(false)
   const [fetchQuery, setFetchQuery] = useState('')
-  const [fetching, setFetching] = useState(false)
-  const [fetchResults, setFetchResults] = useState<{ keyId: number; models: string[] | null; error: string | null }[]>([])
+  const [fetchResults, setFetchResults] = useState<KeyDetection[]>([])
   const [removedKeyIds, setRemovedKeyIds] = useState<number[]>([])
-  const [probing, setProbing] = useState(false)
-  const [scopeDetecting, setScopeDetecting] = useState<number[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
   const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
@@ -86,7 +91,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [autoSyncOpen, setAutoSyncOpen] = useState(true)
   const [monitorOpen, setMonitorOpen] = useState(true)
   const [rewriteOpen, setRewriteOpen] = useState(false)
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setRuns([])
+    setFetchOpen(false)
+    setExpandedScopes(null)
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
     const drafts = initialDrafts(provider)
@@ -110,14 +118,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setModelSyncRun(null)
     setModelSyncJob(null)
     setModelDraft('')
-    setModelSettingsOpen(false)
-    setFetchOpen(false)
     setFetchResults([])
+    setSelectedModels([])
     setRemovedKeyIds([])
-    setProbing(false)
-    setScopeDetecting([])
     setGroupOpen(false)
-    setTesting(false)
     setRewrite(rewriteOf(provider))
     setProxyPoolId(provider?.proxyPoolId ?? null)
     setMonitorEnabled(provider?.monitor?.enabled ?? false)
@@ -125,7 +129,19 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setAutoSyncOpen(true)
     setMonitorOpen(true)
     setRewriteOpen(false)
-  }, [open, provider?.id])
+    return probes.reset
+  }, [open, provider?.id, probes])
+  // Invalidate before paint, including results that already landed. Scope and
+  // feedback edits replace key objects without changing the request inputs.
+  useLayoutEffect(() => {
+    probes.revise('config')
+    setKeyDrafts((current) => clearKeyResults(current, 'all'))
+    setFetchResults([])
+  }, [probes, endpointDrafts, type, mode, pluginId, proxyPoolId, rewrite.headers])
+  useLayoutEffect(() => {
+    probes.revise('target')
+    setKeyDrafts((current) => clearKeyResults(current, 'probe'))
+  }, [probes, models[0]])
   useEffect(() => {
     if (!open) return
     let active = true
@@ -137,13 +153,15 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
+  const visibleEndpoints = mode === 'unified' ? endpointDrafts : [firstEndpoint]
+  const visibleKeys = mode === 'unified' ? keyDrafts : firstKeys
+  const testDrafts = providerTestTargets(visibleKeys, visibleEndpoints, !!pluginId)
   const pluginAdapters = plugins.filter((item) => item.enabled && item.events.includes('provider.fetch'))
   const selectedPlugin = pluginAdapters.find((item) => item.id === pluginId)
   const bindingChanged = Boolean(provider && (provider.pluginId || '') !== pluginId)
   const canDiscover = !bindingChanged && (!pluginId || selectedPlugin?.events.includes('provider.models'))
   const pluginHint = bindingChanged ? 'pluginBindingChanged' : !selectedPlugin ? 'pluginUnavailable'
     : canDiscover ? 'pluginProviderHint' : 'pluginModelsUnavailable'
-  const clearProbes = () => setKeyDrafts((current) => current.map((key) => ({ ...key, probe: null })))
   const addModel = () => {
     const id = modelDraft.trim()
     if (!id) { notify(t('modelIdRequired')); return }
@@ -155,62 +173,68 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // Detection always targets the first address: unified channels share one
   // model catalog, so every key of the first address is probed and later
   // addresses only participate in inference failover.
-  const discoverKey = (key: KeyDraft, address: string) => {
+  const discoverKey = (key: KeyDraft, address: string, signal: AbortSignal) => {
     const secret = key.value.trim()
-    if (provider && !bindingChanged && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address, proxyPoolId, headers: rewrite.headers }, key.storedId, secret || undefined)
+    if (provider && !bindingChanged && onTest && key.storedId !== null) return onTest({ ...provider, type, endpoint: address, proxyPoolId, headers: rewrite.headers }, key.storedId, secret || undefined, signal)
     if (!secret) return Promise.reject(new Error(t('apiKeyRequired')))
     return api<{ models: string[] }>('/api/v1/providers/test', {
-      method: 'POST',
+      method: 'POST', signal,
       body: JSON.stringify({ protocol: type, endpoint: address, secret, plugin_id: pluginId || undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
     }).then((result) => result.models)
   }
-  // A key can only serve the provider models its own catalog lists, so a
-  // limited scope starts from that intersection instead of every model.
-  // A failed detection leaves the manual checkboxes in place.
-  const detectKeyScope = async (key: KeyDraft) => {
+  const detectModels = async (key: KeyDraft, signal: AbortSignal): Promise<KeyDetection> => {
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
-    setScopeDetecting((current) => [...current, key.id])
     try {
-      const detected = await discoverKey(key, address)
-      const scope = detectedKeyScope(models, detected)
-      setKeyDrafts((current) => applyKeyScopeDetection(current, key, { models: scope, error: scope.length ? null : t('keyScopeNoMatch') }))
+      return { keyId: key.id, models: await discoverKey(key, address, signal), error: null }
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
-      setKeyDrafts((current) => applyKeyScopeDetection(current, key, { error: message }))
-    } finally {
-      setScopeDetecting((current) => current.filter((id) => id !== key.id))
+      return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) }
     }
   }
-  const limitKeyModels = (key: KeyDraft) => {
-    const scope: string[] = []
-    setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: scope, error: null } : item))
-    const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
-    if (canDiscover && (pluginId || address.trim())) void detectKeyScope({ ...key, models: scope })
+  // A key can only serve the provider models its own catalog lists, so a
+  // limited scope starts from that intersection instead of every model.
+  // A manual scope edit cancels the row's run (see `toggleKeyModel`), so a late
+  // detection can never replace the operator's own selection.
+  const detectKeyScope = (key: KeyDraft) => {
+    setKeyDrafts((current) => clearKeyResults(current, 'scope', [key]))
+    void probes.run(key.id, provider?.id ?? null, [key], detectModels, (result) => {
+      const scope = result.models && detectedKeyScope(models, result.models)
+      setKeyDrafts((current) => current.map((item) => {
+        if (item.id !== key.id) return item
+        if (!scope) return { ...item, scopeError: result.error }
+        return { ...item, models: scope, scopeError: scope.length ? null : t('keyScopeNoMatch') }
+      }))
+    })
   }
-  const runFetch = async () => {
-    setFetching(true)
-    setFetchResults([])
-    try {
-      // A few keys are asked at a time, not one request per key at once;
-      // each catalog shows in the dialog the moment it landed.
-      const results = await runWithConcurrency(firstKeys, KEY_PROBE_CONCURRENCY,
-        async (key) => {
-          try { return { keyId: key.id, models: await discoverKey(key, endpoint), error: null as string | null } } catch (cause) { return { keyId: key.id, models: null, error: cause instanceof Error ? cause.message : String(cause) } }
-        },
-        (result) => setFetchResults((current) => [...current, result]))
-      setFetchResults(results)
-      const union = mergeDetectedModels(results)
-      setSelectedModels(models.filter((model) => union.includes(model)))
-      const failed = results.find((result) => result.error)
-      if (failed?.error && !union.length) notify(failed.error)
-    } finally { setFetching(false) }
+  const closeModelSettings = () => {
+    for (const { kind } of runs) if (typeof kind === 'number') probes.cancel(kind)
+    setExpandedScopes(null)
+  }
+  const limitKeyModels = (key: KeyDraft) => {
+    setExpandedScopes((current) => current && [...current, key.id])
+    const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
+    if (canDiscover && (pluginId || address.trim())) detectKeyScope(key)
+  }
+  const closeFetch = () => {
+    probes.cancel('fetch')
+    if (fetching) setFetchResults([])
+    setFetchOpen(false)
   }
   const openFetch = () => {
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (!provider && !firstKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     setFetchQuery('')
     setFetchOpen(true)
-    void runFetch()
+    setFetchResults([])
+    setSelectedModels([])
+    void probes.run('fetch', provider?.id ?? null, firstKeys, detectModels,
+      (result) => setFetchResults((current) => [...current, result]),
+      (results) => {
+        setFetchResults(results)
+        const union = mergeDetectedModels(results)
+        setSelectedModels(models.filter((model) => union.includes(model)))
+        const failed = results.find((result) => result.error)
+        if (failed?.error && !union.length) notify(failed.error)
+      })
   }
   const toggleAutoSyncModels = async (checked: boolean) => {
     if (!provider) return
@@ -232,7 +256,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // failed one says why, and an applied one re-reads the lists it changed.
   const settleModelSync = async (job: ModelSyncJob) => {
     const result = job.result
-    if (job.phase === 'cancelled' || !result) {
+    if (job.phase !== 'done' || !result) {
       notify(job.phase === 'cancelled' ? t('providerModelSyncCancelled') : job.error || t('providerModelSyncFailed'))
       return
     }
@@ -259,7 +283,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // Follows a job: a running one keeps being read, one that already ended is reported now.
   const trackModelSync = (job: ModelSyncJob) => {
     setModelSyncJob(job)
-    if (job.phase !== 'running') void settleModelSyncRef.current(job)
+    const running = job.phase === 'running'
+    if (!running) void settleModelSyncRef.current(job)
+    return running
   }
   const syncModelsNow = async () => {
     if (!provider) return
@@ -280,7 +306,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     try {
       trackModelSync(mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${modelSyncJob.providerId}/models/sync`, { method: 'DELETE' })))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      notify(cause instanceof ApiError && cause.status === 409
+        ? t('syncCancelConflict')
+        : cause instanceof Error ? cause.message : String(cause))
     } finally {
       setModelSyncBusy(false)
     }
@@ -288,59 +316,46 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const syncRunning = modelSyncJob !== null && modelSyncJob.phase === 'running'
   const syncProviderId = modelSyncJob?.providerId ?? null
   useEffect(() => {
-    if (!syncRunning || syncProviderId === null) return
-    let cancelled = false
-    let timer: number | undefined
-    // One read at a time: the next one is scheduled only after the last landed.
-    const follow = async () => {
-      try {
-        const job = mapModelSyncJob(await api<ApiModelSyncJob>(`/api/v1/providers/${syncProviderId}/models/sync`))
-        if (cancelled) return
-        trackModelSync(job)
-        if (job.phase === 'running') timer = window.setTimeout(follow, MODEL_SYNC_POLL_MS)
-      } catch (cause) {
-        if (cancelled) return
-        notify(cause instanceof Error ? cause.message : String(cause))
-      }
-    }
-    timer = window.setTimeout(follow, MODEL_SYNC_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+    // Pause during DELETE so a conflict resumes with a fresh status read.
+    if (!syncRunning || syncProviderId === null || modelSyncBusy) return
+    return pollSyncJob(
+      async () => {
+        const job = await api<ApiModelSyncJob | null>(`/api/v1/providers/${syncProviderId}/models/sync`)
+        return job && mapModelSyncJob(job)
+      },
+      trackModelSync,
+      () => {
+        setModelSyncJob(null)
+        notify(t('syncStatusUnavailable'))
+      },
+    )
     // `trackModelSync` only sets state and calls the ref above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncRunning, syncProviderId])
+  }, [syncRunning, syncProviderId, modelSyncBusy])
   const applyFetch = () => {
     if (!selectedModels.length) return
     setModels((current) => addSelectedModels(current, selectedModels))
     notify(t('modelsAddedCount', { count: selectedModels.length }))
-    setFetchOpen(false)
+    closeFetch()
   }
   const toggleSelected = (model: string) => setSelectedModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model])
   const testKeys = async () => {
-    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
-    if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
-    setTesting(true)
-    try {
-      // A few keys are tested at a time; each result shows as soon as the key
-      // answered while the rest keep waiting in their rows.
-      const results = await runWithConcurrency(keyDrafts, KEY_PROBE_CONCURRENCY,
-        async (key) => {
-          const address = endpointDrafts.find((entry) => entry.id === key.endpointId)
-          const started = Date.now()
-          try {
-            const discovered = await discoverKey(key, address?.endpoint || endpoint)
-            const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
-            return { id: key.id, endpoint: address?.endpoint || '', check }
-          } catch (cause) {
-            return { id: key.id, endpoint: address?.endpoint || '', check: { ok: false, models: [], latency_ms: Date.now() - started, error: cause instanceof Error ? cause.message : String(cause) } }
-          }
-        },
-        (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, check: result.check, error: result.check.error } : key)))
-      const ok = results.filter((result) => result.check.ok).length
-      notify(t('keyTestSummary', { ok, total: results.length }))
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) } finally { setTesting(false) }
+    if (!testDrafts.length) return
+    setKeyDrafts((current) => clearKeyResults(current, 'check', testDrafts))
+    await probes.run('check', provider?.id ?? null, testDrafts,
+      async (key, signal) => {
+        const address = visibleEndpoints.find((entry) => entry.id === key.endpointId)
+        const started = Date.now()
+        try {
+          const discovered = await discoverKey(key, address?.endpoint ?? '', signal)
+          const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
+          return { id: key.id, check }
+        } catch (cause) {
+          return { id: key.id, check: { ok: false, models: [], latency_ms: Date.now() - started, error: cause instanceof Error ? cause.message : String(cause) } }
+        }
+      },
+      (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, check: result.check } : key)),
+      (results) => notify(t('keyTestSummary', { ok: results.filter((result) => result.check.ok).length, total: results.length })))
   }
   // Inference probe: a key can list models while /chat/completions is broken,
   // so catalog detection and a real minimal inference ping are shown separately.
@@ -348,37 +363,43 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!provider) { notify(t('probeSaveFirst')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
-    setProbing(true)
-    try {
-      // The inference pings are bounded like the key tests above, and each
-      // row shows its result as it lands.
-      const results = await runWithConcurrency(firstKeys, KEY_PROBE_CONCURRENCY,
-        async (key) => {
-          const started = Date.now()
-          try {
-            const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
-              method: 'POST',
-              body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
-            })
-            return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
-          } catch (cause) {
-            return { id: key.id, probe: { ok: false, model: models[0], latency_ms: Date.now() - started, endpoint: '', error: cause instanceof Error ? cause.message : String(cause) } as KeyProbe }
-          }
-        },
-        (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, probe: result.probe } : key)))
-      const ok = results.filter((result) => result.probe.ok).length
-      notify(t('keyProbeSummary', { ok, total: results.length }))
-    } finally { setProbing(false) }
+    setKeyDrafts((current) => clearKeyResults(current, 'probe', firstKeys))
+    await probes.run('probe', provider.id, firstKeys,
+      async (key, signal) => {
+        const started = Date.now()
+        try {
+          const response = await api<{ model: string; result: { ok: boolean; latency_ms: number; endpoint: string; error: string | null } }>(`/api/v1/providers/${provider.id}/probe`, {
+            method: 'POST', signal,
+            body: JSON.stringify({ model: models[0], protocol: type, endpoint: endpoint.trim(), secret: key.value.trim() || undefined, key_id: key.value.trim() ? undefined : key.storedId ?? undefined, proxy_pool_id: proxyPoolId, headers: rewrite.headers }),
+          })
+          return { id: key.id, probe: { ok: response.result.ok, model: response.model, latency_ms: response.result.latency_ms, endpoint: response.result.endpoint, error: response.result.error } as KeyProbe }
+        } catch (cause) {
+          return { id: key.id, probe: { ok: false, model: models[0], latency_ms: Date.now() - started, endpoint: '', error: cause instanceof Error ? cause.message : String(cause) } as KeyProbe }
+        }
+      },
+      (result) => setKeyDrafts((current) => current.map((key) => key.id === result.id ? { ...key, probe: result.probe } : key)),
+      (results) => notify(t('keyProbeSummary', { ok: results.filter((result) => result.probe.ok).length, total: results.length })))
   }
   const clearModels = () => {
     setModels([])
     notify(t('modelsCleared'))
   }
   const addKey = (endpointId: number) => setKeyDrafts((current) => [...current, createKeyDraft(endpointId)])
-  const updateKey = (id: number, value: string) => setKeyDrafts((current) => updateProviderKeyValue(current, id, value))
+  const reviseKey = (id: number) => {
+    probes.revise(id)
+    // Cancelling a partial run must not turn its successful subset into a pass.
+    if (testing?.ids.has(id)) setKeyDrafts((current) => clearKeyResults(current, 'check', testDrafts))
+    if (probing?.ids.has(id)) setKeyDrafts((current) => clearKeyResults(current, 'probe'))
+    setFetchResults([])
+  }
+  const updateKey = (id: number, value: string) => {
+    reviseKey(id)
+    setKeyDrafts((current) => updateProviderKeyValue(current, id, value))
+  }
   const removeKey = (id: number) => {
     const key = keyDrafts.find((item) => item.id === id)
     if (!key || keyDrafts.filter((item) => item.endpointId === key.endpointId).length <= 1) return
+    reviseKey(id)
     if (key.storedId !== null) setRemovedKeyIds((current) => [...current, key.storedId as number])
     setKeyDrafts((current) => current.filter((item) => item.id !== id))
   }
@@ -389,7 +410,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const updateEndpoint = (id: number, value: string) => {
     setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value } : entry))
-    setKeyDrafts((current) => invalidateEndpointKeys(current, id))
   }
   const removeEndpoint = (id: number) => {
     if (endpointDrafts.length <= 1) return
@@ -398,16 +418,23 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setEndpointDrafts((current) => current.filter((entry) => entry.id !== id))
     setKeyDrafts((current) => current.filter((key) => key.endpointId !== id))
   }
-  const toggleKeyModel = (id: number, model: string) => setKeyDrafts((current) => current.map((key) => {
-    if (key.id !== id) return key
-    const scope = key.models || []
-    return { ...key, models: scope.includes(model) ? scope.filter((item) => item !== model) : [...scope, model] }
-  }))
-  const clearKeyScope = (id: number) => setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null } : key))
+  const toggleKeyModel = (id: number, model: string) => {
+    probes.cancel(id)
+    setKeyDrafts((current) => current.map((key) => {
+      if (key.id !== id) return key
+      const scope = key.models || []
+      return { ...key, scopeError: null, models: scope.includes(model) ? scope.filter((item) => item !== model) : [...scope, model] }
+    }))
+  }
+  const clearKeyScope = (id: number) => {
+    probes.cancel(id)
+    setExpandedScopes((current) => current && current.filter((item) => item !== id))
+    setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, scopeError: null } : key))
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!name.trim()) { notify(t('channelNameRequired')); return }
-    if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
+    if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (mode === 'unified' && endpointDrafts.some((entry) => !entry.endpoint.trim())) { notify(t('endpointRequired')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
@@ -442,13 +469,12 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   ]
   const selectPlugin = (nextId: string) => {
     setPluginId(nextId)
-    setKeyDrafts((current) => current.map((key) => ({ ...key, check: null, error: null, probe: null })))
     setEndpointDrafts((current) => current.map((entry) => {
       if (entry.endpoint && entry.endpoint !== `plugin://${pluginId}`) return entry
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
   }
-  const busy = testing || fetching || probing || scopeDetecting.length > 0
+  const busy = runs.length > 0
   const syncStatus = modelSyncRun ? modelSyncRun.status : (provider?.modelSyncStatus ?? null)
   // The gateway's own status is translated. Text it stored without a status
   // this console knows shows as-is until a sync runs here.
@@ -459,22 +485,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         ? t('providerModelSyncCancelledStatus')
         : t('providerModelSyncPartialStatus', { answered: syncStatus.answered, total: syncStatus.total, keys: syncStatus.failed.join(', ') }))
     : (modelSyncRun ? '' : provider?.modelSyncLastError || '')
-  const checkResults = keyDrafts.flatMap((key) => key.check ? [{ key, check: key.check, endpoint: endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '' }] : [])
-  const checkPassed = checkResults.length > 0 && checkResults.every((item) => item.check.ok)
-  // While a test runs every tested key keeps a row, so the results that
-  // landed are read in key order and the keys still waiting stay visible.
-  const checkRows = testing ? keyDrafts : checkResults.map((item) => item.key)
-  const checkWaiting = testing && checkRows.length > checkResults.length
-  const probeResults = firstKeys.flatMap((key) => key.probe ? [{ key, probe: key.probe }] : [])
-  const probePassed = probeResults.length > 0 && probeResults.every((item) => item.probe.ok)
-  const probeRows = probing ? firstKeys : probeResults.map((item) => item.key)
-  const probeWaiting = probing && probeRows.length > probeResults.length
-  const fetchUnion = mergeDetectedModels(fetchResults)
-  const visibleUnion = filterModels(fetchUnion, fetchQuery)
+  const checks = keyProgress(testDrafts, 'check', testing)
+  const inferences = keyProgress(firstKeys, 'probe', probing)
+  const { models: fetchUnion, showUnion, failed } = catalogProgress(fetchResults, fetching)
+  const { visible: visibleUnion, showEmpty: showEmptyUnion } = searchCatalog(fetchUnion, fetchQuery, fetching)
   // A completed fetch that found nothing must not leave a SAVED provider's
   // model list looking freshly verified — it is labeled prior configuration.
   // A brand-new channel has no saved configuration, so the note never applies.
-  const fetchFailed = !!provider && !fetching && fetchResults.length > 0 && !fetchUnion.length
+  const fetchFailed = !!provider && failed
   const renderKeys = (endpointId: number) => {
     const keys = keyDrafts.filter((key) => key.endpointId === endpointId)
     return <div className="key-input-list">{keys.map((key, index) => <div className="key-input-item" key={key.id}>
@@ -495,8 +513,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       {key.configured && key.value.trim() && <small className="field-hint">{t('keyReplacesStored')}</small>}
       {key.models === null
         ? <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
-        : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setModelSettingsOpen(true)}>{t('keyModelsEdit')}</button></small>}
-      {key.error && !key.check && <small className="key-scope-error">{key.error}</small>}
+        : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setExpandedScopes([])}>{t('keyModelsEdit')}</button></small>}
+      {key.scopeError && <small className="key-scope-error">{key.scopeError}</small>}
     </div>)}</div>
   }
   const keyLabel = (
@@ -505,12 +523,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <InfoTip text={`${t('multipleKeysHint')} ${t('keyScopeHint')}`} />
     </span>
   )
-  const testDrafts = mode === 'single' ? keyDrafts : firstKeys
   const testButton = (
     <button
       type="button"
       className="button text-button"
-      disabled={busy || !canDiscover || (!pluginId && !endpoint.trim()) || (!provider && !testDrafts.some((key) => key.value.trim()))}
+      disabled={busy || !canDiscover || !testDrafts.length}
       onClick={testKeys}
     >
       <Play size={13} />{testing ? t('keyTesting') : t('testKeys')}
@@ -522,7 +539,12 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     </button>
   )
   if (!open) return null
-  return <>{!groupOpen && !modelSettingsOpen && !fetchOpen && <Modal open={open} onClose={onClose} title={provider ? t('manageProvider', { name: provider.name }) : t('connectProviderTitle')} description={t('providerDialogSubtitle')} descriptionTip size="channel-dialog">
+  const closeDialog = () => {
+    probes.reset()
+    setRuns([])
+    onClose()
+  }
+  return <>{!groupOpen && !modelSettingsOpen && !fetchOpen && <Modal open={open} onClose={closeDialog} title={provider ? t('manageProvider', { name: provider.name }) : t('connectProviderTitle')} description={t('providerDialogSubtitle')} descriptionTip size="channel-dialog">
     <form className="channel-form" onSubmit={submit}>
       <div className="channel-scroll">
       <div className="channel-section-title">
@@ -555,8 +577,8 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           <p className="setting-note plugin-provider-hint">{t(pluginHint)}</p>
         )}
         <div className={`provider-type-fields${family === 'openai' ? ' has-policy' : ''}`}>
-          <Dropdown label={t('providerType')} value={family} options={protocolOptions} onChange={(value) => { setFamily(value as typeof family); clearProbes() }} />
-          {family === 'openai' && <Dropdown label={t('openaiEndpointPolicy')} value={openAIPolicy} options={Object.entries(openAIEndpointPolicies).map(([value, label]) => ({ value, label: t(label) }))} onChange={(value) => { setOpenAIPolicy(value as OpenAIEndpointPolicy); clearProbes() }} />}
+          <Dropdown label={t('providerType')} value={family} options={protocolOptions} onChange={(value) => { setFamily(value as typeof family) }} />
+          {family === 'openai' && <Dropdown label={t('openaiEndpointPolicy')} value={openAIPolicy} options={Object.entries(openAIEndpointPolicies).map(([value, label]) => ({ value, label: t(label) }))} onChange={(value) => { setOpenAIPolicy(value as OpenAIEndpointPolicy) }} />}
         </div>
         <Dropdown label={t('channelGroup')} value={group} options={channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id), description: item.id === 'official' ? t('officialGroupHint') : item.id === 'free' ? t('freeGroupHint') : item.id === 'team' ? t('teamGroupHint') : item.description }))} onChange={setGroup} onCreate={openGroupManager} />
         <Dropdown label={t('channelMode')} value={mode} options={[{ value: 'single', label: t('singleChannel'), description: t('singleChannelHint') }, { value: 'unified', label: t('unifiedChannel'), description: t('unifiedChannelHint') }]} onChange={(value) => setMode(value as 'single' | 'unified')} />
@@ -574,7 +596,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </div>
           </div>
         )}
-        {(mode === 'unified' ? endpointDrafts : [firstEndpoint]).map((entry, addressIndex) => (
+        {visibleEndpoints.map((entry, addressIndex) => (
           <div className={mode === 'unified' ? 'unified-endpoint-card' : undefined} key={entry.id}>
             {mode === 'unified' && (
               <div className="unified-endpoint-head">
@@ -613,33 +635,31 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </div>
           </div>
         ))}
-        {(testing || checkResults.length > 0) && <div className="key-test-panel">
-          <div className={`key-test-panel-head${checkWaiting ? '' : checkPassed ? ' pass' : ' fail'}`}>{!checkWaiting && (checkPassed ? <Check size={14} /> : <X size={14} />)}<strong>{checkWaiting ? t('keyTesting') : checkPassed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checkResults.length })}</small></div>
-          {checkRows.map((key) => {
-            const result = checkResults.find((item) => item.key.id === key.id)
+        {checks.rows.length > 0 && <div className="key-test-panel">
+          <div className={`key-test-panel-head${checks.waiting ? '' : checks.passed ? ' pass' : ' fail'}`}>{!checks.waiting && (checks.passed ? <Check size={14} /> : <X size={14} />)}<strong>{checks.waiting ? t('keyTesting') : checks.passed ? t('keyTestPassed') : t('keyTestFailed')}</strong><small>{t('keyTestResultCount', { count: checks.count })}</small></div>
+          {checks.rows.map((key) => {
+            const check = key.check
             const address = (endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || '').replace(/\/+$/, '')
             const badge = key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id) + 1 })
             // A key still waiting for its answer keeps its row under the keys
             // that already landed.
-            if (!result) return <div className="key-test-row" key={key.id}>
+            if (!check) return <div className="key-test-row" key={key.id}>
               <div className="key-test-row-top"><code>{address}</code><span className="key-test-badge">{badge}</span><span className="key-test-status">{t('keyTestPending')}</span></div>
             </div>
-            const check = result.check
             return <div className="key-test-row" key={key.id}>
               <div className="key-test-row-top"><code>{address}</code><span className="key-test-badge">{badge}</span><span className={`key-test-status ${check.ok ? 'pass' : 'fail'}`}>{check.ok ? <Check size={12} /> : <X size={12} />}{check.latency_ms} ms · {check.ok ? t('testPassed') : t('testFailed')}</span></div>
               <p className={`key-test-row-note ${check.ok ? '' : 'error'}`}>{check.ok ? t('keyTestCatalogOk', { count: check.models.length }) : check.error}</p>
             </div>
           })}
         </div>}
-        {mode === 'single' && (probing || probeResults.length > 0) && <div className="key-test-panel">
-          <div className={`key-test-panel-head${probeWaiting ? '' : probePassed ? ' pass' : ' fail'}`}>{!probeWaiting && (probePassed ? <Check size={14} /> : <X size={14} />)}<strong>{probeWaiting ? t('keyProbing') : probePassed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: probeResults.length })}</small></div>
-          {probeRows.map((key) => {
-            const result = probeResults.find((item) => item.key.id === key.id)
+        {mode === 'single' && inferences.rows.length > 0 && <div className="key-test-panel">
+          <div className={`key-test-panel-head${inferences.waiting ? '' : inferences.passed ? ' pass' : ' fail'}`}>{!inferences.waiting && (inferences.passed ? <Check size={14} /> : <X size={14} />)}<strong>{inferences.waiting ? t('keyProbing') : inferences.passed ? t('keyProbePassed') : t('keyProbeFailed')}</strong><small>{t('keyTestResultCount', { count: inferences.count })}</small></div>
+          {inferences.rows.map((key) => {
+            const probe = key.probe
             const badge = key.value.trim() ? maskKey(key.value.trim()) : t('apiKeyNumber', { number: firstKeys.findIndex((item) => item.id === key.id) + 1 })
-            if (!result) return <div className="key-test-row" key={key.id}>
+            if (!probe) return <div className="key-test-row" key={key.id}>
               <div className="key-test-row-top"><code>{models[0]}</code><span className="key-test-badge">{badge}</span><span className="key-test-status">{t('keyTestPending')}</span></div>
             </div>
-            const probe = result.probe
             return <div className="key-test-row" key={key.id}>
               <div className="key-test-row-top"><code>{probe.model}</code><span className="key-test-badge">{badge}</span><span className={`key-test-status ${probe.ok ? 'pass' : 'fail'}`}>{probe.ok ? <Check size={12} /> : <X size={12} />}{probe.latency_ms} ms · {probe.ok ? t('testPassed') : t('testFailed')}</span></div>
               <p className={`key-test-row-note ${probe.ok ? '' : 'error'}`}>{probe.ok ? t('keyProbeOk', { model: probe.model }) : probe.error}</p>
@@ -656,7 +676,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
           <button type="button" className="button secondary" disabled={busy || !canDiscover} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
-          <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setModelSettingsOpen(true)}><Settings2 size={13} />{t('keyModelScope')}</button>
+          <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setExpandedScopes([])}><Settings2 size={13} />{t('keyModelScope')}</button>
         </div>
         <div className={`model-chip-list ${models.length ? '' : 'is-empty'}`}>
           {models.map((model) => <span className="model-chip" key={model}><code title={model}>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
@@ -732,7 +752,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       </section>
       </div>
       <DialogActions
-        onClose={onClose}
+        onClose={closeDialog}
         label={provider ? t('saveProvider') : t('connectProvider')}
         disabled={busy}
         leading={provider && onDelete && (
@@ -743,46 +763,46 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       />
     </form>
   </Modal>}
-  <Modal open={fetchOpen} onClose={() => setFetchOpen(false)} title={t('fetchModels')} description={t('fetchModelsHint')} size="nested-dialog fetch-models-dialog">
+  <Modal open={fetchOpen} onClose={closeFetch} title={t('fetchModels')} description={t('fetchModelsHint')} size="nested-dialog fetch-models-dialog">
     <div className="fetch-models-body">
       <label className="form-field fetch-models-search"><span className="field-label">{t('searchModels')}</span><span className="fetch-search-input"><Search size={14} /><input className="field" value={fetchQuery} onChange={(event) => setFetchQuery(event.target.value)} placeholder={t('searchModels')} aria-label={t('searchModels')} /></span></label>
       {fetching && <div className="fetch-models-loading"><RefreshCw className="spin" size={14} />{t('fetchingModels')}</div>}
       {/* Catalogs appear as their keys answer; picking stays closed until every key did. */}
-      {(!fetching || fetchResults.length > 0) && <section className="fetch-models-section">
+      {showUnion && <section className="fetch-models-section">
         <div className="fetch-models-section-head"><strong>{t('allModels')}</strong><small>{t('modelsCount', { count: fetchUnion.length })}</small>{!!visibleUnion.length && <button type="button" className="button text-button" disabled={fetching} onClick={() => setSelectedModels(visibleUnion.every((model) => selectedModels.includes(model)) ? selectedModels.filter((model) => !visibleUnion.includes(model)) : [...new Set([...selectedModels, ...visibleUnion])])}>{visibleUnion.every((model) => selectedModels.includes(model)) ? t('clearSelection') : t('selectAll')}</button>}</div>
         <div className="fetch-models-list">
           {visibleUnion.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code>{models.includes(model) && <small>{t('alreadyConfigured')}</small>}</label>)}
-          {!visibleUnion.length && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
+          {showEmptyUnion && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
         </div>
         {fetchFailed && models.length > 0 && <p className="setting-note fetch-saved-note"><AlertCircle size={13} />{t('savedModelsNote')}</p>}
       </section>}
       {firstKeys.map((key, index) => {
         const result = fetchResults.find((item) => item.keyId === key.id)
         if (!result && !fetching) return null
-        const visible = filterModels(result?.models || [], fetchQuery)
+        const { visible, showEmpty } = searchCatalog(result?.models || [], fetchQuery, fetching)
         return <section className="fetch-models-section" key={key.id}>
           <div className="fetch-models-section-head"><strong>{t('apiKeyNumber', { number: index + 1 })}</strong><small>{key.value.trim() ? maskKey(key.value.trim()) : t('notStored')}</small></div>
           {result?.error && <p className="key-scope-error">{result.error}</p>}
           <div className="fetch-models-list">
             {visible.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code></label>)}
-            {!visible.length && !result && <span className="fetch-models-empty">{t('fetchingModels')}</span>}
-            {!visible.length && result && !result.error && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
+            {!result && <span className="fetch-models-empty">{t('fetchingModels')}</span>}
+            {showEmpty && result && !result.error && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
           </div>
         </section>
       })}
     </div>
-    <div className="dialog-actions"><button type="button" className="button secondary" onClick={() => setFetchOpen(false)}>{t('cancel')}</button><button type="button" className="button primary" disabled={!selectedModels.length || fetching} onClick={applyFetch}>{t('addSelected', { count: selectedModels.length })}</button></div>
+    <div className="dialog-actions"><button type="button" className="button secondary" onClick={closeFetch}>{t('cancel')}</button><button type="button" className="button primary" disabled={!selectedModels.length || fetching} onClick={applyFetch}>{t('addSelected', { count: selectedModels.length })}</button></div>
   </Modal>
-  <Modal open={modelSettingsOpen} onClose={() => setModelSettingsOpen(false)} title={t('keyModelsTitle')} description={t('keyModelsSubtitle')} size="nested-dialog model-settings-dialog">
+  <Modal open={modelSettingsOpen} onClose={closeModelSettings} title={t('keyModelsTitle')} description={t('keyModelsSubtitle')} size="nested-dialog model-settings-dialog">
     <div className="model-settings-body">
-      <div className="key-scope-sections">{keyDrafts.map((key) => {
+      <div className="key-scope-sections">{visibleKeys.map((key) => {
         const addressIndex = endpointDrafts.findIndex((entry) => entry.id === key.endpointId)
         const index = keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id)
-        const detecting = scopeDetecting.includes(key.id)
+        const detecting = runs.some((run) => run.kind === key.id)
         return <section className="key-scope-section" key={key.id}>
         <div className="key-scope-section-head"><strong>{mode === 'unified' ? `${t('endpointNumber', { number: addressIndex + 1 })} · ${t('apiKeyNumber', { number: index + 1 })}` : t('apiKeyNumber', { number: index + 1 })}</strong></div>
-        {key.error && <small className="key-scope-error">{key.error}</small>}
-        {key.models === null
+        {key.scopeError && <small className="key-scope-error">{key.scopeError}</small>}
+        {key.models === null && !expandedScopes?.includes(key.id)
           ? <div className="key-scope-all-row">
             <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
             {!!models.length && <button type="button" className="button text-button" disabled={detecting} onClick={() => limitKeyModels(key)}>{t('keyScopeLimit')}</button>}
@@ -791,14 +811,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             <div className="key-scope-chips">
               {models.map((model) => <label className={`key-scope-chip ${key.models?.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={key.models?.includes(model) || false} onChange={() => toggleKeyModel(key.id, model)} /><code>{model}</code></label>)}
               <button type="button" className="button text-button" onClick={() => clearKeyScope(key.id)}>{t('keyScopeAll')}</button>
-              <button type="button" className="button text-button" disabled={!canDiscover || detecting} onClick={() => { void detectKeyScope(key) }}><RefreshCw className={detecting ? 'spin' : ''} size={12} />{t('detectKeyModels')}</button>
+              <button type="button" className="button text-button" disabled={!canDiscover || detecting} onClick={() => detectKeyScope(key)}><RefreshCw className={detecting ? 'spin' : ''} size={12} />{t('detectKeyModels')}</button>
             </div>
             {detecting && <small className="field-hint">{t('keyScopeDetecting')}</small>}
             {!models.length && <small className="field-hint">{t('noModelsConfigured')}</small>}
           </>}
       </section>})}</div>
     </div>
-    <div className="dialog-actions"><button type="button" className="button primary" onClick={() => setModelSettingsOpen(false)}>{t('done')}</button></div>
+    <div className="dialog-actions"><button type="button" className="button primary" onClick={closeModelSettings}>{t('done')}</button></div>
   </Modal>
   {groupOpen && <ChannelGroupsDialog
     onClose={() => setGroupOpen(false)}

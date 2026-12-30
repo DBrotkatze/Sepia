@@ -127,3 +127,11 @@ test('dry-run findings drop bad entries and split the text into plain and hit se
   ])
   assert.deepEqual(parsePrivacyDryRun({ enabled: false, findings: [] }).findings, [])
 })
+
+test('privacy requests normalize the current allowlist draft only at submission', () => {
+  const policy = parsePrivacyPolicy({ privacy_allowlist: ['saved.example'] })
+  const draft = ' alpha.example \n\nbeta.example\nalpha.example\n'
+  assert.deepEqual(privacyPolicyInput(policy, draft).privacy_allowlist, ['alpha.example', 'beta.example'])
+  assert.deepEqual(privacyPolicyInput(policy, '').privacy_allowlist, [])
+  assert.deepEqual(policy.allowlist, ['saved.example'])
+})

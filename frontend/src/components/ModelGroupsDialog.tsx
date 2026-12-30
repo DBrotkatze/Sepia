@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Check, Layers, Pencil, Plus, Search, Trash2, X } from 'lucide-react'
 import { api } from '../api'
 import { ALL_ROUTES_GROUP_ID, scopedModels, setVisibleMembers } from '../key-models'
+import { modelGroupEditorControls } from '../model-group-editor'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal } from './UI'
 
@@ -10,16 +11,23 @@ type EditorState = { id: number | null; name: string; description: string; membe
 export default function ModelGroupsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { providers, routes, modelGroups, run, notify } = useWorkspace()
   const t = useTranslation()
+  const editorVersion = useRef(0)
   const optionsByValue = new Map<string, ReturnType<typeof scopedModels>[number]>()
   for (const option of scopedModels(providers, routes)) {
     if (!optionsByValue.has(option.value)) optionsByValue.set(option.value, option)
   }
-  const options = [...optionsByValue.values()]
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [memberQuery, setMemberQuery] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 
+  // Keep unlisted members visible until the user explicitly removes them.
+  for (const value of editor?.members ?? []) {
+    if (!optionsByValue.has(value)) {
+      optionsByValue.set(value, { value, label: value, detail: t('modelGroupUnlisted'), route: false })
+    }
+  }
+  const options = [...optionsByValue.values()]
   const normalizedMemberQuery = memberQuery.trim().toLowerCase()
   const visibleOptions = options.filter((option) => {
     return !normalizedMemberQuery || `${option.label} ${option.detail}`.toLowerCase().includes(normalizedMemberQuery)
@@ -49,22 +57,30 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
       members: setVisibleMembers(current.members, values, selected),
     }))
   }
+  const closeEditor = () => {
+    // A pending save belongs to the dismissed draft, even if the next one has the same id.
+    editorVersion.current += 1
+    setBusy(false)
+    setEditor(null)
+  }
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!editor || busy) return
     if (!editor.name.trim()) { setError(t('modelGroupName')); return }
+    const version = editorVersion.current
     setBusy(true)
     try {
       await run(() => api(editor.id === null ? '/api/v1/model-groups' : `/api/v1/model-groups/${editor.id}`, {
         method: editor.id === null ? 'POST' : 'PUT',
         body: JSON.stringify({ name: editor.name.trim(), description: editor.description.trim(), members: editor.members }),
       }), ['modelGroups'])
+      if (version !== editorVersion.current) return
       notify(t('modelGroupSaved'))
-      setEditor(null)
+      closeEditor()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
+      if (version !== editorVersion.current) return
       setBusy(false)
+      setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
   const remove = async (id: number) => {
@@ -77,13 +93,14 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
   }
 
   if (editor) {
+    const { draftDisabled, bulkDisabled } = modelGroupEditorControls(busy, visibleOptions.length)
     return (
-      <Modal open={open} onClose={() => setEditor(null)} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupEditorHint')} size="model-groups-dialog">
+      <Modal open={open} onClose={closeEditor} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupEditorHint')} size="model-groups-dialog">
         <form className="model-group-editor model-group-form" onSubmit={save}>
-          <div className="model-group-fields">
+          <fieldset className="model-group-fields" disabled={draftDisabled} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
             <Field label={t('modelGroupName')} value={editor.name} onChange={(value) => setEditor((current) => current && ({ ...current, name: value }))} placeholder={t('modelGroupNamePlaceholder')} required />
             <Field label={t('modelGroupDescription')} value={editor.description} onChange={(value) => setEditor((current) => current && ({ ...current, description: value }))} placeholder={t('modelGroupDescriptionPlaceholder')} />
-          </div>
+          </fieldset>
           <fieldset className="key-policy-field model-group-members-field">
             <legend>{t('modelGroupMembers')}<InfoTip text={t('modelGroupMembersHint')} /></legend>
             <div className="model-group-search-row">
@@ -104,15 +121,15 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
               <span className="model-group-selection-count">{editor.members.length} / {options.length}</span>
             </div>
             <div className="model-group-selection-actions">
-              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(true)}>{t('selectAll')}</button>
-              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(false)}>{t('clear')}</button>
+              <button type="button" disabled={bulkDisabled} onClick={() => selectVisible(true)}>{t('selectAll')}</button>
+              <button type="button" disabled={bulkDisabled} onClick={() => selectVisible(false)}>{t('clear')}</button>
             </div>
             {visibleOptions.length ? (
               <div className="model-group-option-list">
                 {visibleOptions.map((option) => (
                   <label className={`model-group-option ${editor.members.includes(option.value) ? 'selected' : ''}`} key={option.value}>
-                    <input type="checkbox" checked={editor.members.includes(option.value)} onChange={() => toggleMember(option.value)} />
-                    <span>{option.label}{option.route && <small>{option.detail}</small>}</span>
+                    <input type="checkbox" disabled={draftDisabled} checked={editor.members.includes(option.value)} onChange={() => toggleMember(option.value)} />
+                    <span>{option.label}{option.detail && <small>{option.detail}</small>}</span>
                     {editor.members.includes(option.value) && <Check size={14} aria-hidden="true" />}
                   </label>
                 ))}
@@ -124,7 +141,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
             )}
           </fieldset>
           {error && <p className="key-policy-error" role="alert">{error}</p>}
-          <DialogActions onClose={() => setEditor(null)} label={t('saveChanges')} disabled={busy} />
+          <DialogActions onClose={closeEditor} label={t('saveChanges')} disabled={busy} />
         </form>
       </Modal>
     )

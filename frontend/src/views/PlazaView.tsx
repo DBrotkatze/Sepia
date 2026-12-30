@@ -20,7 +20,8 @@ import {
   X,
 } from 'lucide-react'
 import { useWorkspace, useLocale, useTranslation } from '../workspace'
-import { api, mapMetadataSyncAnswer, type ApiMetadataSyncJob, type ApiMetadataSyncResult, type MetadataSyncJob } from '../api'
+import { api, ApiError, mapMetadataSyncAnswer, mapMetadataSyncJob, type ApiMetadataSyncJob, type ApiMetadataSyncResult, type MetadataSyncJob } from '../api'
+import { pollSyncJob } from '../sync-poll'
 import { CopyButton, ProviderMark } from '../components/Provider'
 import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -56,7 +57,6 @@ import { formatRequestDateTime } from '../analytics'
 import { currencyCode } from '../display-format.ts'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
-const METADATA_SYNC_POLL_MS = 1500
 const metadataSyncRunning = (job: MetadataSyncJob) => job.phase === 'fetching' || job.phase === 'writing'
 const kindIcons: Record<PlazaKind, typeof MessageSquareText> = {
   chat: MessageSquareText,
@@ -287,7 +287,9 @@ export function PlazaView() {
   // Follows a job: a running one keeps being read, one that already ended is reported now.
   const trackMetadataSync = (job: MetadataSyncJob) => {
     setSyncJob(job)
-    if (!metadataSyncRunning(job)) void settleMetadataSyncRef.current(job)
+    const running = metadataSyncRunning(job)
+    if (!running) void settleMetadataSyncRef.current(job)
+    return running
   }
   const syncMetadata = async () => {
     setSyncStarting(true)
@@ -307,9 +309,11 @@ export function PlazaView() {
   const cancelMetadataSync = async () => {
     setSyncStarting(true)
     try {
-      trackMetadataSync(mapMetadataSyncAnswer(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH, { method: 'DELETE' })))
+      trackMetadataSync(mapMetadataSyncJob(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH, { method: 'DELETE' })))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      notify(cause instanceof ApiError && cause.status === 409
+        ? t('syncCancelConflict')
+        : cause instanceof Error ? cause.message : String(cause))
     } finally {
       setSyncStarting(false)
     }
@@ -319,29 +323,22 @@ export function PlazaView() {
   // while the job itself runs.
   const syncActive = syncStarting || metadataSyncFollowed
   useEffect(() => {
-    if (!metadataSyncFollowed) return
-    let cancelled = false
-    let timer: number | undefined
-    // One read at a time: the next one is scheduled only after the last landed.
-    const follow = async () => {
-      try {
-        const job = mapMetadataSyncAnswer(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH))
-        if (cancelled) return
-        trackMetadataSync(job)
-        if (metadataSyncRunning(job)) timer = window.setTimeout(follow, METADATA_SYNC_POLL_MS)
-      } catch (cause) {
-        if (cancelled) return
-        notify(cause instanceof Error ? cause.message : String(cause))
-      }
-    }
-    timer = window.setTimeout(follow, METADATA_SYNC_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
-    }
+    // Pause during DELETE so a conflict resumes with a fresh status read.
+    if (!metadataSyncFollowed || syncStarting) return
+    return pollSyncJob(
+      async () => {
+        const job = await api<ApiMetadataSyncJob | null>(METADATA_SYNC_PATH)
+        return job && mapMetadataSyncJob(job)
+      },
+      trackMetadataSync,
+      () => {
+        setSyncJob(null)
+        notify(t('syncStatusUnavailable'))
+      },
+    )
     // `trackMetadataSync` only sets state and calls the ref above.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [metadataSyncFollowed])
+  }, [metadataSyncFollowed, syncStarting])
 
   const groupLabel = (id: string) =>
     id === 'official'
@@ -858,7 +855,7 @@ export function PlazaView() {
             <div className="plaza-variant-head">
               <strong className="mono">{variant.model}</strong>
               <CopyButton value={variant.model} onCopy={() => notify(t('copied'))} />
-              <span>{kindLabel(modelKind(variant.model))}</span>
+              <span>{kindLabel(modelKind(selectedFamily.base))}</span>
               <StatusText tone={matchedRoute ? 'positive' : 'neutral'}>
                 {t(matchedRoute ? 'plazaRoutable' : 'plazaNotRoutable')}
               </StatusText>
