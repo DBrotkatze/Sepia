@@ -1047,9 +1047,8 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
-    /// Retention removed every request older than `cutoff`: the rollup
-    /// forgets the hours before the one `cutoff` falls in and re-aggregates
-    /// that hour.
+    /// Rebuild the affected part of the rolled history, including older
+    /// in-flight requests whose hours must stay dirty until they finish.
     pub(crate) async fn prune_usage_rollup(&self, cutoff: DateTime<Utc>) -> Result<(), String> {
         let _serial = self.rollup_lock.lock().await;
         let kind = self.pool.kind();
@@ -1069,14 +1068,8 @@ impl Store {
         }
         let history = self.rollup_meta(HISTORY_THROUGH).await?;
         let history_at = history.as_deref().map(hour_of_key).transpose()?;
-        if history_at.is_some_and(|at| at <= boundary) {
-            rollup_range(
-                &mut transaction,
-                kind,
-                boundary,
-                boundary + Duration::hours(1),
-            )
-            .await?;
+        if let Some(start) = history_at.filter(|at| *at <= boundary) {
+            rollup_range(&mut transaction, kind, start, boundary + Duration::hours(1)).await?;
         }
         transaction
             .commit()
