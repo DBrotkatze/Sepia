@@ -72,6 +72,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
   const [isTouch, setIsTouch] = useState(false)
   const [tooltipWidth, setTooltipWidth] = useState(TOOLTIP_FALLBACK_WIDTH)
   const gesture = useRef<TouchGesture | null>(null)
+  const hasSamples = samples.length > 0
 
   const dismiss = useCallback(() => {
     setHover(null)
@@ -80,6 +81,11 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
 
   // A finger's reading stays until the reader taps elsewhere, scrolls, leaves or presses Escape.
   useEffect(() => {
+    if (!hasSamples) {
+      gesture.current = null
+      dismiss()
+      return
+    }
     if (!isTouch) return undefined
     const onOutside = (event: PointerEvent) => {
       if (event.target instanceof Node && !hostRef.current?.contains(event.target)) dismiss()
@@ -99,7 +105,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
       window.removeEventListener('blur', dismiss)
       document.removeEventListener('keydown', onKey, true)
     }
-  }, [isTouch, dismiss])
+  }, [hasSamples, isTouch, dismiss])
 
   const count = geometry.points.length
   const index = hover !== null && hover.index >= 0 && hover.index < count ? hover.index : null
@@ -114,7 +120,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
     if (width > 0 && width !== tooltipWidth) setTooltipWidth(width)
   }, [index, heading, valueText, tooltipWidth])
 
-  if (samples.length === 0) {
+  if (!hasSamples) {
     return <div className="ov-chart-placeholder" style={{ height }} aria-hidden="true" />
   }
 
