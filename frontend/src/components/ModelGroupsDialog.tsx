@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { Check, Layers, Pencil, Plus, Search, Trash2, X } from 'lucide-react'
 import { api } from '../api'
 import { ALL_ROUTES_GROUP_ID, scopedModels, setVisibleMembers } from '../key-models'
+import { modelGroupEditorControls } from '../model-group-editor'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal } from './UI'
 
@@ -92,13 +93,14 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
   }
 
   if (editor) {
+    const { draftDisabled, bulkDisabled } = modelGroupEditorControls(busy, visibleOptions.length)
     return (
       <Modal open={open} onClose={closeEditor} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupEditorHint')} size="model-groups-dialog">
         <form className="model-group-editor model-group-form" onSubmit={save}>
-          <div className="model-group-fields">
+          <fieldset className="model-group-fields" disabled={draftDisabled} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
             <Field label={t('modelGroupName')} value={editor.name} onChange={(value) => setEditor((current) => current && ({ ...current, name: value }))} placeholder={t('modelGroupNamePlaceholder')} required />
             <Field label={t('modelGroupDescription')} value={editor.description} onChange={(value) => setEditor((current) => current && ({ ...current, description: value }))} placeholder={t('modelGroupDescriptionPlaceholder')} />
-          </div>
+          </fieldset>
           <fieldset className="key-policy-field model-group-members-field">
             <legend>{t('modelGroupMembers')}<InfoTip text={t('modelGroupMembersHint')} /></legend>
             <div className="model-group-search-row">
@@ -119,14 +121,14 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
               <span className="model-group-selection-count">{editor.members.length} / {options.length}</span>
             </div>
             <div className="model-group-selection-actions">
-              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(true)}>{t('selectAll')}</button>
-              <button type="button" disabled={!visibleOptions.length} onClick={() => selectVisible(false)}>{t('clear')}</button>
+              <button type="button" disabled={bulkDisabled} onClick={() => selectVisible(true)}>{t('selectAll')}</button>
+              <button type="button" disabled={bulkDisabled} onClick={() => selectVisible(false)}>{t('clear')}</button>
             </div>
             {visibleOptions.length ? (
               <div className="model-group-option-list">
                 {visibleOptions.map((option) => (
                   <label className={`model-group-option ${editor.members.includes(option.value) ? 'selected' : ''}`} key={option.value}>
-                    <input type="checkbox" checked={editor.members.includes(option.value)} onChange={() => toggleMember(option.value)} />
+                    <input type="checkbox" disabled={draftDisabled} checked={editor.members.includes(option.value)} onChange={() => toggleMember(option.value)} />
                     <span>{option.label}{option.detail && <small>{option.detail}</small>}</span>
                     {editor.members.includes(option.value) && <Check size={14} aria-hidden="true" />}
                   </label>
