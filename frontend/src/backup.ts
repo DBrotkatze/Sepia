@@ -66,6 +66,21 @@ export type BackupCheck = {
 /** A check the console started and has not yet seen end. */
 export type WatchedCheck = { id: string; started_at: string }
 
+/** A manual backup the gateway process ran, running or ended. Its local
+ *  stage — database snapshot, encrypted archive and the record — runs off
+ *  the create request; the console follows the job through the status
+ *  listing. */
+export type BackupCreation = {
+  started_at: string
+  /** `snapshotting` and `archiving` while it runs; `done` or `failed` once
+   *  it has ended. */
+  phase: 'snapshotting' | 'archiving' | 'done' | 'failed' | string
+  /** The record the backup wrote, once it ended well. */
+  record_id: string
+  /** Why no archive exists, once it ended without one. */
+  error: string
+}
+
 export type BackupSchedule = { last_success_date: string; last_attempt_date: string; attempts: number; last_error: string }
 export type BackupRemoteKind = 's3' | 'webdav' | 'sftp' | 'local'
 export type BackupRemoteTarget =
@@ -91,6 +106,9 @@ export type BackupStatus = {
   schedule: BackupSchedule
   remotes: BackupRemote[]
   backups: BackupRecord[]
+  /** The manual backups the gateway process ran, oldest first: the one
+   *  running, if any, and the newest few that ended. */
+  creations: BackupCreation[]
 }
 
 export type BackupScheduleDraft = {
@@ -166,6 +184,28 @@ export function parseBackupRecord(raw: unknown): BackupRecord | null {
     error: text(raw, 'error'),
     check: parseBackupCheck(fields(raw).check),
   }
+}
+
+function parseBackupCreation(raw: unknown): BackupCreation | null {
+  const started_at = text(raw, 'started_at')
+  if (!started_at) return null
+  return {
+    started_at,
+    phase: text(raw, 'phase'),
+    record_id: text(raw, 'record_id'),
+    error: text(raw, 'error'),
+  }
+}
+
+// An entry without a start is skipped rather than shown as something it is not.
+function parseBackupCreations(raw: unknown): BackupCreation[] {
+  const creations: BackupCreation[] = []
+  if (!Array.isArray(raw)) return creations
+  for (const item of raw) {
+    const parsed = parseBackupCreation(item)
+    if (parsed) creations.push(parsed)
+  }
+  return creations
 }
 
 function parseBackupCheck(raw: unknown): BackupCheck | null {
@@ -270,6 +310,7 @@ export function parseBackupStatus(raw: unknown): BackupStatus {
     },
     remotes,
     backups,
+    creations: parseBackupCreations(fields(raw).creations),
   }
 }
 
@@ -606,6 +647,35 @@ export function checkPhaseKey(phase: string): TranslationKey {
     case 'checking': return 'backupCheckChecking'
     default: return 'backupCheckDownloading'
   }
+}
+
+/** Whether a creation is still in its local stage. */
+export const createActive = (creating: BackupCreation | null) => !!creating && !['done', 'failed'].includes(creating.phase)
+
+/** The creation still running, if any: at most one backup runs at a time. */
+export function activeCreation(creations: BackupCreation[]): BackupCreation | null {
+  return creations.find((creating) => createActive(creating)) ?? null
+}
+
+/** The console's wording for one phase of a backup being created. */
+export function createPhaseKey(phase: string): TranslationKey {
+  return phase === 'archiving' ? 'backupCreatingArchiving' : 'backupCreatingSnapshotting'
+}
+
+/** How the creation the console started (`startedAt`) stands in the listing:
+ *  still running, no longer listed (the gateway restarted), ended without
+ *  an archive, or ended with the record it wrote — `null` when the listing
+ *  does not carry that record. A later creation, or one started elsewhere,
+ *  is never taken for it. */
+export function settledCreate(
+  startedAt: string,
+  status: BackupStatus,
+): { state: 'running' } | { state: 'interrupted' } | { state: 'failed'; error: string } | { state: 'created'; record: BackupRecord | null } {
+  const creating = status.creations.find((item) => item.started_at === startedAt)
+  if (!creating) return { state: 'interrupted' }
+  if (createActive(creating)) return { state: 'running' }
+  if (creating.phase === 'failed' || !creating.record_id) return { state: 'failed', error: creating.error }
+  return { state: 'created', record: status.backups.find((record) => record.id === creating.record_id) ?? null }
 }
 
 /** Among the checks the console started (`watched`), the ones the listing

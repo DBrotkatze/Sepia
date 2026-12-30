@@ -940,7 +940,7 @@ async fn backup_status(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::status_backups(&state.data_directory,&state.backup_jobs)})).into_response()
+    Json(json!({"configured":crate::backup::recovery_configured(&state.data_directory),"config":crate::backup::config(&state.data_directory),"schedule":crate::backup::schedule_status(&state.data_directory),"remotes":crate::backup::remote_status(&state.data_directory),"backups":crate::backup::status_backups(&state.data_directory,&state.backup_jobs),"creations":state.backup_jobs.creations().iter().map(|job| job.snapshot()).collect::<Vec<_>>()})).into_response()
 }
 async fn backup_remote_create(
     State(state): State<AppState>,
@@ -1070,8 +1070,14 @@ async fn backup_create(
     if let Some(response) = admin_only(&session) {
         return response;
     }
-    match crate::backup::create_backup(&state, input.include_bodies).await {
-        Ok(record) => Json(record).into_response(),
+    // The archive is written off the request: the answer is the job the
+    // console follows through the status listing.
+    match crate::backup::start_create(&state, input.include_bodies) {
+        Ok(job) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"create": job.snapshot()})),
+        )
+            .into_response(),
         Err(e) => error(StatusCode::CONFLICT, e),
     }
 }
