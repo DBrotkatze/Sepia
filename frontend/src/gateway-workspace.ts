@@ -222,11 +222,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
+    shouldNotifyRefreshError?: () => boolean,
   ) => {
     return completeWorkspaceMutation(
       operation,
       () => live.schedule(domains ?? 'all', true),
       (cause) => notify(cause instanceof Error ? cause.message : String(cause)),
+      shouldNotifyRefreshError,
     )
   }, [live, notify])
   const login = useCallback(async (username: string, password: string) => {
@@ -437,7 +439,11 @@ export interface GatewayWorkspace extends WorkspaceData {
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
   refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>
   checkGateway: () => Promise<GatewayStatus>
-  run: <Value>(operation: () => Promise<Value>, domains?: readonly WorkspaceDomain[]) => Promise<Value>
+  run: <Value>(
+    operation: () => Promise<Value>,
+    domains?: readonly WorkspaceDomain[],
+    shouldNotifyRefreshError?: () => boolean,
+  ) => Promise<Value>
   login: (username: string, password: string) => Promise<void>
   loginWithPasskey: (credential: Record<string, unknown>, challenge: string) => Promise<void>
   logout: () => Promise<void>

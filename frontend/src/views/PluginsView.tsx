@@ -15,6 +15,7 @@ import { api } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
 import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
+import { createPluginEditors, type PluginEditor } from '../plugin-editor'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
 
 // How long to wait before reading the install job again.
@@ -43,7 +44,8 @@ function parseInstallJob(raw: unknown): InstallJob | null {
   }
 }
 
-function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) {
+function ConfigEditor({ editor, onClose }: { editor: PluginEditor; onClose: () => void }) {
+  const { plugin } = editor
   const { notify, run } = useWorkspace()
   const t = useTranslation()
   const schema = plugin.configSchema as ConfigSchema
@@ -76,13 +78,14 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
         api(`/api/v1/plugins/${plugin.id}/config`, {
           method: 'PUT',
           body: JSON.stringify(outcome.request),
-        }), ['plugins'],
+        }), ['plugins'], editor.isCurrent,
       )
+      if (!editor.isCurrent()) return
       notify(t('pluginConfigSaved'))
       onClose()
     } catch (cause) {
+      if (!editor.isCurrent()) return
       notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
       setSaving(false)
     }
   }
@@ -203,7 +206,12 @@ export function PluginsView() {
   // The running install's phase, shown as the button's label and status line.
   const [installPhase, setInstallPhase] = useState<TranslationKey | ''>('')
   const [installFailure, setInstallFailure] = useState('')
-  const [configTarget, setConfigTarget] = useState<Plugin | null>(null)
+  const [configEditors] = useState(createPluginEditors)
+  const [configTarget, setConfigTarget] = useState<PluginEditor | null>(null)
+  const closeConfig = () => {
+    configEditors.close()
+    setConfigTarget(null)
+  }
   const [uiTarget, setUiTarget] = useState<Plugin | null>(null)
   const [uninstallTarget, setUninstallTarget] = useState<Plugin | null>(null)
   const [busyId, setBusyId] = useState('')
@@ -216,8 +224,9 @@ export function PluginsView() {
     alive.current = true
     return () => {
       alive.current = false
+      configEditors.close()
     }
-  }, [])
+  }, [configEditors])
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -402,7 +411,7 @@ export function PluginsView() {
                     className="button text-button"
                     title={t('pluginConfigure')}
                     disabled={!canManage}
-                    onClick={() => setConfigTarget(plugin)}
+                    onClick={() => setConfigTarget(configEditors.open(plugin))}
                   >
                     <Settings2 size={15} />
                     <span>{t('pluginConfigure')}</span>
@@ -480,12 +489,12 @@ export function PluginsView() {
 
       <Modal
         open={canManage && configTarget !== null}
-        onClose={() => setConfigTarget(null)}
-        title={configTarget ? `${t('pluginConfigure')} · ${configTarget.name}` : ''}
+        onClose={closeConfig}
+        title={configTarget ? `${t('pluginConfigure')} · ${configTarget.plugin.name}` : ''}
         description={t('pluginConfigDescription')}
       >
         {configTarget && (
-          <ConfigEditor plugin={configTarget} onClose={() => setConfigTarget(null)} />
+          <ConfigEditor key={configTarget.id} editor={configTarget} onClose={closeConfig} />
         )}
       </Modal>
 
