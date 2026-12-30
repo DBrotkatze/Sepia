@@ -2059,6 +2059,7 @@ export const translations = {
   backupCreatedRemoteFailed: ['Backup created, but the remote upload failed: {error}', '备份已创建，但远程上传失败：{error}', 'バックアップは作成されましたが、リモートアップロードに失敗しました：{error}'],
   backupCreatedRemotePending: ['Backup created. Remote copies are uploading.', '备份已创建，远程副本正在上传。', 'バックアップを作成しました。リモートコピーをアップロード中です。'],
   backupRemoteAttempts: ['Attempt {count}', '第 {count} 次尝试', '{count} 回目の試行'],
+  backupRecordUnsaved: ['The remote copy results above could not be saved to the backup record ({error}); after a gateway restart they show as interrupted.', '上面的远端复制结果未能写入备份记录（{error}）；网关重启后会显示为已中断。', '上記のリモートコピー結果をバックアップ記録に保存できませんでした（{error}）。ゲートウェイの再起動後は中断されたものとして表示されます。'],
   backupUploadPercent: ['{percent}% uploaded', '已上传 {percent}%', '{percent}% アップロード済み'],
   backupRemoteErrorInterrupted: ['Upload interrupted by a restart', '上传因重启而中断', '再起動によりアップロードが中断されました'],
   backupDeleteUploading: ['A remote copy is still uploading; the backup can be deleted once it finishes.', '远程副本仍在上传，完成后才能删除该备份。', 'リモートコピーのアップロード中です。完了後に削除できます。'],

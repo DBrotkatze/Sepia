@@ -41,6 +41,10 @@ export type BackupRecord = {
    *  backup ran, in the gateway's file order. */
   remotes: RemoteResult[]
   error: string
+  /** Why the remote-copy outcome shown is the gateway process's own and not
+   *  the record on disk: the record could not be written (`undefined` when
+   *  it could). After a restart the record shows the copies as interrupted. */
+  unsaved?: string
   /** The newest archive check (verify or restore-check) the gateway process
    *  ran for this record, running or ended; `null` when it ran none. */
   check: BackupCheck | null
@@ -184,6 +188,7 @@ export function parseBackupRecord(raw: unknown): BackupRecord | null {
     remote: text(raw, 'remote') || 'not_configured',
     remotes: parseRemoteResults(fields(raw).remotes),
     error: text(raw, 'error'),
+    unsaved: text(raw, 'unsaved') || undefined,
     check: parseBackupCheck(fields(raw).check),
   }
 }

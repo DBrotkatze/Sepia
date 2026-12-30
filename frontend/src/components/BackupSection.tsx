@@ -609,6 +609,7 @@ export function BackupSection() {
                                 )
                               })
                             : record.error && <span className="database-error backup-id" title={record.error}>{record.error}</span>}
+                          {record.unsaved && <span className="database-error backup-id" role="alert">{t('backupRecordUnsaved', { error: record.unsaved })}</span>}
                           {results[record.id] && <span className="backup-result"><Check size={13} /> {results[record.id]}</span>}
                           {check && (
                             <span className="backup-upload" role="status">

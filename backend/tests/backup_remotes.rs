@@ -583,6 +583,68 @@ async fn create_returns_before_a_slow_destination_finishes_and_status_reports_pr
 }
 
 #[tokio::test]
+async fn a_copy_outcome_the_record_cannot_take_is_shown_with_the_reason_until_restart() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let store = directory.path().join("webdav");
+    std::fs::create_dir_all(&store).unwrap();
+    let (dav, release) = held_webdav(store.clone()).await;
+    add_destination(
+        &client,
+        &base,
+        &admin,
+        "WebDAV",
+        json!({"kind": "webdav", "url": format!("{dav}/dav/sepia/"), "username": "dav-user", "password": "dav-pass"}),
+    )
+    .await
+    .expect("the destination is stored");
+    enable_backups(&client, &base, &admin).await;
+
+    let created =
+        tokio::time::timeout(Duration::from_secs(5), start_backup(&client, &base, &admin))
+            .await
+            .expect("the create request must not wait for the destination")
+            .clone();
+    let backup_id = created["id"].as_str().unwrap().to_string();
+    let bytes = created["bytes"].as_u64().unwrap();
+    // The destination holds its PUT until the record has been made
+    // unwritable: a directory stands where the record file was, so every
+    // later write of the outcome fails.
+    wait_for_backup(&client, &base, &admin, &backup_id, |record| {
+        record["remotes"][0]["sent_bytes"].as_u64() == Some(bytes)
+    })
+    .await;
+    let record_path = directory
+        .path()
+        .join("backups")
+        .join(format!("{backup_id}.json"));
+    std::fs::remove_file(&record_path).unwrap();
+    std::fs::create_dir(&record_path).unwrap();
+
+    release.send(true).unwrap();
+    // The copy itself lands; the listing shows the outcome the process saw
+    // and why the record does not carry it, instead of a copy still pending.
+    let finished = wait_for_backup(&client, &base, &admin, &backup_id, |record| {
+        !record["unsaved"].as_str().unwrap_or_default().is_empty()
+    })
+    .await;
+    assert_eq!(finished["remote"], "uploaded", "{finished}");
+    assert_eq!(finished["remotes"][0]["remote"], "uploaded", "{finished}");
+    assert_eq!(
+        std::fs::read(store.join("sepia").join(format!("{backup_id}.sepia"))).unwrap(),
+        std::fs::read(
+            directory
+                .path()
+                .join("backups")
+                .join(format!("{backup_id}.sepia"))
+        )
+        .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
     let directory = tempdir().unwrap();
     let (_state, base) = test_app(directory.path()).await;

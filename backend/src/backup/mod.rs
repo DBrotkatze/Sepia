@@ -169,6 +169,18 @@ struct JobRegistry {
     /// The remote-copy stages of backups still running in this process; see
     /// [`BackupJobs::copy_stage`].
     copy_stages: usize,
+    /// Remote-copy outcomes their record could not be given, by record id:
+    /// the record as it ended in memory and why it stayed unwritten. The
+    /// listing shows these in place of the stale record for as long as the
+    /// process lives; after a restart the record's `pending` entries are
+    /// settled as interrupted, whatever the copies did.
+    unsaved: BTreeMap<String, UnsavedUpload>,
+}
+
+/// A backup's remote-copy outcome that could not be written to its record.
+struct UnsavedUpload {
+    record: BackupRecord,
+    reason: String,
 }
 
 /// A running remote-copy stage, counted until it is dropped. It ends with
@@ -357,6 +369,28 @@ impl BackupJobs {
     pub fn copies_running(&self) -> bool {
         self.0.lock().unwrap().copy_stages > 0
     }
+
+    /// Keeps `record`'s remote-copy outcome, which could not be written to
+    /// the record on disk because of `reason`, for the listing to show.
+    fn keep_unsaved(&self, record: BackupRecord, reason: String) {
+        self.0
+            .lock()
+            .unwrap()
+            .unsaved
+            .insert(record.id.clone(), UnsavedUpload { record, reason });
+    }
+
+    /// The remote-copy outcomes this process could not write to their
+    /// records, in record id order.
+    fn unsaved(&self) -> Vec<(BackupRecord, String)> {
+        self.0
+            .lock()
+            .unwrap()
+            .unsaved
+            .values()
+            .map(|kept| (kept.record.clone(), kept.reason.clone()))
+            .collect()
+    }
 }
 
 /// Why a request that could not take the maintenance operation was refused:
@@ -540,24 +574,50 @@ pub(crate) fn status_backups(directory: &Path, jobs: &BackupJobs) -> Vec<serde_j
 
 /// Puts each record's live upload progress onto its remote entries and its
 /// newest check beside it. The persisted `RemoteResult` and record are
-/// unchanged; the console reads both off the listing only.
+/// unchanged; the console reads both off the listing only. An outcome the
+/// process could not write to its record stands in for the stale one, with
+/// `unsaved` saying why, so the console shows what the copies did.
 fn overlay_progress(records: &[BackupRecord], jobs: &BackupJobs) -> Vec<serde_json::Value> {
+    let unsaved = jobs.unsaved();
     records
         .iter()
         .map(|record| {
-            let mut value = serde_json::to_value(record).expect("a backup record serializes");
-            for entry in value["remotes"].as_array_mut().into_iter().flatten() {
-                let id = entry["id"].as_str().unwrap_or_default();
-                let sent = jobs.sent_bytes(&record.id, id);
-                entry["sent_bytes"] = serde_json::Value::from(sent);
-            }
-            value["check"] = jobs
-                .check(&record.id)
-                .map(|job| job.snapshot())
-                .unwrap_or(serde_json::Value::Null);
-            value
+            let kept = unsaved.iter().find(|(kept, _)| kept.id == record.id);
+            listing_entry(
+                kept.map(|(kept, _)| kept).unwrap_or(record),
+                jobs,
+                kept.map(|(_, reason)| reason),
+            )
         })
+        .chain(
+            unsaved
+                .iter()
+                .filter(|(kept, _)| !records.iter().any(|record| record.id == kept.id))
+                .map(|(kept, reason)| listing_entry(kept, jobs, Some(reason))),
+        )
         .collect()
+}
+
+/// One record of the listing: its live upload progress on its remote
+/// entries, its newest check beside it and, when the record on disk is
+/// stale, why its outcome could not be written.
+fn listing_entry(
+    record: &BackupRecord,
+    jobs: &BackupJobs,
+    unsaved: Option<&String>,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(record).expect("a backup record serializes");
+    for entry in value["remotes"].as_array_mut().into_iter().flatten() {
+        let id = entry["id"].as_str().unwrap_or_default();
+        let sent = jobs.sent_bytes(&record.id, id);
+        entry["sent_bytes"] = serde_json::Value::from(sent);
+    }
+    value["check"] = jobs
+        .check(&record.id)
+        .map(|job| job.snapshot())
+        .unwrap_or(serde_json::Value::Null);
+    value["unsaved"] = serde_json::Value::from(unsaved.map(String::as_str).unwrap_or_default());
+    value
 }
 
 /// Resolves the uploads a previous process left running: a record still
@@ -593,7 +653,12 @@ pub fn fail_interrupted_uploads(directory: &Path) {
         } else {
             format!("remote upload failed: {}", failed.join("; "))
         };
-        let _ = save_upload_state(directory, &mut record);
+        if let Err(message) = save_upload_state(directory, &mut record) {
+            eprintln!(
+                "backup {}: the interrupted copies could not be recorded: {message}",
+                record.id
+            );
+        }
     }
 }
 
@@ -1899,7 +1964,17 @@ async fn upload_remote_copies(
     _operation: crate::maintenance::OperationGuard,
 ) -> BackupRecord {
     let _copies = jobs.copy_stage();
-    record_remote_result(&directory, &keys, &jobs, &destinations, &mut record).await;
+    if let Err(reason) =
+        record_remote_result(&directory, &keys, &jobs, &destinations, &mut record).await
+    {
+        // The record on disk keeps its `pending` entries: the listing shows
+        // the outcome the copies had, with the reason it stayed unwritten.
+        eprintln!(
+            "backup {}: the remote copy results could not be saved: {reason}",
+            record.id
+        );
+        jobs.keep_unsaved(record.clone(), reason);
+    }
     let _ = apply_retention(&directory, &config(&directory));
     jobs.finish(&record.id);
     record
@@ -2117,21 +2192,28 @@ async fn download_remote(
 /// Uploads the archive to every destination `plan_remote_copies` prepared the
 /// record for, in file order, and records each outcome as it lands, so the
 /// console shows a copy that is still running and one that failed while the
-/// others continued.
+/// others continued. A destination's outcome that cannot be written at once
+/// is carried by the final summary; when that cannot be written either, the
+/// record on disk stays behind and the reason is returned.
 async fn record_remote_result(
     directory: &Path,
     keys: &crate::KeyStore,
     jobs: &BackupJobs,
     destinations: &[remote::RemoteStored],
     record: &mut BackupRecord,
-) {
+) -> Result<(), String> {
     let archive = directory
         .join("backups")
         .join(format!("{}.sepia", record.id));
     for (index, stored) in destinations.iter().enumerate() {
         let sent = jobs.begin(&record.id, &stored.id);
         record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive, &sent).await;
-        let _ = save_upload_state(directory, record);
+        if let Err(message) = save_upload_state(directory, record) {
+            eprintln!(
+                "backup {}: the outcome of the copy to {} could not be saved: {message}",
+                record.id, stored.name
+            );
+        }
     }
     let failed: Vec<String> = record
         .remotes
@@ -2150,7 +2232,7 @@ async fn record_remote_result(
     } else {
         format!("remote upload failed: {}", failed.join("; "))
     };
-    let _ = save_upload_state(directory, record);
+    save_upload_state(directory, record)
 }
 
 pub async fn verify_archive(
