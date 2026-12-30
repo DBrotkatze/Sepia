@@ -114,9 +114,10 @@ function pad(value: number): string {
 }
 
 /** 'YYYY-MM-DD HH:mm', read in the reader's own zone. */
-function stamp(ms: number): string {
+function stamp(ms: number, withOffset = false): string {
   const date = new Date(ms)
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  const value = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  return withOffset ? `${value} ${zoneOffset(ms)}` : value
 }
 
 function zoneName(): string {
@@ -144,7 +145,13 @@ export function buildReceiptSheet(
   const title = input.to !== null && input.periodLabel
     ? t('dashReceiptTitleSpan', { period: input.periodLabel })
     : t('dashReceiptTitle')
-  const span = `${stamp(input.from)} – ${input.to === null ? t('dashReceiptUntilNow') : stamp(input.to)}`
+  const fromStamp = stamp(input.from)
+  const toStamp = input.to === null ? null : stamp(input.to)
+  const repeatedLocalTime = toStamp !== null && fromStamp === toStamp
+  const changingOffset = input.to !== null && zoneOffset(input.from) !== zoneOffset(input.to)
+  const span = input.to === null
+    ? `${fromStamp} – ${t('dashReceiptUntilNow')}`
+    : `${stamp(input.from, changingOffset || repeatedLocalTime)} – ${stamp(input.to, changingOffset || repeatedLocalTime)}`
 
   const meta: ReceiptRow[] = [
     { label: t('dashReceiptPeriod'), value: span },
