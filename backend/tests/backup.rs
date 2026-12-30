@@ -342,6 +342,14 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     // Creating a backup before recovery is impossible, so this one succeeds.
     let created = start_backup(&client, &base, &admin, true).await;
     let id = created["id"].as_str().unwrap().to_string();
+    for entry in std::fs::read_dir(directory.path().join("backups")).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.ends_with(".verify") && !name.ends_with(".verify.db"),
+            "completed backup left a verification copy: {name}"
+        );
+    }
     assert!(sepia_gateway::backup::validate_id(&id).is_ok());
     assert_eq!(created["verified"], true);
     assert_eq!(created["remote"], "not_configured");
