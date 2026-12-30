@@ -940,7 +940,17 @@ pub async fn stage_release(
         tokio::fs::create_dir_all(&updates)
             .await
             .map_err(|error| format!("updates directory: {error}"))?;
-        let sent = client.get(&checksum_url).send().await;
+        // Bounded like the archive: a silent checksum source must not hold the
+        // maintenance operation forever.
+        let sent = match tokio::time::timeout(DOWNLOAD_IDLE, client.get(&checksum_url).send()).await
+        {
+            Ok(sent) => sent,
+            Err(_) => {
+                return Err(format!(
+                    "checksum download stalled: no response headers for {DOWNLOAD_IDLE:?}"
+                ));
+            }
+        };
         proxy_health = match &sent {
             Ok(response) => Some(response.status().as_u16() != 407),
             Err(error) => error.is_connect().then_some(false),
