@@ -6,7 +6,8 @@ if [[ $# -ne 2 ]]; then
   exit 2
 fi
 
-package=$(cd "$1" && pwd)
+unset CDPATH
+package=$(cd -- "$1" && pwd -P)
 port=$2
 executable=sepia-gateway
 if [[ -f "$package/bin/sepia-gateway.exe" ]]; then
@@ -17,22 +18,61 @@ if [[ ! -f "$package/LICENSE" || ! -f "$package/frontend/THIRD_PARTY_NOTICES.md"
   exit 1
 fi
 
+if [[ ! -x "$package/bin/$executable" || ! -f "$package/bin/$executable" ]]; then
+  echo "package is missing the gateway executable" >&2
+  exit 1
+fi
+
+# Give the gateway and each probe their own process group, including any helpers.
+set -m
 pid=
-cleanup() {
-  status=$?
-  if [[ -n "$pid" ]]; then
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  fi
-  if [[ $status -ne 0 && -f "$runtime/gateway.log" ]]; then
-    cat "$runtime/gateway.log" >&2
-  fi
-  rm -rf "$runtime"
-  exit "$status"
+probe_pid=
+
+# Bash defers traps during foreground commands. A wait on a background job
+# is interruptible even when only the shell receives INT or TERM.
+run_probe() {
+  local result=0
+  "$@" &
+  probe_pid=$!
+  wait "$probe_pid" || result=$?
+  probe_pid=
+  return "$result"
 }
+
+stop_job() {
+  local child=$1 target="-$1"
+  kill -0 -- "$target" 2>/dev/null || target=$child
+  if kill -TERM -- "$target" 2>/dev/null; then
+    for _ in {1..10}; do
+      kill -0 -- "$target" 2>/dev/null || break
+      sleep 0.05
+    done
+    kill -KILL -- "$target" 2>/dev/null || true
+  fi
+  wait "$child" 2>/dev/null || true
+}
+
+cleanup() {
+  local result=$?
+  trap '' INT TERM
+  if [[ -n "$probe_pid" ]]; then
+    stop_job "$probe_pid"
+  fi
+  if [[ -n "$pid" ]]; then
+    stop_job "$pid"
+  fi
+  if [[ $result -ne 0 && -f "$runtime/gateway.log" ]]; then
+    cat "$runtime/gateway.log" >&2 || true
+  fi
+  rm -rf -- "$runtime"
+  exit "$result"
+}
+
 runtime=$(mktemp -d)
 trap cleanup EXIT
-
+trap 'exit 130' INT
+trap 'exit 143' TERM
+runtime=$(cd -- "$runtime" && pwd -P)
 cd "$runtime"
 SEPIA_DATA_DIR="$runtime/data" \
 SEPIA_LISTEN="127.0.0.1:$port" \
@@ -42,7 +82,8 @@ SEPIA_BOOTSTRAP_TOKEN=release-smoke \
 pid=$!
 
 for _ in {1..60}; do
-  if status=$(curl -fsS "http://127.0.0.1:$port/api/v1/auth/status" 2>/dev/null); then
+  if run_probe curl -fsS "http://127.0.0.1:$port/api/v1/auth/status" >"$runtime/status.json" 2>/dev/null; then
+    status=$(<"$runtime/status.json")
     if [[ "$status" == *'"initialized":false'* ]]; then
       break
     fi
@@ -51,10 +92,11 @@ for _ in {1..60}; do
     echo "packaged gateway exited before becoming ready" >&2
     exit 1
   fi
-  sleep 1
+  run_probe sleep 1
 done
 if [[ "${status:-}" != *'"initialized":false'* ]]; then
   echo "packaged gateway did not report an uninitialized status" >&2
   exit 1
 fi
-curl -fsS "http://127.0.0.1:$port/" | grep -F '<div id="root"></div>' >/dev/null
+run_probe curl -fsS "http://127.0.0.1:$port/" >"$runtime/index.html"
+grep -F '<div id="root"></div>' "$runtime/index.html" >/dev/null
