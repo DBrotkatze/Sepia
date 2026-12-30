@@ -19,6 +19,7 @@ import {
   formatRateExact,
   formatTokensCompact,
   moveOverviewWidget,
+  overviewWindowsMatch,
   parseOverviewLayout,
   previousWindow,
   providerActivity,
@@ -40,6 +41,30 @@ import {
 
 const now = new Date('2026-12-05T10:30:00Z')
 const at = (time, rest) => ({ time, requests: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, cost_micros: 0, ...rest })
+
+test('a rolling receipt tolerates request skew but rejects a minute-old snapshot on resume', () => {
+  const initial = { from: '2026-11-05T10:30:00Z', to: '2026-12-05T10:30:00Z', bucket_seconds: 86400 }
+  const resumed = { from: '2026-11-05T10:31:00Z', to: '2026-12-05T10:31:00Z', bucket_seconds: 86400 }
+  assert.equal(overviewWindowsMatch('30 days', initial, resumed, resumed), false)
+  assert.equal(overviewWindowsMatch('30 days', resumed, resumed, initial), false)
+  assert.equal(overviewWindowsMatch('30 days', resumed, { ...resumed, from: '2026-11-05T10:31:00.450Z' }, resumed), true)
+})
+
+test('yesterday must have the same UTC bounds across analytics, usage and series', () => {
+  const before = { from: '2026-12-04T00:00:00Z', to: '2026-12-05T00:00:00Z', bucket_seconds: 3600 }
+  const after = { from: before.to, to: '2026-12-06T00:00:00Z', bucket_seconds: 3600 }
+  assert.equal(overviewWindowsMatch('yesterday', before, after, after), false)
+  assert.equal(overviewWindowsMatch('yesterday', before, before, after), false)
+  assert.equal(overviewWindowsMatch('yesterday', before, { ...before, to: after.to }), false)
+  assert.equal(overviewWindowsMatch('yesterday', before, { ...before, from: '2026-12-04T00:00:00+00:00' }, before), true)
+})
+
+test('open calendar windows can advance within a day, and missing echoes do not mask a date change', () => {
+  const morning = { from: '2026-12-05T00:00:00Z', to: '2026-12-05T10:00:00Z', bucket_seconds: 3600 }
+  assert.equal(overviewWindowsMatch('today', morning, { ...morning, to: '2026-12-05T10:00:01Z' }), true)
+  assert.equal(overviewWindowsMatch('today', morning, undefined, { ...morning, from: '2026-12-06T00:00:00Z' }), false)
+  assert.equal(overviewWindowsMatch('all', { from: null, to: null, bucket_seconds: 86400 }, undefined), true)
+})
 
 test('a window has a length in minutes and the one before it; all time spans from its first request', () => {
   const dayWindow = { from: '2026-12-04T10:30:00+00:00', to: '2026-12-05T10:30:00+00:00', bucket_seconds: 3600 }

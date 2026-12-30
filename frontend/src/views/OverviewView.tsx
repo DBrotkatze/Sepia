@@ -30,6 +30,7 @@ import {
   costCaption,
   DEFAULT_OVERVIEW_LAYOUT,
   failedRequests,
+  overviewWindowsMatch,
   previousWindow,
   quotaBoard,
   rankGroups,
@@ -144,9 +145,14 @@ export function OverviewView({
   // The page reads its own window: every figure on the board belongs to one
   // period, so none of them may come from a workspace snapshot loaded for
   // another page's period.
-  const [ownStats, setOwnStats] = useState<ApiOverviewAnalytics | null>(null)
-  const [usage, setUsage] = useState<UsageResponse | null>(null)
-  const [keySeries, setKeySeries] = useState<UsageSeriesRow[]>([])
+  const [reading, setReading] = useState<{
+    stats: ApiOverviewAnalytics
+    usage: UsageResponse | null
+    keySeries: UsageSeriesRow[]
+  } | null>(null)
+  const stats = reading?.stats ?? null
+  const usage = reading?.usage ?? null
+  const keySeries = reading?.keySeries
   const [rankings, setRankings] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageGroup[]>>>({})
   const [rankSeries, setRankSeries] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageSeriesRow[]>>>({})
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
@@ -154,8 +160,8 @@ export function OverviewView({
   // sliding period it was last loaded with (the provider table and Trends
   // read it). While the board shows exactly that window and no key filter,
   // its totals come from that read and the board issues no second one.
-  const reuseStats = keyFilter === null && analyticsPeriod === period
-  const stats: ApiOverviewAnalytics | null = reuseStats ? analytics : ownStats
+  const [staleSnapshot, setStaleSnapshot] = useState<ApiOverviewAnalytics | null>(null)
+  const reuseStats = keyFilter === null && analyticsPeriod === period && analytics !== staleSnapshot
   const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
   const [activityFailed, setActivityFailed] = useState(false)
@@ -185,9 +191,7 @@ export function OverviewView({
       // A new window starts with an empty board: figures read for the period before must not
       // linger under the new period's label while the new read is in flight or after it fails.
       readWindow.current = windowKey
-      setOwnStats(null)
-      setUsage(null)
-      setKeySeries([])
+      setReading(null)
       setRankings({})
       setRankSeries({})
       // The previous window's failures belong to that window: a new read in
@@ -231,14 +235,19 @@ export function OverviewView({
           result?.status === 'fulfilled' ? (result.value as Value) : null
         // A failed refresh keeps the last good figures on screen; only a first read that fails has nothing to show.
         if (tier === 'critical') {
-          const statsRead = value<ApiOverviewAnalytics>(results[0])
+          const statsRead = reuseStats ? analytics : value<ApiOverviewAnalytics>(results[0])
           const usageRead = value<UsageResponse>(results[1])
           const keySeriesRead = value<UsageSeriesResponse>(results[2])
-          if (statsRead) setOwnStats(statsRead)
-          if (usageRead) setUsage(usageRead)
-          if (keySeriesRead) setKeySeries(keySeriesRead.series)
+          // Keep totals and details together, including during cache replay and UTC rollovers.
+          const aligned = overviewWindowsMatch(period, statsRead?.window, usageRead?.window, keySeriesRead?.window)
+          if (statsRead && aligned) {
+            const next = { stats: statsRead, usage: usageRead, keySeries: keySeriesRead?.series ?? [] }
+            // Cached or partial answers may fill an empty board, but cannot roll it back.
+            setReading((held) => !fromCache && usageRead && keySeriesRead ? next : held ?? next)
+          }
           if (!fromCache) {
-            setFailures((held) => ({ ...held, stats: !reuseStats && !statsRead, usage: !usageRead || !keySeriesRead }))
+            if (!aligned && reuseStats) setStaleSnapshot(analytics)
+            setFailures((held) => ({ ...held, stats: !statsRead || !aligned, usage: !usageRead || !keySeriesRead }))
           }
           return
         }
@@ -288,7 +297,7 @@ export function OverviewView({
     }, delay)
     return () => window.clearTimeout(timer)
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
-  }, [period, range, keyFilter, dimension, analytics, analyticsPeriod, reloadTick])
+  }, [period, range, keyFilter, dimension, analytics, analyticsPeriod, reuseStats, reloadTick])
 
   useEffect(() => () => window.clearTimeout(trailingTimer.current), [])
 
@@ -306,11 +315,14 @@ export function OverviewView({
   // A tab that comes back reads the window again: events may have been missed while it was hidden.
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') reload()
+      if (document.visibilityState !== 'visible') return
+      // A newer workspace answer can still satisfy the debounced batch.
+      setStaleSnapshot(analytics)
+      reload()
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => document.removeEventListener('visibilitychange', onVisibility)
-  }, [reload])
+  }, [analytics, reload])
 
   // A remembered key filter holds only while that key still exists.
   useEffect(() => {
