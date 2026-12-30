@@ -157,6 +157,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
         }}
         onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
           if (count === 0) return
+          if (event.ctrlKey || event.metaKey || event.altKey) return
           if (event.key === 'Escape') {
             if (hover !== null) {
               event.preventDefault()

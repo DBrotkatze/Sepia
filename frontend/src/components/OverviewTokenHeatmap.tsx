@@ -680,6 +680,7 @@ export function OverviewTokenHeatmap({
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (!resolvedFocus) return
+    if (event.ctrlKey || event.metaKey || event.altKey) return
     if (!(event.target instanceof Element) || !event.target.matches('[role="gridcell"]')) return
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
