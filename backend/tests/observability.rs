@@ -982,8 +982,8 @@ async fn startup_recovery_closes_orphaned_realtime_sessions() {
             .collect();
     for id in ["connecting-session", "open-session"] {
         let (status, reason, ended_at) = statuses.get(id).unwrap();
-        assert_eq!(status, "failed");
-        assert_eq!(reason.as_deref(), Some("gateway_restarted"));
+        assert_eq!(status, "cancelled");
+        assert_eq!(reason.as_deref(), Some("gateway_restart"));
         assert!(ended_at.is_some());
     }
     assert_eq!(statuses["closed-session"].0, "success");

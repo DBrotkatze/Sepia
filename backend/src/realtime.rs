@@ -253,7 +253,7 @@ pub async fn realtime_upgrade(
     let path = upstream_path;
     let activity = state.maintenance().track();
     let handshake_timeout =
-        std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120) as u64);
+        std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120));
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
@@ -310,6 +310,9 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
     Ok(url.to_string())
 }
 
+// The upgrade closure hands over the session's own state; a struct would only
+// move the same fields one hop later.
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     state: AppState,
     client_socket: axum::extract::ws::WebSocket,
@@ -726,6 +729,7 @@ mod tests {
             "/client",
             axum::routing::get(move |ws: WebSocketUpgrade| async move {
                 let (summary, guard) = session(&state.store, "handshake").await;
+                let activity = state.maintenance().track();
                 ws.on_upgrade(move |socket| {
                     run_session(
                         state,
@@ -735,6 +739,8 @@ mod tests {
                         String::new(),
                         summary,
                         guard,
+                        activity,
+                        std::time::Duration::from_secs(5),
                     )
                 })
             }),

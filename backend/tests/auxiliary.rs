@@ -568,7 +568,7 @@ mod truncated_2xx {
                     .unwrap();
                 stream.read_exact(&mut vec![0; length]).await.unwrap();
                 hits.fetch_add(1, Ordering::SeqCst);
-                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{";
+                let reply = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{";
                 stream.get_mut().write_all(reply).await.unwrap();
                 stream.get_mut().shutdown().await.unwrap();
             }
@@ -576,7 +576,17 @@ mod truncated_2xx {
         (address, posts)
     }
 
-    async fn check(path: &str, model: &str, body: Value, expected_status: u16) {
+    // `task` names the creating endpoints (/v1/videos, /suno/submit/*): a
+    // 2xx whose body is interrupted may already be a billable upstream task,
+    // and since PR #453 an ordinary request no longer fails over either —
+    // the upstream answered 2xx, so a retry would repeat billable work.
+    async fn check(path: &str, model: &str, body: Value, task: bool) {
+        let expected_status = 502u16;
+        let interrupted = if task {
+            "upstream task response body was interrupted; task may already exist"
+        } else {
+            "upstream response body was interrupted"
+        };
         let (a, a_hits) = truncated_upstream().await;
         let (b, b_hits) = upstream().await;
         let directory = tempfile::tempdir().unwrap();
@@ -617,18 +627,14 @@ mod truncated_2xx {
             .unwrap();
 
         assert_eq!(a_hits.load(Ordering::SeqCst), 1);
-        let expected_retries = usize::from(expected_status == 200);
-        assert_eq!(b_hits.0.lock().unwrap().len(), expected_retries);
+        assert_eq!(b_hits.0.lock().unwrap().len(), 0);
         assert_eq!(response.status(), expected_status);
         let body: Value = response.json().await.unwrap();
         let requests = store.requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         let attempts = store.attempts(&requests[0].id).await.unwrap();
-        assert_eq!(attempts.len(), 1 + expected_retries);
-        assert_eq!(
-            attempts[0].error.as_deref(),
-            Some("upstream body unavailable")
-        );
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].error.as_deref(), Some(interrupted));
         let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
             .await
             .unwrap();
@@ -637,28 +643,16 @@ mod truncated_2xx {
             .await
             .unwrap();
         assert_eq!(reserved, 0);
-        if expected_status == 502 {
-            assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("upstream task may already exist")
-            );
-            assert_eq!(requests[0].status, "failed");
-            assert_eq!(attempts[0].status, "failed");
-            let usage: (i64, i64, i64) = sqlx::query_as(
-                "SELECT SUM(requests), SUM(tokens), SUM(amount_micros) FROM quota_usage",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(usage, (1, 0, 0));
-        } else {
-            assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
-            assert_eq!(requests[0].status, "success");
-            assert_eq!(attempts[0].status, "retry");
-            assert_eq!(attempts[1].status, "success");
-        }
+        assert_eq!(body["error"]["message"].as_str().unwrap(), interrupted);
+        assert_eq!(requests[0].status, "failed");
+        assert_eq!(attempts[0].status, "failed");
+        let usage: (i64, i64, i64) = sqlx::query_as(
+            "SELECT SUM(requests), SUM(tokens), SUM(amount_micros) FROM quota_usage",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(usage, (1, 0, 0));
     }
 
     #[tokio::test]
@@ -667,7 +661,7 @@ mod truncated_2xx {
             "/v1/videos",
             "sora-2",
             json!({"model":"sora-2","prompt":"a cat"}),
-            502,
+            true,
         )
         .await;
     }
@@ -678,7 +672,7 @@ mod truncated_2xx {
             "/v1/video/generations",
             "sora-2",
             json!({"model":"sora-2","prompt":"a cat"}),
-            502,
+            true,
         )
         .await;
     }
@@ -689,18 +683,18 @@ mod truncated_2xx {
             "/suno/submit/music",
             "suno_music",
             json!({"prompt":"a song","mv":"chirp-v4"}),
-            502,
+            true,
         )
         .await;
     }
 
     #[tokio::test]
-    async fn embeddings_retry_the_next_provider() {
+    async fn embeddings_do_not_repeat_a_completed_2xx_upstream() {
         check(
             "/v1/embeddings",
             "text-embedding-3-small",
             json!({"model":"text-embedding-3-small","input":"hi"}),
-            200,
+            false,
         )
         .await;
     }

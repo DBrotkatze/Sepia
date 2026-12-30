@@ -167,15 +167,33 @@ fn database_tokens(value: u64) -> Result<i64, String> {
 }
 
 impl Store {
+    /// Startup recovery: a gateway restart drops every in-flight realtime
+    /// session's guard without its terminal write. Mark the orphans
+    /// cancelled in bounded batches (a derived table keeps the LIMIT portable
+    /// on MySQL) and return how many rows were closed.
     pub async fn recover_orphaned_realtime_sessions(&self) -> Result<u64, String> {
-        let result = sqlx::query(
-            "UPDATE realtime_sessions SET status = 'failed', close_reason = 'gateway_restarted', ended_at = ? WHERE status IN ('connecting', 'open')",
-        )
-        .bind(Utc::now().to_rfc3339())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(result.rows_affected())
+        let mut recovered_total = 0u64;
+        loop {
+            let recovered = sqlx::query(
+                "UPDATE realtime_sessions
+                 SET status = 'cancelled', close_reason = 'gateway_restart', ended_at = ?
+                 WHERE status IN ('connecting', 'open') AND id IN (
+                     SELECT id FROM (
+                         SELECT id FROM realtime_sessions
+                         WHERE status IN ('connecting', 'open') LIMIT 100
+                     ) AS orphans
+                 )",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+            recovered_total += recovered;
+            if recovered < 100 {
+                return Ok(recovered_total);
+            }
+        }
     }
 
     pub async fn begin_realtime_session(
@@ -829,29 +847,6 @@ impl Store {
     }
     // A previous startup may have already cancelled the parent request.
     // Recover sessions independently, leaving counters and event history intact.
-    async fn recover_orphaned_realtime_sessions(&self) -> Result<(), String> {
-        loop {
-            // Materialize the limited batch in a derived table for MySQL.
-            let recovered = sqlx::query(
-                "UPDATE realtime_sessions
-                 SET status = 'cancelled', close_reason = 'gateway_restart', ended_at = ?
-                 WHERE status IN ('connecting', 'open') AND id IN (
-                     SELECT id FROM (
-                         SELECT id FROM realtime_sessions
-                         WHERE status IN ('connecting', 'open') LIMIT 100
-                     ) AS orphans
-                 )",
-            )
-            .bind(Utc::now().to_rfc3339())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
-            if recovered < 100 {
-                return Ok(());
-            }
-        }
-    }
     pub async fn request_bodies(
         &self,
         request_id: &str,

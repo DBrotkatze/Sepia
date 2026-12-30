@@ -27,7 +27,7 @@ use rmcp::{
 use serde_json::{Value, json};
 
 use crate::{
-    ClientKey, Store,
+    ClientKey,
     server::{AppState, error},
 };
 
