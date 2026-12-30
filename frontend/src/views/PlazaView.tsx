@@ -855,7 +855,7 @@ export function PlazaView() {
             <div className="plaza-variant-head">
               <strong className="mono">{variant.model}</strong>
               <CopyButton value={variant.model} onCopy={() => notify(t('copied'))} />
-              <span>{kindLabel(modelKind(variant.model))}</span>
+              <span>{kindLabel(modelKind(selectedFamily.base))}</span>
               <StatusText tone={matchedRoute ? 'positive' : 'neutral'}>
                 {t(matchedRoute ? 'plazaRoutable' : 'plazaNotRoutable')}
               </StatusText>

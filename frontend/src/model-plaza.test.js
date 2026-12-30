@@ -376,6 +376,31 @@ test('modelKind classifies by naming convention', () => {
   assert.equal(modelKind('kimi-k3'), 'chat')
 })
 
+test('namespaced media keep their badge kind in filters and their original id in results', () => {
+  const media = [
+    ['openai/whisper-1', 'audio'],
+    ['openai/dall-e-3', 'image'],
+    ['openai/sora-2', 'video'],
+    ['video/vendor/gpt-x', 'chat'],
+  ]
+  const families = groupFamilies(media.map(([model]) => ({ model, channels: [{ provider: 'alpha' }] })))
+  for (const [model, kind] of media) {
+    const matches = filterFamilies(families, [], { query: '', kind })
+    assert.deepEqual(matches.map((family) => modelKind(family.base)), [kind])
+    assert.equal(matches[0].variants[0].model, model)
+    assert.equal(modelKind(model), kind)
+  }
+})
+
+test('an explicit family mapping determines the kind shown and filtered', () => {
+  const families = groupFamilies([{ model: 'studio-v2', channels: [{ provider: 'alpha' }] }], {
+    explicitMappings: [{ variant: 'studio-v2', canonical: 'sora-2' }],
+  })
+  assert.equal(modelKind(families[0].base), 'video')
+  assert.equal(filterFamilies(families, [], { query: '', kind: 'video' }).length, 1)
+  assert.equal(filterFamilies(families, [], { query: '', kind: 'chat' }).length, 0)
+})
+
 test('filterFamilies combines query, kind, group, provider, routable and availability', () => {
   const families = groupFamilies(mapCatalog(catalog))
   const routes = [route()]
