@@ -333,7 +333,7 @@ async fn response_lifecycle_and_conversations_enforce_ip_whitelists() {
             let response = send(method, path.clone(), json!({}), "198.51.100.9")
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 403, "trusted={trusted_proxy} {path}");
+            assert_eq!(response.status(), 401, "trusted={trusted_proxy} {path}");
         }
         whitelist(&store, key_id, &[allowed_ip]).await;
         assert_eq!(

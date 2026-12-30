@@ -1120,7 +1120,6 @@ export const translations = {
   gatewayKeySignIn: ['View usage with this key', '使用密钥登录', 'このキーでサインイン'],
   keyLoginInvalid: ['This key cannot sign in. Check that you entered it correctly; it may also be disabled or expired.', '这把密钥无法登录。请检查是否输入正确，它也可能已被禁用或已过期。', 'このキーではサインインできません。入力を確認してください。無効化または期限切れの可能性があります。'],
   keyLoginBlocked: ['Too many failed sign-in attempts from this address. Try again in a few minutes.', '这个来源地址的登录失败次数过多，请稍后再试。', 'この接続元からのサインイン失敗が多すぎます。しばらくしてからもう一度お試しください。'],
-  keyLoginIpNotAllowed: ['This key may not be used from this address.', '这把密钥不允许从当前地址使用。', 'このキーはこの接続元からは使用できません。'],
   keyLoginTitle: ['Key login', '密钥登录', 'キーログイン'],
   keyLoginMaxFailed: ['Failed sign-in limit', '登录失败次数上限', 'サインイン失敗の上限'],
   keyLoginMaxFailedDescription: ['How many times one address may fail to sign in with a client key within 10 minutes before it is refused (1–100). A failed attempt stops counting 10 minutes after it happened; a successful sign-in does not clear them.', '同一来源地址在 10 分钟内用客户端密钥登录失败多少次后会被拒绝（1–100）。每次失败在 10 分钟后不再计入，登录成功不会清零。', '同じ接続元が 10 分間にクライアントキーでサインインに失敗できる回数です。超えると拒否されます（1〜100）。失敗は 10 分後に数えられなくなり、サインインに成功してもリセットされません。'],
