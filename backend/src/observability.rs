@@ -724,8 +724,10 @@ impl Store {
         }
         let _slot = SweepSlot(self.retention_running.clone());
         let days = self.retention_days().await?;
-        let deleted =
-            self.prune_requests_with(days, true).await? + self.prune_mcp_audit(days, true).await?;
+        let mut deleted = self.prune_requests_with(days, true).await?;
+        // The retention window may have changed during the request batches.
+        let audit_days = self.retention_days().await?;
+        deleted += self.prune_mcp_audit(audit_days, true).await?;
         if deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }
