@@ -126,16 +126,16 @@ export function restorePollDelay(phase: string): number {
 }
 
 /** Slices `file` into gateway-sized chunks and uploads them in order. */
-export function uploadArchive(
+export async function uploadArchive(
   file: { size: number; slice(start?: number, end?: number): Blob },
   send: (path: string, init: RequestInit) => Promise<unknown>,
   onProgress?: (done: number, total: number) => void,
 ): Promise<string> {
-  const begun = send('/api/v1/backups/import/begin', { method: 'POST', body: JSON.stringify({ total_bytes: file.size }) })
-  return begun.then(async (raw) => {
-    const uploadId = (raw as { upload_id?: unknown }).upload_id
-    if (typeof uploadId !== 'string' || uploadId.length !== 32) throw new Error('gateway did not start the upload')
-    let offset = 0
+  const raw = await send('/api/v1/backups/import/begin', { method: 'POST', body: JSON.stringify({ total_bytes: file.size }) })
+  const uploadId = (raw as { upload_id?: unknown } | null)?.upload_id
+  if (typeof uploadId !== 'string' || uploadId.length !== 32) throw new Error('gateway did not start the upload')
+  let offset = 0
+  try {
     let chunkBytes = UPLOAD_CHUNK_BYTES
     while (offset < file.size) {
       const end = Math.min(file.size, offset + chunkBytes)
@@ -158,7 +158,17 @@ export function uploadArchive(
       onProgress?.(offset, file.size)
     }
     return uploadId
-  })
+  } catch (cause) {
+    try {
+      await send(
+        `/api/v1/backups/import/abort?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
+        { method: 'DELETE' },
+      )
+    } catch {
+      // Cleanup is best effort. Preserve the original upload failure.
+    }
+    throw cause
+  }
 }
 
 /**
@@ -166,7 +176,7 @@ export function uploadArchive(
  * The headers stay a plain object: the API client merges them by spreading.
  */
 export function withBootstrapToken(init: RequestInit, token: string): RequestInit {
-  if (init.body instanceof Blob) {
+  if (init.body == null || init.body instanceof Blob) {
     return {
       ...init,
       headers: { ...Object.fromEntries(new Headers(init.headers)), [BOOTSTRAP_TOKEN_HEADER]: token },

@@ -126,6 +126,32 @@ test('an archive is uploaded in order, in gateway-sized chunks, at the running o
   ])
 })
 
+test('a failed chunk aborts once at the confirmed offset and preserves the upload error', async () => {
+  const file = new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 1)])
+  const id = 'a'.repeat(32)
+  const failure = new ApiError('backup upload write failed', 500)
+  const aborts = []
+  const send = async (path, init) => {
+    if (path.endsWith('/begin')) return { upload_id: id }
+    if (init.method === 'DELETE') {
+      aborts.push([path, init.body])
+      throw new ApiError('cleanup failed', 503)
+    }
+    if (path.endsWith('&offset=0')) return { bytes: UPLOAD_CHUNK_BYTES }
+    throw failure
+  }
+  await assert.rejects(uploadArchive(file, send), (error) => error === failure)
+  assert.deepEqual(aborts, [[`/api/v1/backups/import/abort?upload_id=${id}&offset=${UPLOAD_CHUNK_BYTES}`, undefined]])
+})
+
+test('a recovery abort sends credentials in the header without adding a request body', () => {
+  const credential = crypto.randomUUID()
+  const request = withBootstrapToken({ method: 'DELETE' }, credential)
+  assert.equal(request.method, 'DELETE')
+  assert.equal(request.body, undefined)
+  assert.ok(new Headers(request.headers).get(BOOTSTRAP_TOKEN_HEADER) === credential)
+})
+
 test('an upload that loses its offset stops instead of corrupting the archive', async () => {
   const file = new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 10)])
   const send = async (path) => (path.endsWith('/import/begin') ? { upload_id: 'u'.repeat(32) } : { bytes: 7 })
@@ -159,14 +185,17 @@ test('a recovery upload carries the bootstrap token on every import request', ()
 test('a chunk larger than the gateway accepts is resent in smaller pieces', async () => {
   const file = new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 1024)])
   const sizes = []
+  const aborts = []
   const send = async (path, init) => {
     if (path.endsWith('/import/begin')) return { upload_id: 'u'.repeat(32) }
+    if (init.method === 'DELETE') return aborts.push(path)
     const offset = Number(new URL(path, 'http://gateway').searchParams.get('offset'))
     sizes.push(init.body.size)
     if (init.body.size > 1024 * 1024) throw new ApiError('Request failed (413)', 413)
     return { bytes: offset + init.body.size }
   }
   assert.equal(await uploadArchive(file, send), 'u'.repeat(32))
+  assert.deepEqual(aborts, [])
   assert.deepEqual(sizes, [
     UPLOAD_CHUNK_BYTES,
     2 * 1024 * 1024,
@@ -181,9 +210,11 @@ test('a chunk larger than the gateway accepts is resent in smaller pieces', asyn
   const attempts = []
   const refusing = async (path, init) => {
     if (path.endsWith('/import/begin')) return { upload_id: 'u'.repeat(32) }
+    if (init.method === 'DELETE') return aborts.push(path)
     attempts.push(init.body.size)
     throw new ApiError('Request failed (413)', 413)
   }
   await assert.rejects(() => uploadArchive(file, refusing), /413/)
   assert.equal(Math.min(...attempts), MIN_UPLOAD_CHUNK_BYTES)
+  assert.deepEqual(aborts, [`/api/v1/backups/import/abort?upload_id=${'u'.repeat(32)}&offset=0`])
 })
