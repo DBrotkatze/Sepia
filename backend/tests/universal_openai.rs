@@ -561,6 +561,34 @@ async fn persistent_privacy_rejects_malformed_escaped_arguments_before_upstream(
 }
 
 #[tokio::test]
+async fn persistent_privacy_rejects_sensitive_media_references_before_upstream() {
+    // The default policy enables all built-in categories, including URLs.
+    let cases = [
+        (
+            "input_image",
+            "image_url",
+            "https://cdn.example.org/a.png",
+            "url (1)",
+        ),
+        (
+            "input_file",
+            "file_url",
+            "https://cdn.example.org/b.pdf",
+            "url (1)",
+        ),
+        ("input_file", "file_id", "file-13800138000", "cn_mobile (1)"),
+    ]
+    .map(|(kind, field, value, reason)| {
+        (
+            field,
+            json!({"role":"user","content":[{"type":kind,(field):value}]}),
+            reason,
+        )
+    });
+    assert_persistent_privacy_blocks(&cases).await;
+}
+
+#[tokio::test]
 async fn persistent_reasoning_never_reaches_dual_endpoint_channels() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) = store_with_route(

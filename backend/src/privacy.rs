@@ -1234,9 +1234,9 @@ impl<'a> Inspection<'a> {
                 }
             }
             Value::Object(fields) => {
-                let function_call = fields
-                    .get("type")
-                    .is_some_and(|kind| kind == "function_call");
+                let kind = fields.get("type").and_then(Value::as_str);
+                let function_call = kind == Some("function_call");
+                let media = matches!(kind, Some("input_image" | "input_file"));
                 for (name, field) in fields {
                     self.protected(name);
                     if matches!(name.as_str(), "output" | "content" | "summary")
@@ -1244,19 +1244,21 @@ impl<'a> Inspection<'a> {
                     {
                         self.check_text_parts(parts);
                     }
-                    if function_call
-                        && name == "arguments"
-                        && let Value::String(raw) = field
-                    {
-                        self.arguments(raw);
-                    } else if matches!(
-                        name.as_str(),
-                        "encrypted_content" | "file_data" | "data" | "model"
-                    ) && let Value::String(data) = field
-                    {
-                        self.protected(data);
-                    } else {
-                        self.native(field);
+                    match (name.as_str(), field) {
+                        ("arguments", Value::String(raw)) if function_call => self.arguments(raw),
+                        // A placeholder would point to a different resource.
+                        ("image_url" | "file_url" | "file_id", Value::String(reference))
+                            if media =>
+                        {
+                            self.protected(reference)
+                        }
+                        (
+                            "encrypted_content" | "file_data" | "data" | "model",
+                            Value::String(data),
+                        ) => {
+                            self.protected(data);
+                        }
+                        (_, field) => self.native(field),
                     }
                 }
             }
@@ -2220,6 +2222,25 @@ mod tests {
             let original = body.clone();
             let outcome = apply_persistent(&policy, &[7; 32], &mut body);
             assert_eq!(outcome.decision, Decision::Block);
+            assert_eq!(body, original);
+        }
+    }
+
+    #[test]
+    fn persistent_privacy_preserves_unmatched_media_references_verbatim() {
+        use serde_json::json;
+        let mut body = json!({"input":[{"role":"user","content":[
+            {"type":"input_image","image_url":"https://cdn.example.org/a%2Fb.png?size=L"},
+            {"type":"input_file","file_url":"https://cdn.example.org/a%20b.pdf"},
+            {"type":"input_file","file_id":"file-AbCd"},
+            {"type":"input_image","file_id":"file-XyZ"}
+        ]}]});
+        let original = body.clone();
+        for action in [Action::Redact, Action::Block] {
+            let mut policy = policy_with(action);
+            policy.allowlist = Allowlist::from_settings(Some(&json!(["cdn.example.org"])));
+            let outcome = apply_persistent(&policy, &Default::default(), &mut body);
+            assert_eq!(outcome.decision, Decision::Allow);
             assert_eq!(body, original);
         }
     }
