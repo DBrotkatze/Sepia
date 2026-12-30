@@ -326,7 +326,7 @@ export function familyRoutable(routes: RouteRule[], family: PlazaFamily): boolea
 }
 
 export function modelKind(model: string): PlazaKind {
-  const id = model.toLowerCase()
+  const id = model.slice(model.lastIndexOf('/') + 1).toLowerCase()
   if (/rerank|reranker/.test(id)) return 'rerank'
   if (/embed|embedding|text-embedding/.test(id)) return 'embedding'
   if (/moderation|omni-moderation/.test(id)) return 'moderation'
@@ -363,9 +363,9 @@ export function filterFamilies(
   const query = filters.query.trim().toLowerCase()
   return families
     .map((family) => {
+      if (filters.kind && filters.kind !== 'all' && modelKind(family.base) !== filters.kind) return null
       const variants: PlazaModel[] = []
       for (const variant of family.variants) {
-        if (filters.kind && filters.kind !== 'all' && modelKind(variant.model) !== filters.kind) continue
         if (filters.routableOnly && !modelRoutable(routes, variant)) continue
         const channels = variant.channels.filter((c) => plazaChannelVisible(c, filters))
         if (channels.length === 0) continue

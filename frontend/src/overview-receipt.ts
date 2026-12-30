@@ -6,6 +6,7 @@
 
 import type { TranslationKey } from './i18n'
 import { currencyCode, displayPrefs, formatChinaCount, formatRmb } from './display-format.ts'
+import { formatUsdCents } from './usage.ts'
 
 /** One already-folded line: a key with its nested models, or a bare model. */
 export type ReceiptItem = {
@@ -90,13 +91,12 @@ const REPOSITORY = 'lingyuins/Sepia'
 
 const COUNT = new Intl.NumberFormat('en')
 const TOKEN_COUNT = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
-const MONEY = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 
 const DASH = '—'
 
 function money(micros: number): string {
   const prefs = displayPrefs()
-  return prefs.chinaMode ? formatRmb(micros / 1e6, prefs) : MONEY.format(micros / 1e6)
+  return prefs.chinaMode ? formatRmb(micros / 1e6, prefs) : formatUsdCents(micros)
 }
 
 function tokenCount(value: number): string {

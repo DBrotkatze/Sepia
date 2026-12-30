@@ -130,22 +130,29 @@ export async function uploadArchive(
   file: { size: number; slice(start?: number, end?: number): Blob },
   send: (path: string, init: RequestInit) => Promise<unknown>,
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const raw = await send('/api/v1/backups/import/begin', { method: 'POST', body: JSON.stringify({ total_bytes: file.size }) })
+  signal?.throwIfAborted()
+  const raw = await send('/api/v1/backups/import/begin', {
+    method: 'POST', body: JSON.stringify({ total_bytes: file.size }), signal,
+  })
+  signal?.throwIfAborted()
   const uploadId = (raw as { upload_id?: unknown } | null)?.upload_id
   if (typeof uploadId !== 'string' || uploadId.length !== 32) throw new Error('gateway did not start the upload')
   let offset = 0
   try {
     let chunkBytes = UPLOAD_CHUNK_BYTES
     while (offset < file.size) {
+      signal?.throwIfAborted()
       const end = Math.min(file.size, offset + chunkBytes)
       let response: { bytes?: unknown }
       try {
         response = (await send(
           `/api/v1/backups/import/chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
-          { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file.slice(offset, end) },
+          { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: file.slice(offset, end), signal },
         )) as { bytes?: unknown }
       } catch (cause) {
+        signal?.throwIfAborted()
         const tooLarge = cause instanceof Error && 'status' in cause && cause.status === 413
         if (tooLarge && chunkBytes > MIN_UPLOAD_CHUNK_BYTES) {
           chunkBytes = Math.max(MIN_UPLOAD_CHUNK_BYTES, chunkBytes / 2)
@@ -153,19 +160,24 @@ export async function uploadArchive(
         }
         throw cause
       }
+      signal?.throwIfAborted()
       if (response.bytes !== end) throw new Error('backup upload offset mismatch')
       offset = end
       onProgress?.(offset, file.size)
     }
     return uploadId
   } catch (cause) {
-    try {
-      await send(
-        `/api/v1/backups/import/abort?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
-        { method: 'DELETE' },
-      )
-    } catch {
-      // Cleanup is best effort. Preserve the original upload failure.
+    // An upload abandoned with its dialog sends nothing more, so it cannot race
+    // the next dialog's upload; the gateway sweeps a day-old partial file.
+    if (!signal?.aborted) {
+      try {
+        await send(
+          `/api/v1/backups/import/abort?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}`,
+          { method: 'DELETE' },
+        )
+      } catch {
+        // Cleanup is best effort. Preserve the original upload failure.
+      }
     }
     throw cause
   }

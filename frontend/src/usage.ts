@@ -255,14 +255,33 @@ export function totalTokens(group: UsageMeasures): number {
   return group.input_tokens + group.output_tokens
 }
 
+// Use decimal rounding for every USD display, including half cents such as $1.005.
+function usdFormatter(digits: number, useGrouping = false) {
+  const dollars = new Intl.NumberFormat('en-US', {
+    style: 'currency', currency: 'USD', useGrouping,
+    minimumFractionDigits: digits, maximumFractionDigits: digits,
+  })
+  // A nonzero credit can round to negative zero at the display precision.
+  const negativeZero = dollars.format(-0)
+  const zero = dollars.format(0)
+  return (micros: number) => {
+    const formatted = dollars.format(Number.isFinite(micros) ? micros / 1_000_000 : 0)
+    return formatted === negativeZero ? zero : formatted
+  }
+}
+
+const formatWholeDollars = usdFormatter(0)
+export const formatUsdCents = usdFormatter(2, true)
+const formatSmallCost = usdFormatter(4)
+
 export function formatCostMicros(micros: number, prefs: DisplayPrefs = displayPrefs()): string {
   if (prefs.chinaMode) return formatRmb(micros / 1_000_000, prefs)
   if (!Number.isFinite(micros) || micros <= 0) return '$0'
-  const dollars = micros / 1_000_000
   // Anything below half of the smallest printed digit would round to a
   // misleading `$0.0000`, so it reports the bound instead.
-  if (dollars < 0.00005) return '$<0.0001'
-  return `$${dollars >= 100 ? dollars.toFixed(0) : dollars >= 1 ? dollars.toFixed(2) : dollars.toFixed(4)}`
+  if (micros < 50) return '$<0.0001'
+  if (micros >= 100_000_000) return formatWholeDollars(micros)
+  return micros >= 1_000_000 ? formatUsdCents(micros) : formatSmallCost(micros)
 }
 
 export function formatShare(value: number | null): string {

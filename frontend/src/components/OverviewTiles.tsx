@@ -6,12 +6,13 @@ import { ArrowDown, ArrowUp, ChevronRight, Receipt } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useLocale, useTranslation } from '../workspace'
 import { chartTimeLabel } from '../analytics'
-import { formatCostMicros, formatCount } from '../usage'
+import { formatCount } from '../usage'
 import {
   changeTrend,
   costCaption,
   formatChange,
   formatFull,
+  formatOverviewCost,
   formatPercent,
   formatPerRequest,
   formatRateCompact,
@@ -270,8 +271,8 @@ export function OverviewTile({
           link={<TileLink onClick={onOpenReceipt} icon={<Receipt size={12} aria-hidden="true" />}>{t('dashReceiptOpen')}</TileLink>}
         >
           <div className="ov-tile-value">
-            {formatCostMicros(data.costMicros)}
-            {data.deltas && <Delta change={data.deltas.cost} previous={data.previous?.costMicros ?? null} format={formatCostMicros} tip={tip} />}
+            {formatOverviewCost(data.costMicros)}
+            {data.deltas && <Delta change={data.deltas.cost} previous={data.previous?.costMicros ?? null} format={formatOverviewCost} tip={tip} />}
           </div>
           <div className="ov-tile-caption">
             {caption.kind === 'per_request' ? (
@@ -303,7 +304,7 @@ export function OverviewTile({
             tone="neutral"
             height={44}
             label={time}
-            format={(value) => formatCostMicros(Math.round(value * 1_000_000))}
+            format={(value) => formatOverviewCost(Math.round(value * 1_000_000))}
           />
         </Tile>
       )
