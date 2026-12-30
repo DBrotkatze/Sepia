@@ -1,4 +1,4 @@
-use crate::store::{AdminSession, UserRole};
+use crate::store::{AdminSession, ProviderListDetails, UserRole};
 use crate::updates::ProviderUpdate;
 use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
@@ -1569,28 +1569,33 @@ async fn providers(
         Ok(providers) => providers,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
-    let mut output = Vec::new();
+    // The keys, mode, addresses, sync state and monitor of every provider
+    // come from one read per table instead of five reads per provider.
+    let details = match state.store.provider_list_details().await {
+        Ok(details) => details,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    let ProviderListDetails {
+        mut keys,
+        modes,
+        mut endpoints,
+        mut sync_states,
+        mut monitors,
+    } = details;
+    let mut output = Vec::with_capacity(providers.len());
     for provider in providers {
-        let keys = match state.store.provider_keys(provider.id).await {
-            Ok(keys) => keys,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        // A provider deleted between the two reads is no longer listed.
+        let Some(mode) = modes.get(&provider.id) else {
+            continue;
         };
-        let mode = match state.store.provider_mode(provider.id).await {
-            Ok(mode) => mode,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let endpoints = match state.store.provider_endpoints(provider.id).await {
-            Ok(endpoints) => endpoints,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let sync = match state.store.provider_model_sync_state(provider.id).await {
-            Ok(sync) => sync,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
-        let monitor = match state.store.provider_monitor(provider.id).await {
-            Ok(monitor) => monitor,
-            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-        };
+        let keys = keys.remove(&provider.id).unwrap_or_default();
+        let endpoints = endpoints.remove(&provider.id).unwrap_or_default();
+        let sync = sync_states
+            .remove(&provider.id)
+            .unwrap_or((false, None, String::new()));
+        let monitor = monitors
+            .remove(&provider.id)
+            .unwrap_or_else(|| state.store.default_provider_monitor(provider.id));
         let headers = if session.role == UserRole::Admin {
             provider.rewrite.headers.clone()
         } else {
@@ -1949,6 +1954,7 @@ async fn model_catalog(State(state): State<AppState>) -> Response {
 pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, String> {
     let providers = state.store.providers().await?;
     let routes = state.store.routes().await?;
+    let mut keys = state.store.provider_keys_map().await?;
     // Display reads every price row (input-only embedding fills included);
     // billing and cost-optimized ordering keep the dual-price gate.
     let prices = state.store.channel_price_rows().await?;
@@ -1961,7 +1967,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
     let (source, fetched_at) = state.store.catalog_meta().await?;
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
-        let keys = state.store.provider_keys(provider.id).await?;
+        let keys = keys.remove(&provider.id).unwrap_or_default();
         for model in &provider.models {
             let price = prices.iter().find(|(provider_id, priced, _, _, _, _)| {
                 *provider_id == provider.id && priced == model

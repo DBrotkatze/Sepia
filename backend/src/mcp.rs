@@ -966,12 +966,19 @@ fn definitions() -> Vec<McpTool> {
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let providers = state.store.providers().await?;
+                // One read per table for every provider, not three per provider.
+                let modes = state.store.provider_modes().await?;
+                let mut keys = state.store.provider_keys_map().await?;
+                let mut endpoints = state.store.provider_endpoints_map().await?;
                 let mut rows = Vec::new();
                 for provider in &providers {
-                    let mode = state.store.provider_mode(provider.id).await?;
-                    let keys = state.store.provider_keys(provider.id).await?;
-                    let endpoints = state.store.provider_endpoints(provider.id).await?;
-                    let mut row = provider_json(provider, &mode);
+                    // A provider deleted between the reads is left out.
+                    let Some(mode) = modes.get(&provider.id) else {
+                        continue;
+                    };
+                    let keys = keys.remove(&provider.id).unwrap_or_default();
+                    let endpoints = endpoints.remove(&provider.id).unwrap_or_default();
+                    let mut row = provider_json(provider, mode);
                     row["proxy_pool_id"] = json!(provider.proxy_pool_id);
                     row["headers"] =
                         json!(crate::rewrite::redacted_headers(&provider.rewrite.headers));

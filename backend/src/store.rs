@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, any::AnyPoolOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -159,6 +159,16 @@ pub struct ProviderKeyInfo {
     pub id: i64,
     pub models: Option<Vec<String>>,
     pub endpoint_id: Option<i64>,
+}
+/// The keys, mode, addresses, model-sync state and monitor state that the
+/// provider list shows next to every provider, each read once for all
+/// providers and grouped by provider id.
+pub struct ProviderListDetails {
+    pub keys: HashMap<i64, Vec<ProviderKeyInfo>>,
+    pub modes: HashMap<i64, String>,
+    pub endpoints: HashMap<i64, Vec<ProviderEndpoint>>,
+    pub sync_states: HashMap<i64, (bool, Option<String>, String)>,
+    pub monitors: HashMap<i64, ProviderMonitor>,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderMonitor {
@@ -1261,25 +1271,30 @@ impl Store {
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
         let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
-        let mut providers = Vec::new();
+        // Every provider's models in one read, grouped by provider in model
+        // order, instead of one read per provider.
+        let mut models: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
+        for row in sqlx::query(
+            "SELECT provider_id, model FROM provider_models ORDER BY provider_id, model",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            models
+                .entry(row.get("provider_id"))
+                .or_default()
+                .push(row.get("model"));
+        }
+        let mut providers = Vec::with_capacity(rows.len());
         for row in rows {
-            let id = row.get("id");
-            let models = sqlx::query(
-                "SELECT model FROM provider_models WHERE provider_id = ? ORDER BY model",
-            )
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| r.get("model"))
-            .collect();
+            let id: i64 = row.get("id");
             providers.push(Provider {
                 id,
                 name: row.get("name"),
                 protocol: ProviderProtocol::parse(row.get("protocol"))?,
                 endpoint: row.get("endpoint"),
-                models,
+                models: models.remove(&id).unwrap_or_default(),
                 key_count: row.get("key_count"),
                 group_id: row.get("group_id"),
                 enabled: row.get("enabled"),
@@ -1295,7 +1310,7 @@ impl Store {
         }
         Ok(providers)
     }
-    fn default_provider_monitor(provider_id: i64) -> ProviderMonitor {
+    pub(crate) fn default_provider_monitor(provider_id: i64) -> ProviderMonitor {
         ProviderMonitor {
             provider_id,
             enabled: false,
@@ -2243,6 +2258,108 @@ impl Store {
             })
             .collect()
     }
+    /// Every provider's enabled keys by provider id, each list in key order.
+    pub async fn provider_keys_map(&self) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
+        let rows = sqlx::query("SELECT provider_id, id, models, endpoint_id FROM provider_keys WHERE disabled = 0 ORDER BY provider_id, id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut keys: HashMap<i64, Vec<ProviderKeyInfo>> = HashMap::new();
+        for row in rows {
+            let models: Option<String> = row.get("models");
+            keys.entry(row.get("provider_id"))
+                .or_default()
+                .push(ProviderKeyInfo {
+                    id: row.get("id"),
+                    endpoint_id: row.get("endpoint_id"),
+                    models: models
+                        .map(|models| serde_json::from_str(&models))
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
+                });
+        }
+        Ok(keys)
+    }
+
+    /// Every provider's channel mode by provider id.
+    pub async fn provider_modes(&self) -> Result<HashMap<i64, String>, String> {
+        sqlx::query("SELECT id, mode FROM providers")
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| (row.get("id"), row.get("mode")))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every provider's addresses by provider id, each list in address order.
+    pub async fn provider_endpoints_map(
+        &self,
+    ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
+        let rows = sqlx::query("SELECT provider_id, id, endpoint FROM provider_endpoints ORDER BY provider_id, position, id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut endpoints: HashMap<i64, Vec<ProviderEndpoint>> = HashMap::new();
+        for row in rows {
+            endpoints
+                .entry(row.get("provider_id"))
+                .or_default()
+                .push(ProviderEndpoint {
+                    id: row.get("id"),
+                    endpoint: row.get("endpoint"),
+                });
+        }
+        Ok(endpoints)
+    }
+
+    /// Every stored model-sync state by provider id; a provider without a
+    /// row is missing from the map.
+    pub async fn provider_model_sync_states(
+        &self,
+    ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
+        // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
+        let rows = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
+            "SELECT provider_id, CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync"
+        } else {
+            "SELECT provider_id, enabled, last_attempt_at, last_error FROM provider_model_sync"
+        })
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get("provider_id"),
+                    (
+                        row.get("enabled"),
+                        row.get("last_attempt_at"),
+                        row.get("last_error"),
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    /// [`Self::provider_list_details`] in one call: one read per table.
+    pub async fn provider_list_details(&self) -> Result<ProviderListDetails, String> {
+        Ok(ProviderListDetails {
+            keys: self.provider_keys_map().await?,
+            modes: self.provider_modes().await?,
+            endpoints: self.provider_endpoints_map().await?,
+            sync_states: self.provider_model_sync_states().await?,
+            monitors: self
+                .provider_monitors()
+                .await?
+                .into_iter()
+                .map(|monitor| (monitor.provider_id, monitor))
+                .collect(),
+        })
+    }
+
     pub async fn provider_model_sync_state(
         &self,
         provider_id: i64,
