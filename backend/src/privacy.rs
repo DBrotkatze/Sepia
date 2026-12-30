@@ -1346,12 +1346,35 @@ pub fn dry_run(policy: &Policy, key: &[u8; 32], text: &str) -> Vec<(Kind, usize,
 /// Replaces placeholders with their original values. Values re-enter a
 /// Rust string, so quoting is handled by the protocol encoder.
 pub fn restore_text(text: &str, redactions: &[Redaction]) -> String {
+    replace_all(redactions, text.to_owned(), RestoreAs::Text)
+}
+
+enum RestoreAs {
+    Text,
+    JsonString,
+}
+
+fn replace_all(redactions: &[Redaction], mut text: String, context: RestoreAs) -> String {
     if !text.contains('<') {
-        return text.to_owned();
+        return text;
     }
-    redactions.iter().fold(text.to_owned(), |text, redaction| {
-        text.replace(&redaction.placeholder, &redaction.value)
-    })
+    for redaction in redactions {
+        if !text.contains(&redaction.placeholder) {
+            continue;
+        }
+        let encoded;
+        let replacement = match context {
+            RestoreAs::Text => redaction.value.as_str(),
+            RestoreAs::JsonString => {
+                // The argument document already supplies the surrounding
+                // quotes. Only insert the escaped contents, even in a delta.
+                encoded = serde_json::to_string(&redaction.value).expect("serialize JSON string");
+                &encoded[1..encoded.len() - 1]
+            }
+        };
+        text = text.replace(&redaction.placeholder, replacement);
+    }
+    text
 }
 
 // String fields of a native Responses output item that carry model text.
@@ -1362,9 +1385,14 @@ fn restore_native_item(value: &mut Value, redactions: &[Redaction]) {
         Value::Object(map) => {
             for (name, field) in map.iter_mut() {
                 if NATIVE_TEXT_FIELDS.contains(&name.as_str())
-                    && let Some(text) = field.as_str()
+                    && let Value::String(text) = field
                 {
-                    *field = Value::String(restore_text(text, redactions));
+                    let context = if name == "arguments" {
+                        RestoreAs::JsonString
+                    } else {
+                        RestoreAs::Text
+                    };
+                    *text = replace_all(redactions, std::mem::take(text), context);
                 } else {
                     restore_native_item(field, redactions);
                 }
@@ -1391,7 +1419,8 @@ pub fn restore_response(response: &mut ChatResponse, redactions: &[Redaction]) {
                 *text = restore_text(text, redactions)
             }
             ContentBlock::ToolCall { arguments, .. } => {
-                *arguments = restore_text(arguments, redactions)
+                *arguments =
+                    replace_all(redactions, std::mem::take(arguments), RestoreAs::JsonString)
             }
             _ => {}
         }
@@ -1408,17 +1437,14 @@ pub fn restore_response(response: &mut ChatResponse, redactions: &[Redaction]) {
     }
 }
 
-fn replace_all(redactions: &[Redaction], text: String) -> String {
-    if !text.contains('<') {
-        return text;
-    }
-    redactions.iter().fold(text, |text, redaction| {
-        text.replace(&redaction.placeholder, &redaction.value)
-    })
-}
-
 /// Appends a delta to `pending` and returns the part that can be sent.
-fn push(redactions: &[Redaction], longest: usize, pending: &mut String, delta: &str) -> String {
+fn push(
+    redactions: &[Redaction],
+    longest: usize,
+    pending: &mut String,
+    delta: &str,
+    context: RestoreAs,
+) -> String {
     pending.push_str(delta);
     if let Some(position) = pending.rfind('<') {
         let tail = &pending[position..];
@@ -1429,10 +1455,10 @@ fn push(redactions: &[Redaction], longest: usize, pending: &mut String, delta: &
         {
             let head = pending[..position].to_owned();
             pending.drain(..position);
-            return replace_all(redactions, head);
+            return replace_all(redactions, head, context);
         }
     }
-    replace_all(redactions, std::mem::take(pending))
+    replace_all(redactions, std::mem::take(pending), context)
 }
 
 /// An empty restored text carries no event.
@@ -1481,16 +1507,22 @@ impl Restorer {
 
     fn restore_arguments(&mut self, index: usize, delta: &str) -> Option<StreamEvent> {
         let pending = self.pending_arguments.entry(index).or_default();
-        push(&self.redactions, self.longest, pending, delta)
-            .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
+        push(
+            &self.redactions,
+            self.longest,
+            pending,
+            delta,
+            RestoreAs::JsonString,
+        )
+        .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
     }
 
     /// Releases the tail held back for one tool call, if any.
     fn settle_argument(&mut self, index: usize) -> Vec<StreamEvent> {
-        let Some(mut tail) = self.pending_arguments.remove(&index) else {
+        let Some(tail) = self.pending_arguments.remove(&index) else {
             return Vec::new();
         };
-        replace_all(&self.redactions, std::mem::take(&mut tail))
+        replace_all(&self.redactions, tail, RestoreAs::JsonString)
             .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
             .into_iter()
             .collect()
@@ -1507,6 +1539,7 @@ impl Restorer {
                 self.longest,
                 &mut self.pending_text,
                 &text,
+                RestoreAs::Text,
             )
             .into_event(StreamEvent::Delta)
             .into_iter()
@@ -1516,6 +1549,7 @@ impl Restorer {
                 self.longest,
                 &mut self.pending_text,
                 &text,
+                RestoreAs::Text,
             )
             .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
             .into_iter()
@@ -1525,6 +1559,7 @@ impl Restorer {
                 self.longest,
                 &mut self.pending_reasoning,
                 &text,
+                RestoreAs::Text,
             )
             .into_event(|text| StreamEvent::Content(ContentBlock::OpenAIReasoning(text)))
             .into_iter()
@@ -1548,7 +1583,7 @@ impl Restorer {
             }) => vec![StreamEvent::Content(ContentBlock::ToolCall {
                 id,
                 name,
-                arguments: restore_text(&arguments, &self.redactions),
+                arguments: replace_all(&self.redactions, arguments, RestoreAs::JsonString),
             })],
             other => vec![other],
         }
@@ -1559,13 +1594,18 @@ impl Restorer {
     /// without an end event.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut events = Vec::new();
-        let restored = replace_all(&self.redactions, std::mem::take(&mut self.pending_text));
+        let restored = replace_all(
+            &self.redactions,
+            std::mem::take(&mut self.pending_text),
+            RestoreAs::Text,
+        );
         if !restored.is_empty() {
             events.push(StreamEvent::Delta(restored));
         }
         let reasoning = replace_all(
             &self.redactions,
             std::mem::take(&mut self.pending_reasoning),
+            RestoreAs::Text,
         );
         if !reasoning.is_empty() {
             events.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
@@ -1573,7 +1613,7 @@ impl Restorer {
             )));
         }
         for (index, tail) in std::mem::take(&mut self.pending_arguments) {
-            let restored = replace_all(&self.redactions, tail);
+            let restored = replace_all(&self.redactions, tail, RestoreAs::JsonString);
             if !restored.is_empty() {
                 events.push(StreamEvent::ToolCallDelta {
                     index,
@@ -2371,6 +2411,84 @@ mod tests {
             restorer.restore_event(StreamEvent::Delta("hello".into())),
             vec![StreamEvent::Delta("hello".into())]
         );
+    }
+
+    #[test]
+    fn escaped_tool_arguments_round_trip_in_complete_calls_and_four_byte_deltas() {
+        use serde_json::json;
+        let label = "tag \"first\"\\path\nsecond";
+        let rules = json!([{"kind":"account", "pattern":regex::escape(label)}]);
+        validate_setting("privacy_custom_rules", &rules).unwrap();
+        let policy = policy(&HashMap::from([
+            ("privacy_enabled".into(), json!(true)),
+            ("privacy_custom_rules".into(), rules),
+        ]))
+        .unwrap();
+        let original = json!({"label":label,"to":"alice@example.com"});
+        let mut item = json!({"type":"function_call","arguments":original.to_string()});
+        let outcome = apply_persistent(&policy, &Default::default(), &mut item);
+        assert_eq!(outcome.decision, Decision::Redact);
+        let arguments = item["arguments"].as_str().unwrap().to_owned();
+        let sent: Value = serde_json::from_str(&arguments).unwrap();
+        let placeholder = sent["label"].as_str().unwrap();
+        assert!(placeholder.starts_with("<account_"));
+        assert!(sent["to"].as_str().unwrap().starts_with("<email_"));
+
+        let call = ContentBlock::ToolCall {
+            id: "c".into(),
+            name: "send".into(),
+            arguments: arguments.clone(),
+        };
+        let mut response = ChatResponse::from_content(
+            "r".into(),
+            "m".into(),
+            vec![ContentBlock::Text(placeholder.into()), call.clone()],
+            crate::protocol::FinishReason::ToolUse,
+            1,
+            1,
+        );
+        response.native_responses_output = Some(vec![item]);
+        restore_response(&mut response, &outcome.redactions);
+        assert_eq!(response.text, label);
+        let check = |raw: &str| assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), original);
+        let ContentBlock::ToolCall {
+            arguments: complete,
+            ..
+        } = &response.content[1]
+        else {
+            panic!("missing tool call");
+        };
+        check(complete);
+        let output = response.native_responses_output.unwrap();
+        check(output[0]["arguments"].as_str().unwrap());
+
+        let mut restorer = Restorer::new(&outcome.redactions).unwrap();
+        assert_eq!(
+            restorer.restore_event(StreamEvent::Content(call)),
+            vec![StreamEvent::Content(response.content[1].clone())]
+        );
+        let mut restored = String::new();
+        for chunk in arguments.as_bytes().chunks(4) {
+            for event in restorer.restore_event(StreamEvent::ToolCallDelta {
+                index: 0,
+                arguments: std::str::from_utf8(chunk).unwrap().into(),
+            }) {
+                let StreamEvent::ToolCallDelta {
+                    index: 0,
+                    arguments,
+                } = event
+                else {
+                    panic!("unexpected tool call event");
+                };
+                restored.push_str(&arguments);
+            }
+        }
+        assert_eq!(
+            restorer.restore_event(StreamEvent::ToolCallEnd { index: 0 }),
+            vec![StreamEvent::ToolCallEnd { index: 0 }]
+        );
+        assert!(restorer.finish().is_empty());
+        check(&restored);
     }
 
     #[test]

@@ -589,6 +589,71 @@ async fn persistent_privacy_rejects_sensitive_media_references_before_upstream()
 }
 
 #[tokio::test]
+async fn persistent_privacy_restores_escaped_tool_arguments_on_echo() {
+    use axum::Json;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = sent.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let call = body["input"][0].clone();
+            captured.lock().unwrap().push(call["arguments"].clone());
+            async move {
+                Json(
+                    json!({"id":"resp_echo","status":"completed","output":[call],
+                        "usage":{"input_tokens":2,"output_tokens":1}}),
+                )
+            }
+        }),
+    ))
+    .await;
+    let (store, key, _directory) = store_with_route(
+        "persistent-echo.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let label = "tag \"first\"\\path\nsecond";
+    let rules = json!([{"kind":"account","pattern":regex::escape(label)}]);
+    sepia_gateway::privacy::validate_setting("privacy_custom_rules", &rules).unwrap();
+    store
+        .set_setting("privacy_custom_rules", &rules)
+        .await
+        .unwrap();
+    store
+        .set_setting("privacy_enabled", &json!(true))
+        .await
+        .unwrap();
+
+    let original = json!({"label":label,"to":"alice@example.com"});
+    let address = gateway(&store).await;
+    let reply: Value = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({
+            "model":"chat","input":[{"type":"function_call","call_id":"c","name":"send",
+                "arguments":original.to_string()}],
+            "tools":[{"type":"clock"}],
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let redacted: Value = serde_json::from_str(sent[0].as_str().unwrap()).unwrap();
+    assert!(redacted["label"].as_str().unwrap().starts_with("<account_"));
+    assert!(redacted["to"].as_str().unwrap().starts_with("<email_"));
+    let echoed = reply["output"][0]["arguments"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(echoed).unwrap(), original);
+}
+
+#[tokio::test]
 async fn persistent_reasoning_never_reaches_dual_endpoint_channels() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) = store_with_route(
