@@ -192,3 +192,55 @@ test('validateRewrite requires default fields and JSON values', () => {
     { key: 'rewriteDefaultInvalid', values: { field: 'temperature' } },
   ])
 })
+
+test('param defaults reject unsafe integers, overflow and nonzero underflow at any depth', () => {
+  for (const text of [
+    '{"seed":9007199254740993}', '-9007199254740992', '9.007199254740992e15',
+    '{"limit":[1e400]}', '[{"nested":[-1E+400]}]', '{"scale":1e-400}', '-0.01E-400',
+  ]) {
+    assert.equal(parseParamValue(text), undefined, text)
+    const rule = { field: 'options', text, value: JSON.parse(text) }
+    assert.deepEqual(validateRewrite({ paramDefaults: [rule] }), [
+      { key: 'rewriteDefaultInvalid', values: { field: 'options' } },
+    ], text)
+  }
+  for (const value of [{ seed: 9007199254740992 }, [Infinity], NaN]) {
+    assert.equal(validateRewrite({ paramDefaults: [{ field: 'options', value }] })[0]?.key, 'rewriteDefaultInvalid')
+  }
+})
+
+for (const text of [
+  '1.0000000000000000000001', '{"seed":[1.0000000000000000000001]}',
+  '0.1234567890123456789012345', '9007199254740991.1',
+]) {
+  test(`param defaults reject rounded decimals in ${text}`, () => {
+    assert.equal(parseParamValue(text), undefined)
+    const rule = { field: 'options', text, value: JSON.parse(text) }
+    assert.deepEqual(validateRewrite({ paramDefaults: [rule] }), [
+      { key: 'rewriteDefaultInvalid', values: { field: 'options' } },
+    ])
+  })
+}
+
+for (const [leaf, valid] of [['1', true], ['9007199254740993', false]]) {
+  test(`param defaults validate ${leaf} inside 5000 arrays without recursion`, () => {
+    const text = '['.repeat(5000) + leaf + ']'.repeat(5000)
+    const value = JSON.parse(text)
+    const issues = validateRewrite({ paramDefaults: [{ field: 'options', value }] })
+    assert.deepEqual(issues.map(issue => issue.key), valid ? [] : ['rewriteDefaultInvalid'])
+    assert.equal(parseParamValue(text) !== undefined, valid)
+  })
+}
+
+test('param defaults preserve safe numbers, literal zero and number-like JSON strings', () => {
+  for (const text of [
+    '0.1', '1.0', '0', '-0', '0.0', '0e5', '0.01000E+1', '-5000e-327',
+    '{"seed":9007199254740991}', '-9007199254740991', '{"limit":[null]}', 'null',
+    '{"scale":1e-300}', '[0,-0.00e-400,0e999,5e-324,0.125,-3.14E+1]',
+    '{"1e400":"escaped \\"9007199254740993\\"","value":["1e-400",true]}',
+  ]) {
+    const value = parseParamValue(text)
+    assert.deepEqual(value, JSON.parse(text), text)
+    assert.deepEqual(validateRewrite({ paramDefaults: [{ field: 'options', text, value }] }), [])
+  }
+})
