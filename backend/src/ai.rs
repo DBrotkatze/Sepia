@@ -980,7 +980,7 @@ fn name_repeats_slug(name: &str, raw_slug: &str, slug: &str) -> bool {
 /// Validate planner output against the real catalog and existing routes.
 ///
 /// Proposals are first validated independently (candidates restricted to real
-/// enabled provider-owned pairs, slug/name/patterns sanitized), then merged by
+/// catalog pairs, slug/name/patterns sanitized), then merged by
 /// family: batches are packed so a family is never split, but the planner may
 /// still split one family across replies, and two batches may propose the same
 /// slug. Proposals sharing the family of their first validated candidate are
@@ -1010,6 +1010,7 @@ fn sanitize_proposals(
         let raw_slug = object.get("slug").and_then(Value::as_str).unwrap_or("");
         let slug = slugify(raw_slug);
         let mut candidates = Vec::new();
+        let mut family = None;
         let mut seen = std::collections::HashSet::new();
         for candidate in object
             .get("candidates")
@@ -1023,33 +1024,28 @@ fn sanitize_proposals(
             let Some(model) = candidate.get("model").and_then(Value::as_str) else {
                 continue;
             };
+            // Only exact pairs offered to the planner have a family. An
+            // enabled provider may own a model outside all enabled key scopes.
+            let pair = (provider_id, model.to_owned());
+            let Some(candidate_family) = families.get(&pair) else {
+                continue;
+            };
             let Some(provider) = providers
                 .iter()
                 .find(|provider| provider.id == provider_id && provider.enabled)
             else {
                 continue;
             };
-            if !provider.models.iter().any(|owned| owned == model) {
-                continue;
-            }
-            if seen.insert((provider_id, model.to_string())) {
+            if seen.insert(pair) {
+                family.get_or_insert(candidate_family);
                 candidates.push(
                     json!({"provider_id":provider_id,"provider":provider.name,"model":model}),
                 );
             }
         }
-        let Some(first) = candidates.first() else {
+        let Some(family) = family.cloned() else {
             continue;
         };
-        let family = families
-            .get(&(
-                first["provider_id"].as_i64().unwrap_or_default(),
-                first["model"].as_str().unwrap_or_default().to_string(),
-            ))
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::metadata::base_model(first["model"].as_str().unwrap_or_default())
-            });
         let raw_name = object
             .get("name")
             .and_then(Value::as_str)
@@ -1261,9 +1257,11 @@ pub async fn generate_routes(
         )
             .into_response();
     }
-    // Frontend-supplied family hints win over the server-side derivation; both
-    // sides are restricted to real (enabled provider, owned model) pairs so a
-    // hint can never invent a family for a model that is not routable.
+    let provider_keys = match state.store.provider_keys_map().await {
+        Ok(keys) => keys,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    // Hints can group eligible models but cannot add pairs to the catalog.
     let hint_map: std::collections::HashMap<(i64, String), String> = body
         .families
         .iter()
@@ -1272,11 +1270,27 @@ pub async fn generate_routes(
             Some(((hint.provider_id, hint.model.clone()), family))
         })
         .collect();
-    let mut catalog: Vec<CatalogEntry> = providers
-        .iter()
-        .filter(|provider| provider.enabled && provider.key_count > 0)
-        .flat_map(|provider| {
-            provider.models.iter().map(|model| CatalogEntry {
+    let mut catalog = Vec::new();
+    for provider in providers.iter().filter(|provider| provider.enabled) {
+        let Some(keys) = provider_keys.get(&provider.id) else {
+            continue;
+        };
+        // Routing can use any address. A single unscoped key covers the
+        // entire provider, otherwise take the union of enabled key scopes.
+        let mut allowed = std::collections::HashSet::new();
+        let mut unrestricted = false;
+        for key in keys {
+            let Some(models) = &key.models else {
+                unrestricted = true;
+                break;
+            };
+            allowed.extend(models.iter().map(String::as_str));
+        }
+        for model in &provider.models {
+            if !unrestricted && !allowed.contains(model.as_str()) {
+                continue;
+            }
+            catalog.push(CatalogEntry {
                 provider_id: provider.id,
                 provider: provider.name.clone(),
                 model: model.clone(),
@@ -1287,9 +1301,9 @@ pub async fn generate_routes(
                     .get(&(provider.id, model.clone()))
                     .cloned()
                     .unwrap_or_else(|| crate::metadata::base_model(model)),
-            })
-        })
-        .collect();
+            });
+        }
+    }
     if catalog.is_empty() {
         return error(
             StatusCode::CONFLICT,

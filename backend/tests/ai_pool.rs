@@ -154,6 +154,11 @@ async fn ai_upstream_flags(
                         candidates.push(json!({"provider_id":999,"model":"ghost-model"}));
                         candidates
                             .push(json!({"provider_id":provider_id,"model":"not-in-catalog"}));
+                        // A real model on a keyless provider and a case variant
+                        // of an offered model are both outside the catalog.
+                        candidates.push(json!({"provider_id":2,"model":model}));
+                        candidates
+                            .push(json!({"provider_id":provider_id,"model":model.to_uppercase()}));
                     }
                     let family = line
                         .split_whitespace()
@@ -826,9 +831,127 @@ async fn generated_routes_replace_slug_shaped_and_missing_names() {
     );
 }
 
+async fn generate_with_scoped_keys(add_second_address: bool) -> (String, Value) {
+    let (address, state, _directory) = gateway(&["m-ok".into(), "m-out".into()]).await;
+    let first = state.store.provider_keys(1).await.unwrap()[0].id;
+    state
+        .store
+        .set_provider_key_models(1, first, Some(&["m-ok".into()]))
+        .await
+        .unwrap();
+    if add_second_address {
+        let second = state
+            .store
+            .append_provider_endpoint(1, "https://second.invalid")
+            .await
+            .unwrap();
+        state
+            .store
+            .add_provider_key(
+                1,
+                "fixture-second",
+                Some(&["m-out".into()]),
+                Some(second),
+                &KeyStore::testing(),
+            )
+            .await
+            .unwrap();
+    }
+
+    // Always propose both models, even if the prompt omitted one of them.
+    let (prompts, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = serve(Router::new().fallback(any(
+        move |axum::Json(body): axum::Json<Value>| {
+            let content = body["messages"][1]["content"].as_str().unwrap().to_owned();
+            prompts.send(content).unwrap();
+            async {
+                let reply = json!({"routes":[{"slug":"shared","candidates":[
+                    {"provider_id":1,"model":"m-ok"},
+                    {"provider_id":1,"model":"m-out"}
+                ]}]});
+                axum::Json(json!({"choices":[{"message":{"content":reply.to_string()}}]}))
+            }
+        },
+    )))
+    .await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+    client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_body(&format!("http://{upstream}"), "planner-x", 1))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let result: Value = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "instruction":"group",
+            "families":[{"provider_id":1,"model":"m-out","family":"m-ok"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["errors"], json!([]));
+    assert_eq!(result["routes"].as_array().unwrap().len(), 1);
+    (
+        received.try_recv().unwrap(),
+        result["routes"][0]["candidates"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn generation_excludes_models_outside_enabled_key_scopes() {
+    let (prompt, candidates) = generate_with_scoped_keys(false).await;
+    assert_eq!(
+        candidates,
+        json!([{"provider_id":1,"provider":"relay","model":"m-ok"}])
+    );
+    assert!(prompt.contains("model=m-ok "));
+    assert!(!prompt.contains("model=m-out "));
+}
+
+#[tokio::test]
+async fn generation_includes_model_only_allowed_on_second_address() {
+    let (prompt, candidates) = generate_with_scoped_keys(true).await;
+    assert!(prompt.contains("model=m-out "));
+    assert_eq!(
+        candidates,
+        json!([
+            {"provider_id":1,"provider":"relay","model":"m-ok"},
+            {"provider_id":1,"provider":"relay","model":"m-out"}
+        ])
+    );
+}
+
 #[tokio::test]
 async fn generation_drops_invented_candidates_and_reports_dead_services() {
     let (address, state, _directory) = gateway(&["m-a".into(), "m-hallucinated".into()]).await;
+    let keyless = state
+        .store
+        .create_provider_without_keys(NewProvider {
+            name: "keyless".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "https://keyless.invalid".into(),
+            models: vec!["m-hallucinated".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(keyless.id, 2);
+    assert!(keyless.enabled && keyless.key_count == 0);
+    assert_eq!(keyless.models, ["m-hallucinated"]);
     let base = format!("http://{address}");
     let (client, cookie) = admin(&base, &state).await;
     enable_pool(&client, &base, &cookie).await;
