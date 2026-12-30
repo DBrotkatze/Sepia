@@ -752,6 +752,51 @@ async fn several_destinations_each_report_their_own_outcome() {
 }
 
 #[tokio::test]
+async fn restore_check_skips_a_truncated_copy_and_caches_the_complete_archive() {
+    let directory = tempdir().unwrap();
+    let (_state, base) = test_app(directory.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    let first = tempdir().unwrap();
+    let second = tempdir().unwrap();
+    add_local(&client, &base, &admin, "First", first.path()).await;
+    add_local(&client, &base, &admin, "Second", second.path()).await;
+    enable_backups(&client, &base, &admin).await;
+    let created = create_backup(&client, &base, &admin).await;
+    assert_eq!(created["remotes"][0]["remote"], "uploaded");
+    assert_eq!(created["remotes"][1]["remote"], "uploaded");
+
+    let backup_id = created["id"].as_str().unwrap();
+    let filename = format!("{backup_id}.sepia");
+    let backups = directory.path().join("backups");
+    let archive = backups.join(&filename);
+    let first_copy = first.path().join(&filename);
+    let second_copy = second.path().join(&filename);
+    let original = std::fs::read(&archive).unwrap();
+    assert_eq!(created["bytes"], original.len() as u64);
+    assert_eq!(std::fs::read(&first_copy).unwrap(), original);
+    assert_eq!(std::fs::read(&second_copy).unwrap(), original);
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::write(&first_copy, &original[..original.len() / 2]).unwrap();
+
+    let started = client
+        .post(format!("{base}/api/v1/backups/{backup_id}/restore-check"))
+        .header("cookie", &admin)
+        .json(&json!({"recovery_password": RECOVERY_PHRASE}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 202);
+    let checked = settled_check(&client, &base, &admin, backup_id).await;
+    assert_eq!(checked["phase"], "done", "{checked}");
+    assert_eq!(std::fs::read(&archive).unwrap(), original);
+    for entry in std::fs::read_dir(backups).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!path.to_string_lossy().ends_with(".tmp"), "{path:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
     let directory = tempdir().unwrap();
     let (_state, base) = test_app(directory.path()).await;
