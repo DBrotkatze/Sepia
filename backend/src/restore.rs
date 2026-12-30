@@ -22,7 +22,7 @@ use crate::{
     database_admin::TransitionRuntime,
     database_migration::ImportSummary,
     database_migration::{
-        ColumnKind, IMPORT_TABLE_ORDER, SourceColumn, read_source_columns, reset_identity_sequences,
+        ColumnKind, IMPORT_TABLE_ORDER, SourceColumn, read_source_columns, reset_import_sequences,
     },
     db_settings,
     server::AppState,
@@ -524,7 +524,7 @@ pub async fn replace_from_snapshot(
         // next reads rebuild it from the restored requests.
         crate::rollup::clear_usage_rollup(&mut transaction).await?;
         if kind == DatabaseKind::Postgres {
-            reset_identity_sequences(&mut transaction).await?;
+            reset_import_sequences(&mut transaction).await?;
         }
         Ok(ImportSummary { tables, total_rows })
     }
