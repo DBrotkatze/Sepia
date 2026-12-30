@@ -450,16 +450,21 @@ fn order_with(
     ordered
 }
 
-/// Rough inbound token estimate: ~4 characters per token across system
-/// prompt and message text. Display/selection heuristic only — real usage
-/// still comes from upstream responses.
+/// Rough input estimate for routing and quota reservation, at four UTF-8
+/// bytes per token. Actual usage still comes from upstream responses.
 pub fn estimate_tokens(system: Option<&str>, messages: &[crate::protocol::Message]) -> i64 {
-    let chars: usize = system.map(str::len).unwrap_or(0)
-        + messages
-            .iter()
-            .map(|message| message.text.len())
-            .sum::<usize>();
-    ((chars as i64 + 3) / 4).max(1)
+    let mut bytes = system.map_or(0, str::len);
+    for message in messages {
+        // Message.text already joins ordinary text blocks. Tool results
+        // are separate and can share a message with ordinary text.
+        bytes += message.text.len();
+        for block in &message.content {
+            if let crate::protocol::ContentBlock::ToolResult { content, .. } = block {
+                bytes += content.len();
+            }
+        }
+    }
+    (bytes.div_ceil(4) as i64).max(1)
 }
 
 #[cfg(test)]
@@ -812,6 +817,82 @@ mod tests {
             let one = vec![(9, "solo".to_string())];
             assert_eq!(order(id, 7, &one, &[5], &stats, &context()), one);
         }
+    }
+
+    #[test]
+    fn context_fit_tool_result_size_changes_the_selected_window() {
+        use crate::protocol::{Protocol, decode_request, encode_request};
+        use serde_json::json;
+
+        let contexts = HashMap::from([("small".into(), 8_192), ("large".into(), 32_768)]);
+        let candidates = [(1, "small".into()), (2, "large".into())];
+        let large = "red ".repeat(16_384);
+        let (head, tail) = large.split_at(large.len() / 2);
+        for (content, expected_body, estimate, first) in [
+            (json!(""), "", 1, "small"),
+            (json!(large), large.as_str(), 16_385, "large"),
+            (
+                json!([{"type":"text","text":head}, {"type":"text","text":tail}]),
+                large.as_str(),
+                16_385,
+                "large",
+            ),
+        ] {
+            let request = decode_request(
+                Protocol::OpenAI,
+                json!({"model":"route","messages":[
+                    {"role":"user","content":"abcd"},
+                    {"role":"assistant","content":null,"tool_calls":[
+                        {"id":"call","type":"function","function":{"name":"search","arguments":"{}"}}
+                    ]},
+                    {"role":"tool","tool_call_id":"call","content":content}
+                ]}),
+                None,
+            )
+            .unwrap();
+            let estimated_tokens = estimate_tokens(request.system.as_deref(), &request.messages);
+            let ordered = order(
+                "context-fit",
+                7,
+                &candidates,
+                &[],
+                &RoutingStats::default(),
+                &OrderContext {
+                    contexts: &contexts,
+                    estimated_tokens,
+                    ..context()
+                },
+            );
+            let selected = ordered[0].1.as_str();
+            let encoded = encode_request(Protocol::OpenAI, &request, selected).unwrap();
+            assert_eq!(encoded["messages"][2]["content"], expected_body);
+            assert_eq!((estimated_tokens, selected), (estimate, first));
+        }
+    }
+
+    #[test]
+    fn context_fit_tool_results_and_ordinary_text_are_each_counted_once() {
+        use crate::protocol::{Protocol, decode_request};
+        use serde_json::json;
+
+        let request = decode_request(
+            Protocol::Anthropic,
+            json!({"model":"route","max_tokens":100,"system":"sys!","messages":[
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"a","content":"data"},
+                    {"type":"tool_result","tool_use_id":"b","content":[
+                        {"type":"text","text":"more"}, {"type":"text","text":"here"}
+                    ]},
+                    {"type":"text","text":"note"}
+                ]}
+            ]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            estimate_tokens(request.system.as_deref(), &request.messages),
+            5
+        );
     }
 
     #[test]
