@@ -21,11 +21,12 @@ use std::sync::Arc;
 pub struct PoolConcurrency {
     // Bind workers to the same service lifetime as their configuration read.
     // Pool edits take the write lock, never held while waiting for a permit.
-    configuration: tokio::sync::RwLock<()>,
+    configuration: Arc<tokio::sync::RwLock<()>>,
     services: std::sync::Mutex<std::collections::HashMap<i64, Arc<ServiceConcurrency>>>,
 }
 
 struct ServiceConcurrency {
+    configuration: Arc<tokio::sync::RwLock<()>>,
     counts: std::sync::Mutex<(usize, usize)>, // (active, limit)
     changed: tokio::sync::Notify,
 }
@@ -50,14 +51,14 @@ impl PoolConcurrency {
             .entry(service_id)
             .or_insert_with(|| {
                 Arc::new(ServiceConcurrency {
+                    configuration: self.configuration.clone(),
                     counts: std::sync::Mutex::new((0, limit)),
                     changed: tokio::sync::Notify::new(),
                 })
             })
             .clone();
 
-        // An UPDATE may have committed even if its readback failed or was
-        // cancelled. Keep all in-flight permits on the same counter.
+        // Publish the new limit on the counter already held by older workers.
         let previous = std::mem::replace(&mut service.counts.lock().unwrap().1, limit);
         if previous != limit {
             service.changed.notify_waiters();
@@ -76,6 +77,9 @@ impl ServiceConcurrency {
             // notify_waiters also wakes futures created but not yet polled.
             let notified = self.changed.notified();
             {
+                // A commit can become visible before its future returns. Fence
+                // even previously bound workers until the writer publishes it.
+                let _snapshot = self.configuration.read().await;
                 let mut counts = self.counts.lock().unwrap();
                 if counts.0 < counts.1 {
                     counts.0 += 1;
@@ -106,6 +110,25 @@ pub struct AiPoolService {
     pub provider_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl AiPoolService {
+    fn from_row(row: sqlx::any::AnyRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            endpoint: row.try_get("endpoint")?,
+            model: row.try_get("model")?,
+            models: serde_json::from_str(row.try_get("models")?)
+                .map_err(|e| sqlx::Error::Decode(e.into()))?,
+            timeout_seconds: row.try_get("timeout_seconds")?,
+            concurrency: row.try_get("concurrency")?,
+            enabled: row.try_get("enabled")?,
+            provider_id: row.try_get("provider_id")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,22 +243,9 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         rows.into_iter()
-            .map(|row| {
-                Ok(AiPoolService {
-                    id: row.get("id"),
-                    name: row.get("name"),
-                    endpoint: row.get("endpoint"),
-                    model: row.get("model"),
-                    models: serde_json::from_str(row.get("models")).map_err(|e| e.to_string())?,
-                    timeout_seconds: row.get("timeout_seconds"),
-                    concurrency: row.get("concurrency"),
-                    enabled: row.get("enabled"),
-                    provider_id: row.get("provider_id"),
-                    created_at: row.get("created_at"),
-                    updated_at: row.get("updated_at"),
-                })
-            })
-            .collect()
+            .map(AiPoolService::from_row)
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub async fn create_ai_pool_service(
@@ -345,6 +355,7 @@ impl Store {
                 )
             }
         };
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE ai_pool_services SET name = ?, endpoint = ?, nonce = ?, ciphertext = ?, model = ?, models = ?, timeout_seconds = ?, concurrency = ?, enabled = ?, provider_id = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(input.name.trim())
             .bind(endpoint)
@@ -357,14 +368,23 @@ impl Store {
             .bind(input.enabled)
             .bind(input.provider_id)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        self.ai_pool_services()
-            .await?
-            .into_iter()
-            .find(|service| service.id == id)
-            .ok_or("service not saved".into())
+        let readback = sqlx::query("SELECT id, name, endpoint, model, models, timeout_seconds, concurrency, enabled, provider_id, created_at, updated_at FROM ai_pool_services WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut tx)
+            .await
+            .and_then(AiPoolService::from_row);
+        let service = match readback {
+            Ok(service) => service,
+            Err(error) => {
+                tx.rollback().await.map_err(|e| e.to_string())?;
+                return Err(error.to_string());
+            }
+        };
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(service)
     }
 
     pub async fn delete_ai_pool_service(&self, id: i64) -> Result<(), String> {
@@ -590,19 +610,29 @@ async fn update_pool_service(
     Path(id): Path<i64>,
     Json(body): Json<PoolServiceBody>,
 ) -> Response {
-    let _edit = state.ai_concurrency.configuration.write().await;
-    match state
-        .store
-        .update_ai_pool_service(id, body.into_input(), &state.keys)
-        .await
-    {
-        Ok(service) => {
-            state
-                .ai_concurrency
-                .bind_service(service.id, service.concurrency as usize);
-            Json(service).into_response()
-        }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    // Once admitted, the edit owns the lock independently of the HTTP
+    // request. Dropping the JoinHandle cannot interrupt commit or publication.
+    let edit = state
+        .ai_concurrency
+        .configuration
+        .clone()
+        .write_owned()
+        .await;
+    let update = tokio::spawn(async move {
+        let _edit = edit;
+        let service = state
+            .store
+            .update_ai_pool_service(id, body.into_input(), &state.keys)
+            .await?;
+        state
+            .ai_concurrency
+            .bind_service(service.id, service.concurrency as usize);
+        Ok::<_, String>(service)
+    });
+    match update.await {
+        Ok(Ok(service)) => Json(service).into_response(),
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "pool update task failed"),
     }
 }
 
@@ -1611,6 +1641,49 @@ mod concurrency_tests {
     use super::*;
     use futures_util::FutureExt;
 
+    fn service_body(name: &str, concurrency: i64) -> Json<PoolServiceBody> {
+        Json(PoolServiceBody {
+            name: name.into(),
+            endpoint: "https://planner.invalid".into(),
+            provider_id: None,
+            secret: uuid::Uuid::new_v4().to_string(),
+            model: "planner".into(),
+            models: vec![],
+            timeout_seconds: 10,
+            concurrency,
+            enabled: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn cancelling_admitted_update_still_publishes_limit_to_bound_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("ai.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let created = create_pool_service(State(state.clone()), service_body("A", 2)).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let id = state.store.ai_pool_services().await.unwrap()[0].id;
+        let bound = state.ai_concurrency.bind_service(id, 2);
+        let held = bound.acquire().await;
+
+        // On this single-threaded runtime the spawned edit cannot run until
+        // we yield. Drop the handler as soon as it hands off the write guard.
+        let update = update_pool_service(State(state.clone()), Path(id), service_body("A", 1));
+        assert!(update.now_or_never().is_none());
+        assert!(bound.acquire().now_or_never().is_none());
+        let published = state.ai_concurrency.configuration.read().await;
+        assert_eq!(
+            state.store.ai_pool_services().await.unwrap()[0].concurrency,
+            1
+        );
+        drop(published);
+        assert!(bound.acquire().now_or_never().is_none());
+        drop(held);
+        assert!(bound.acquire().now_or_never().is_some());
+    }
+
     #[tokio::test]
     async fn sqlite_reused_service_id_gets_independent_permits() {
         let directory = tempfile::tempdir().unwrap();
@@ -1618,21 +1691,9 @@ mod concurrency_tests {
             .await
             .unwrap();
         let state = AppState::for_testing(store).await;
-        let body = |name: &str, concurrency| {
-            Json(PoolServiceBody {
-                name: name.into(),
-                endpoint: "https://planner.invalid".into(),
-                provider_id: None,
-                secret: uuid::Uuid::new_v4().to_string(),
-                model: "planner".into(),
-                models: vec![],
-                timeout_seconds: 10,
-                concurrency,
-                enabled: true,
-            })
-        };
         let create = async |name: &str, limit| {
-            let response = create_pool_service(State(state.clone()), body(name, limit)).await;
+            let response =
+                create_pool_service(State(state.clone()), service_body(name, limit)).await;
             assert_eq!(response.status(), StatusCode::OK);
             state.store.ai_pool_services().await.unwrap().pop().unwrap()
         };
@@ -1653,7 +1714,8 @@ mod concurrency_tests {
         let _late_batch = old.acquire().now_or_never().unwrap();
         assert!(acquire().is_none());
 
-        let updated = update_pool_service(State(state.clone()), Path(b.id), body("B", 1)).await;
+        let updated =
+            update_pool_service(State(state.clone()), Path(b.id), service_body("B", 1)).await;
         assert_eq!(updated.status(), StatusCode::OK);
         drop(first);
         assert!(acquire().is_none());
