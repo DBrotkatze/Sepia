@@ -3,7 +3,7 @@
 // from Oh-My-CPA's dashboard (apps/web/src/features/dashboard and
 // apps/web/src/shared/types/dashboard*.ts), MIT License — see
 // frontend/THIRD_PARTY_NOTICES.md. Pure: no React, no DOM.
-import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
+import { analyticsPeriods, customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
 import { displayPrefs, formatChinaCount, formatRmb, type DisplayPrefs } from './display-format.ts'
@@ -11,6 +11,19 @@ import type { ApiAnalyticsTotals, ApiClientKey, ApiProviderAggregate, ApiProvide
 import type { TranslationKey } from './i18n'
 
 export const NO_READING = '—'
+
+/** Calendar starts and closed ends are fixed. Sliding reads sample the clock separately. */
+export function overviewWindowsMatch(period: OverviewPeriod, ...windows: (WindowEcho | undefined)[]) {
+  const echoes = windows.filter((window): window is WindowEcho => !!window)
+  // Allow one event reload interval of skew only for rolling starts.
+  const skewMs = analyticsPeriods.some((item) => item === period) ? 5_000 : 0
+  const closed = ['yesterday', 'last week', 'last month', 'custom'].includes(period)
+  const same = (a: string | null, b: string | null) =>
+    a === b || (a !== null && b !== null && Math.abs(Date.parse(a) - Date.parse(b)) <= skewMs)
+  return echoes.every((window) =>
+    same(window.from, echoes[0].from) && (!closed || same(window.to, echoes[0].to)),
+  )
+}
 
 /** Provider-attributed request volume and true attempt success rate, before display rounding. */
 export function providerGroupMetrics(ids: readonly number[], rows: readonly ApiProviderAggregate[] | undefined) {
