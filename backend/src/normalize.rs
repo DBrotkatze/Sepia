@@ -15,6 +15,7 @@
 //! features is rejected here. The frontend already documents save-time
 //! validation as authoritative.
 
+use chrono::{Datelike, NaiveDate};
 use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -110,6 +111,9 @@ const BUILTIN_ROUTER_PREFIXES: &[&str] = &[
     "\\[[^\\]]+\\]-?",
 ];
 
+const COMPACT_DATE_SUFFIX: &str = r"-\d{8}";
+const DASHED_DATE_SUFFIX: &str = r"-\d{4}-\d{2}-\d{2}";
+
 /// Builtin functional suffixes — keep in sync with
 /// `BUILTIN_FUNCTIONAL_SUFFIXES` in model-normalize.ts.
 const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
@@ -124,8 +128,8 @@ const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
     "-all",
     "-:batch",
     "-\\d+off",
-    "-\\d{8}",
-    "-\\d{4}-\\d{2}-\\d{2}",
+    COMPACT_DATE_SUFFIX,
+    DASHED_DATE_SUFFIX,
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -304,6 +308,7 @@ struct Rule {
     text: String,
     regex: Option<Regex>,
     at_regex: Option<Regex>,
+    builtin_date_format: Option<&'static str>,
 }
 
 fn compile_rules(custom: &[String], defaults: &[&str], prefix: bool) -> Vec<Rule> {
@@ -319,10 +324,18 @@ fn compile_rules(custom: &[String], defaults: &[&str], prefix: bool) -> Vec<Rule
         } else {
             None
         };
+        // A custom regex may intentionally strip arbitrary numeric IDs, even
+        // when its text is identical to one of the builtin date patterns.
+        let builtin_date_format = match (custom.is_empty() && !prefix, text) {
+            (true, COMPACT_DATE_SUFFIX) => Some("-%Y%m%d"),
+            (true, DASHED_DATE_SUFFIX) => Some("-%Y-%m-%d"),
+            _ => None,
+        };
         Rule {
             text: text.to_string(),
             regex,
             at_regex,
+            builtin_date_format,
         }
     };
     if custom.is_empty() {
@@ -473,6 +486,20 @@ fn strip_functional_suffixes(name: &str, suffixes: &[Rule]) -> String {
 }
 
 fn match_suffix_candidate(lower: &str, rule: &Rule) -> usize {
+    if let Some(format) = rule.builtin_date_format {
+        let Some(found) = rule.regex.as_ref().and_then(|re| re.find(lower)) else {
+            return 0;
+        };
+        // JS \d only matches ASCII. Chrono accepts year zero, but the
+        // frontend's isValidModelDate requires a positive Gregorian year.
+        let suffix = found.as_str();
+        if suffix.is_ascii()
+            && NaiveDate::parse_from_str(suffix, format).is_ok_and(|date| date.year() > 0)
+        {
+            return suffix.len();
+        }
+        return 0;
+    }
     let suffix = rule.text.as_str();
     let mut literals = vec![suffix.to_lowercase()];
     if suffix.starts_with("-:") {
@@ -641,6 +668,64 @@ mod tests {
         assert!(validate(&rules(&[], &[], &[("dmxapi-a", "a"), ("a", "b")])).is_err());
         // A canonical stable under the builtins passes with empty lists.
         validate(&rules(&[], &[], &[("v-cc", "gpt-4o")])).unwrap();
+    }
+
+    #[test]
+    fn builtin_snapshot_suffixes_require_real_calendar_dates() {
+        let normalizer = ModelNormalizer::new(&NormalizeRules::default());
+        for date in ["20240229", "2024-11-20", "2000-02-29", "00010101"] {
+            let model = format!("gpt-4o-{date}");
+            assert_eq!(normalizer.names(&model), (model, "gpt-4o".to_string()));
+        }
+        for date in [
+            "20249999",
+            "20230229",
+            "20240431",
+            "2024-04-31",
+            "1900-02-29",
+            "0000-01-01",
+            "２０２４０２２９",
+        ] {
+            let model = format!("gpt-4o-{date}");
+            assert_eq!(normalizer.names(&model).1, model);
+            assert_eq!(normalizer.names(&format!("openai-{model}-cc")).1, model);
+        }
+        assert!(validate(&rules(&[], &[], &[("x", "gpt-4o-20240229")])).is_err());
+    }
+
+    #[test]
+    fn invalid_dates_remain_distinct_in_mapping_validation_and_lookup() {
+        let dated = "gpt-4o-20249999";
+        let base = "gpt-4o";
+        let target = rules(&[], &[], &[("x", dated)]);
+        validate(&target).unwrap();
+        let normalizer = ModelNormalizer::new(&target);
+        assert_eq!(normalizer.names("x").1, dated);
+        assert_eq!(normalizer.names(dated).1, dated);
+        assert_eq!(normalizer.names(base).1, base);
+
+        for (mappings, expected_base) in [
+            (vec![(dated, "x"), (base, "y")], "y"),
+            (vec![(dated, "x")], base),
+        ] {
+            let source = rules(&[], &[], &mappings);
+            validate(&source).unwrap();
+            let normalizer = ModelNormalizer::new(&source);
+            assert_eq!(normalizer.names(dated).1, "x");
+            assert_eq!(normalizer.names(base).1, expected_base);
+        }
+    }
+
+    #[test]
+    fn custom_numeric_suffixes_do_not_require_calendar_dates() {
+        let suffixes = [r"-\d{8}", r"-\d{4}-\d{2}-\d{2}"];
+        let custom = rules(&[], &suffixes, &[]);
+        validate(&custom).unwrap();
+        let normalizer = ModelNormalizer::new(&custom);
+        for model in ["gpt-4o-20249999", "gpt-4o-2023-02-29"] {
+            assert_eq!(normalizer.names(model).1, "gpt-4o");
+            assert!(validate(&rules(&[], &suffixes, &[("x", model)])).is_err());
+        }
     }
 
     #[test]

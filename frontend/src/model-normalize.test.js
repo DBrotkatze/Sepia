@@ -61,16 +61,41 @@ test('builtin defaults strip channel tags, official markers and dated snapshots'
 })
 
 test('only real calendar dates are built-in snapshot suffixes', () => {
-  for (const date of ['20249999', '20230229', '20240431', '2024-04-31', '1900-02-29', '0000-01-01']) {
+  for (const date of ['20249999', '20230229', '20240431', '2024-04-31', '1900-02-29', '0000-01-01', '２０２４０２２９']) {
     const model = 'gpt-4o-' + date
     assert.equal(normalizeModelName(model), model)
     assert.equal(normalizeModelName('openai-' + model + '-cc'), model)
   }
-  for (const date of ['20240229', '2024-11-20', '2000-02-29']) {
+  for (const date of ['20240229', '2024-11-20', '2000-02-29', '00010101']) {
     assert.equal(normalizeModelName('gpt-4o-' + date), 'gpt-4o')
   }
-  const custom = compileNormalizeRules({ functionalSuffixes: ['-\\d{8}'] })
-  assert.equal(normalizeModelName('gpt-4o-20249999', custom), 'gpt-4o')
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'x', canonical: 'gpt-4o-20240229' },
+  ] }).key, 'normalizeErrMappingUnstable')
+
+  const functionalSuffixes = ['-\\d{8}', '-\\d{4}-\\d{2}-\\d{2}']
+  const custom = compileNormalizeRules({ functionalSuffixes })
+  for (const canonical of ['gpt-4o-20249999', 'gpt-4o-2023-02-29']) {
+    assert.equal(normalizeModelName(canonical, custom), 'gpt-4o')
+    assert.equal(validateNormalizeRules({ functionalSuffixes, explicitMappings: [
+      { variant: 'x', canonical },
+    ] }).key, 'normalizeErrMappingUnstable')
+  }
+})
+
+test('invalid dates remain distinct in mapping validation and lookup', () => {
+  const dated = 'gpt-4o-20249999'
+  const base = 'gpt-4o'
+  for (const [pairs, expected] of [
+    [[['x', dated]], [dated, dated, base]],
+    [[[dated, 'x'], [base, 'y']], ['x', 'x', 'y']],
+    [[[dated, 'x']], ['x', 'x', base]],
+  ]) {
+    const explicitMappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    assert.equal(validateNormalizeRules({ explicitMappings }), null)
+    const compiled = compileNormalizeRules({ explicitMappings })
+    assert.deepEqual(['x', dated, base].map(name => normalizeModelName(name, compiled)), expected)
+  }
 })
 
 test('builtin default lists pass validation', () => {
