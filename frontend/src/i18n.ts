@@ -315,6 +315,7 @@ export const translations = {
   pluginConfigDescription: ['Values are stored on the gateway and passed to the plugin on each invocation.', '配置保存在网关，并在每次调用时传给插件。', '値はゲートウェイに保存され、呼び出しごとにプラグインへ渡されます。'],
   pluginConfigSaved: ['Plugin configuration saved', '插件配置已保存', 'プラグイン設定を保存しました'],
   pluginConfigInvalid: ['Enter valid values for every field.', '请为每个字段填写有效值。', '各フィールドに有効な値を入力してください。'],
+  pluginConfigIntegerInvalid: ['Enter a decimal integer from -9007199254740991 to 9007199254740991 for {field}.', '请为 {field} 输入 -9007199254740991 到 9007199254740991 之间的十进制整数。', '{field} には -9007199254740991 から 9007199254740991 までの 10 進整数を入力してください。'],
   pluginNoConfig: ['This plugin declares no configuration fields.', '该插件未声明配置字段。', 'このプラグインは設定フィールドを宣言していません。'],
   pluginChoosePackage: ['Choose a plugin package first.', '请先选择插件包。', '先にプラグインパッケージを選択してください。'],
   pluginPackageHint: ['The gateway validates the manifest, WebAssembly module and declared permissions before installing.', '网关会在安装前校验清单、WebAssembly 模块与声明的权限。', 'ゲートウェイはインストール前にマニフェスト・WebAssembly モジュール・宣言権限を検証します。'],

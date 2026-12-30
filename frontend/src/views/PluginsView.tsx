@@ -13,12 +13,8 @@ import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { api } from '../api'
 import { pluginRpcPath } from '../plugin-rpc'
+import { isPluginInteger, type ConfigSchema } from '../plugin-config'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
-
-type ConfigSchema = {
-  type?: string
-  properties?: Record<string, { type?: string; description?: string; default?: unknown }>
-}
 
 /** The install job an accepted package starts (`POST /plugins/install` → `202`). */
 type InstallJob = {
@@ -78,13 +74,19 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
     for (const [key, property] of Object.entries(properties)) {
       const raw = (draft[key] || '').trim()
       if (!raw) continue
-      if (property.type === 'number' || property.type === 'integer') {
+      if (property.type === 'integer') {
+        if (!isPluginInteger(raw)) {
+          notify(t('pluginConfigIntegerInvalid', { field: key }))
+          return
+        }
+        config[key] = Number(raw)
+      } else if (property.type === 'number') {
         const parsed = Number(raw)
         if (!Number.isFinite(parsed)) {
           notify(t('pluginConfigInvalid'))
           return
         }
-        config[key] = property.type === 'integer' ? Math.round(parsed) : parsed
+        config[key] = parsed
       } else if (property.type === 'boolean') {
         config[key] = raw === 'true'
       } else if (property.type === 'array' || property.type === 'object') {
