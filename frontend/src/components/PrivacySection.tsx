@@ -6,7 +6,6 @@ import { InfoTip, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import {
   formatAllowlist,
-  parseAllowlist,
   parsePrivacyDryRun,
   parsePrivacyPolicy,
   privacyActions,
@@ -33,6 +32,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
   const { run, notify } = useWorkspace()
   const t = useTranslation()
   const [policy, setPolicy] = useState<PrivacyPolicy | null>(null)
+  const [allowlistText, setAllowlistText] = useState('')
   const [loadError, setLoadError] = useState('')
   const [busy, setBusy] = useState(false)
   const [sample, setSample] = useState('')
@@ -41,7 +41,9 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
 
   const load = async () => {
     try {
-      setPolicy(parsePrivacyPolicy(await api<Record<string, unknown>>('/api/v1/settings')))
+      const loaded = parsePrivacyPolicy(await api<Record<string, unknown>>('/api/v1/settings'))
+      setPolicy(loaded)
+      setAllowlistText(formatAllowlist(loaded.allowlist))
       setLoadError('')
     } catch (cause) {
       setLoadError(message(cause))
@@ -83,7 +85,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
       // The draft goes with the sample, so unsaved changes can be tried.
       setPreview(parsePrivacyDryRun(await api('/api/v1/privacy/dry-run', {
         method: 'POST',
-        body: JSON.stringify({ text: sample, settings: privacyPolicyInput(policy) }),
+        body: JSON.stringify({ text: sample, settings: privacyPolicyInput(policy, allowlistText) }),
       })))
     } catch (cause) {
       notify(message(cause))
@@ -162,9 +164,9 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
               <textarea
                 className="field"
                 rows={3}
-                value={formatAllowlist(policy.allowlist)}
+                value={allowlistText}
                 placeholder={'example.com\n10.0.0.0/8'}
-                onChange={(event) => update('allowlist', parseAllowlist(event.target.value))}
+                onChange={(event) => setAllowlistText(event.target.value)}
               />
             </label>
             <div className="privacy-rules">
@@ -207,7 +209,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
               </button>
             </div>
             <div className="privacy-actions">
-              <button type="button" className="button primary" disabled={busy} onClick={() => void persist(privacyPolicyInput(policy))}>
+              <button type="button" className="button primary" disabled={busy} onClick={() => void persist(privacyPolicyInput(policy, allowlistText))}>
                 <Save size={15} />
                 {t('privacySave')}
               </button>

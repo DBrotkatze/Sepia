@@ -96,13 +96,13 @@ export function privacyToggleInput(policy: PrivacyPolicy) {
 }
 
 /** The full policy for explicit saves and dry runs. */
-export function privacyPolicyInput(policy: PrivacyPolicy) {
+export function privacyPolicyInput(policy: PrivacyPolicy, allowlistText?: string): Record<string, unknown> {
   return {
     privacy_enabled: policy.enabled,
     privacy_action: policy.action,
     privacy_restore: policy.restore,
     privacy_kinds: policy.kinds,
-    privacy_allowlist: policy.allowlist,
+    privacy_allowlist: allowlistText === undefined ? policy.allowlist : parseAllowlist(allowlistText),
     privacy_custom_rules: policy.customRules,
   }
 }
