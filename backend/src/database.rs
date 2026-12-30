@@ -717,7 +717,7 @@ mod tests {
             rewrite_mysql_sql(
                 "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 100)"
             ),
-                "DELETE FROM mcp_audit WHERE created_at < ? LIMIT 100"
+            "DELETE FROM mcp_audit WHERE created_at < ? LIMIT 100"
         );
     }
 
@@ -731,7 +731,7 @@ mod tests {
             rewrite_mysql_sql(
                 "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100)"
             ),
-                "DELETE FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100"
+            "DELETE FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100"
         );
     }
 

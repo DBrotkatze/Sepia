@@ -1507,9 +1507,9 @@ impl Restorer {
             std::mem::take(&mut self.pending_text),
             RestoreAs::Text,
         )
-            .into_event(StreamEvent::Delta)
-            .into_iter()
-            .collect()
+        .into_event(StreamEvent::Delta)
+        .into_iter()
+        .collect()
     }
 
     /// Releases the tail held back for one tool call, if any.
@@ -1529,12 +1529,15 @@ impl Restorer {
     /// the start or end of a tool call.
     pub fn restore_event(&mut self, mut event: StreamEvent) -> Vec<StreamEvent> {
         match event {
-            StreamEvent::Delta(text) => {
-                push(&self.redactions, &mut self.pending_text, &text, RestoreAs::Text)
-                    .into_event(StreamEvent::Delta)
-                    .into_iter()
-                    .collect()
-            }
+            StreamEvent::Delta(text) => push(
+                &self.redactions,
+                &mut self.pending_text,
+                &text,
+                RestoreAs::Text,
+            )
+            .into_event(StreamEvent::Delta)
+            .into_iter()
+            .collect(),
             StreamEvent::Content(ContentBlock::Text(text)) => push(
                 &self.redactions,
                 &mut self.pending_text,
