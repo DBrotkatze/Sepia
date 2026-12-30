@@ -56,15 +56,17 @@ export function BackupRestoreDialog({
   // followed, `null` while the archive's size is unknown.
   const [importProgress, setImportProgress] = useState<number | null | undefined>(undefined)
   const [failure, setFailure] = useState('')
-  const cancelled = useRef(false)
+  const controller = useRef<AbortController | null>(null)
   // A restore outlives the dialog's patience: the gateway keeps running it,
   // so the record stays reachable from the timeout message.
   const [restoreId, setRestoreId] = useState('')
   const [timedOut, setTimedOut] = useState(false)
 
+  // A dialog instance is reused across opens; reset only when it opens.
   useEffect(() => {
     if (!open) return
-    cancelled.current = false
+    const current = new AbortController()
+    controller.current = current
     setRestoreId('')
     setTimedOut(false)
     setFile(null)
@@ -76,28 +78,29 @@ export function BackupRestoreDialog({
     setStatusMessage('')
     setImportProgress(undefined)
     setFailure('')
-    // A dialog instance is reused across opens; reset only when it opens.
+    // A reopened dialog must never revive a pending import from the previous open.
+    return () => current.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  useEffect(() => () => {
-    cancelled.current = true
-  }, [])
-
   const follow = async (id: string) => {
+    const signal = controller.current?.signal
+    if (!signal || signal.aborted) return
     const deadline = Date.now() + RESTORE_TIMEOUT_MS
     let phase = 'draining'
-    while (!cancelled.current && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       // The project targets ES2020's library, which has no `withResolvers`.
       await new Promise<void>((resume) => setTimeout(resume, restorePollDelay(phase)))
-      if (cancelled.current) return
+      if (signal.aborted) return
       let state
       try {
-        state = parseRestoreState(await api<unknown>(restoreStatusPath(id), { cache: 'no-store' }))
+        state = parseRestoreState(await api<unknown>(restoreStatusPath(id), { cache: 'no-store', signal }))
       } catch {
+        if (signal.aborted) return
         // The gateway is between processes while it restarts.
         continue
       }
+      if (signal.aborted) return
       if (!state) continue
       phase = state.phase
       if (phase === 'failed') {
@@ -126,6 +129,8 @@ export function BackupRestoreDialog({
   }
 
   const start = async () => {
+    const signal = controller.current?.signal
+    if (!signal || signal.aborted) return
     setFailure('')
     setTimedOut(false)
     if (mode !== 'existing') {
@@ -168,25 +173,27 @@ export function BackupRestoreDialog({
           },
           (done, total) => setProgress([done, total]),
         )
-        if (cancelled.current) return
+        if (signal.aborted) return
         setStep('restoring')
         const finished = await api<unknown>('/api/v1/backups/import/finish', {
           method: 'POST',
           body: JSON.stringify({ upload_id: uploadId, recovery_password: phrase, ...(mode === 'recovery' ? { token: bootstrapToken.trim() } : {}) }),
         })
+        if (signal.aborted) return
         const first = parseImportJob(finished)
         if (first) {
           // The gateway decrypts and validates the archive as a job. It is
           // followed until the recovery restore started (its record takes
           // over) or the archive is registered for the import mode's restore.
           let job = first
-          while (!cancelled.current && !job.restore_id && job.phase !== 'done' && job.phase !== 'failed') {
+          while (!job.restore_id && job.phase !== 'done' && job.phase !== 'failed') {
             const percent = importPercent(job)
             setImportProgress(percent)
             setStatusMessage(t(importPhaseKey(job), { percent: percent ?? 0 }))
             await new Promise((resume) => setTimeout(resume, IMPORT_POLL_MS))
-            if (cancelled.current) return
-            const next = parseImportJob(await api<unknown>(importStatusPath(job.import_id), { cache: 'no-store' }))
+            if (signal.aborted) return
+            const next = parseImportJob(await api<unknown>(importStatusPath(job.import_id), { cache: 'no-store', signal }))
+            if (signal.aborted) return
             if (next) job = next
           }
           if (job.phase === 'failed') throw new Error(job.error || t('backupRestoreFailedPhase'))
@@ -214,13 +221,14 @@ export function BackupRestoreDialog({
           }
         }
       }
+      if (signal.aborted) return
       if (!id) throw new ApiError('gateway did not start the restore', 500)
       // From here on the restore record carries the progress.
       setImportProgress(undefined)
       setRestoreId(id)
       await follow(id)
     } catch (cause) {
-      if (cancelled.current) return
+      if (signal.aborted) return
       setStep('failed')
       setFailure(errorText(cause))
     }
