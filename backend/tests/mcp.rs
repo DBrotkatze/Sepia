@@ -1054,6 +1054,86 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
 }
 
 #[tokio::test]
+async fn mcp_route_writes_refuse_candidates_the_provider_does_not_serve() {
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let created = gateway
+        .call(
+            &writer.plaintext,
+            "create_provider",
+            serde_json::json!({
+                "name": "relay", "protocol": "openai",
+                "endpoint": "http://127.0.0.1:9/v1", "models": ["m"]
+            }),
+        )
+        .await;
+    let provider_id = tool_payload(&created)["id"].as_i64().unwrap();
+
+    // A model the provider does not serve, and a provider that does not
+    // exist, are tool errors that store no route.
+    for candidates in [
+        serde_json::json!([[provider_id, "ghost"]]),
+        serde_json::json!([[999_999, "m"]]),
+    ] {
+        let refused = gateway
+            .call(
+                &writer.plaintext,
+                "create_route",
+                serde_json::json!({"slug": "demo", "candidates": candidates}),
+            )
+            .await;
+        assert_eq!(refused["result"]["isError"], true, "{refused:?}");
+        assert!(
+            gateway
+                .store
+                .routes()
+                .await
+                .unwrap()
+                .iter()
+                .all(|route| route.slug != "demo")
+        );
+    }
+    let route = gateway
+        .call(
+            &writer.plaintext,
+            "create_route",
+            serde_json::json!({"slug": "demo", "candidates": [[provider_id, "m"]]}),
+        )
+        .await;
+    assert_eq!(route["result"]["isError"], false, "{route:?}");
+    let route_id = tool_payload(&route)["id"].as_i64().unwrap();
+
+    // A replacement list is checked the same way and leaves the route as it
+    // was; an edit that keeps the stored candidates is not held to them.
+    let refused = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "candidates": [[provider_id, "ghost"]]}),
+        )
+        .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused:?}");
+    let renamed = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "name": "Demo route"}),
+        )
+        .await;
+    assert_eq!(renamed["result"]["isError"], false, "{renamed:?}");
+    assert_eq!(tool_payload(&renamed)["name"], "Demo route");
+    assert_eq!(
+        tool_payload(&renamed)["candidates"],
+        serde_json::json!([[provider_id, "m"]])
+    );
+}
+
+#[tokio::test]
 async fn mcp_http_rejects_a_revoked_key_on_the_next_request() {
     let mut gateway = McpGateway::start().await;
     let writer = gateway

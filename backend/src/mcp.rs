@@ -572,6 +572,30 @@ fn route_json(route: &crate::Route) -> Value {
     })
 }
 
+/// Every candidate names a provider that serves its model, as the console's
+/// route editor offers. Checked before any write, so a pair that cannot
+/// serve is refused without storing a route (or changing one) that only
+/// fails once the candidate is used.
+async fn check_route_candidates(
+    state: &AppState,
+    candidates: &[(i64, String)],
+) -> Result<(), String> {
+    let providers = state.store.providers().await?;
+    for (provider_id, model) in candidates {
+        let provider = providers
+            .iter()
+            .find(|provider| provider.id == *provider_id)
+            .ok_or_else(|| format!("provider {provider_id} not found"))?;
+        if !provider.models.iter().any(|stored| stored == model) {
+            return Err(format!(
+                "provider {} does not serve model {model}",
+                provider.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_protocol(value: &str) -> Result<crate::ProviderProtocol, String> {
     crate::ProviderProtocol::parse(value)
 }
@@ -1556,6 +1580,7 @@ fn definitions() -> Vec<McpTool> {
                     .optional_candidates("candidates")?
                     .filter(|candidates| !candidates.is_empty())
                     .ok_or("at least one candidate required")?;
+                check_route_candidates(&state, &candidates).await?;
                 let strategy = args
                     .optional_non_empty_str("strategy")?
                     .unwrap_or(crate::strategy::DEFAULT_STRATEGY);
@@ -1653,9 +1678,14 @@ fn definitions() -> Vec<McpTool> {
                     .await?
                     .ok_or("route not found")?;
                 let rewrite = rewrite_patch(&args, &existing.rewrite)?;
-                let candidates = args
-                    .optional_candidates("candidates")?
-                    .unwrap_or_else(|| existing.candidates.clone());
+                // Only a candidate list the caller passes is checked: an edit
+                // that keeps the stored one does not fail on a pair the
+                // provider has stopped serving since.
+                let candidates = args.optional_candidates("candidates")?;
+                if let Some(candidates) = &candidates {
+                    check_route_candidates(&state, candidates).await?;
+                }
+                let candidates = candidates.unwrap_or_else(|| existing.candidates.clone());
                 let weights = args.optional_i64s("weights")?;
                 if let Some(weights) = weights.as_deref()
                     && weights.len() != candidates.len()
