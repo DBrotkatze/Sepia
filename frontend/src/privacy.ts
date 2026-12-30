@@ -90,8 +90,13 @@ export function togglePrivacyKind(policy: PrivacyPolicy, kind: PrivacyKind): Pri
   return enabled.length === privacyKinds.length ? [] : enabled
 }
 
-/** The request body for POST /api/v1/settings: only the privacy keys. */
-export function privacyPolicyInput(policy: PrivacyPolicy): Record<string, unknown> {
+/** The switch must not submit stale policy fields or unfinished rules. */
+export function privacyToggleInput(policy: PrivacyPolicy) {
+  return { privacy_enabled: !policy.enabled }
+}
+
+/** The full policy for explicit saves and dry runs. */
+export function privacyPolicyInput(policy: PrivacyPolicy) {
   return {
     privacy_enabled: policy.enabled,
     privacy_action: policy.action,
