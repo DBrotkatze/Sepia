@@ -250,6 +250,49 @@ async fn closed_hours_follow_the_requests_that_were_still_in_flight_inside_them(
 }
 
 #[tokio::test]
+async fn custom_analytics_keeps_partial_hours_inside_each_window() {
+    use chrono::{TimeZone, Utc};
+
+    let (base, client, store, path, _directory, _server, _state) = harness().await;
+    let cookie = bootstrap_and_login(&client, &base).await;
+    let key = store.create_client_key(key_input("custom")).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    for minute in [5, 15, 25] {
+        let at = Utc.with_ymd_and_hms(2025, 1, 20, 10, minute, 0).unwrap();
+        backdated(&pool, &format!("r{minute}"), key.id, "success", at).await;
+    }
+
+    let scope = format!("&key_id={}", key.id);
+    for (from, to, filter, expected) in [
+        ("10:20", "10:30", "", (1, 1, 1)),
+        ("10:20", "10:30", scope.as_str(), (1, 1, 1)),
+        ("10:20", "11:00", "", (1, 2, 1)),
+        ("10:20", "11:05", "", (1, 2, 1)),
+        // The shared boundary belongs to the current window, and 'to' is excluded.
+        ("10:15", "10:25", "", (1, 1, 1)),
+    ] {
+        let window = format!("from=2025-01-20T{from}:00Z&to=2025-01-20T{to}:00Z{filter}");
+        let response = client
+            .get(format!("{base}/api/v1/analytics?period=custom&{window}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{window}");
+        let body: Value = response.json().await.unwrap();
+        let current = body["requests"].as_i64().unwrap();
+        let previous = body["previous_totals"]["requests"].as_i64().unwrap();
+        let series: i64 = body["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["requests"].as_i64().unwrap())
+            .sum();
+        assert_eq!((current, previous, series), expected, "{window}");
+    }
+}
+
+#[tokio::test]
 async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
     use sqlx::Row;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
