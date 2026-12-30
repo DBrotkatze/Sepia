@@ -314,15 +314,18 @@ export function KeysView() {
         </div>
       </section>
 
-      <KeyPolicyDialog open={canManage && newKeyOpen} onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
+      {canManage && newKeyOpen && (
+        <KeyPolicyDialog key="create" onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
+      )}
 
-      <KeyPolicyDialog
-        key={editingKeyId ?? 'edit'}
-        open={!!editingKey}
-        onClose={() => setEditingKeyId(null)}
-        onCreate={updateKey}
-        initial={editingDraft}
-      />
+      {editingKey && (
+        <KeyPolicyDialog
+          key={editingKey.id}
+          onClose={() => setEditingKeyId(null)}
+          onCreate={updateKey}
+          initial={editingDraft}
+        />
+      )}
 
       {copyingKey && (
         <KeyCopyDialog
