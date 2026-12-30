@@ -135,10 +135,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     try {
       const [auth, gatewayStatus] = await Promise.all([
         // A slower public status read must not delay session invalidation.
-        api<ConsoleSession>('/api/v1/auth/session').catch((cause) => {
-          if (cause instanceof ApiError && cause.status === 401) return null
-          throw cause
-        }).then(next => captureSession(next, current)),
+        api<ConsoleSession>('/api/v1/auth/session').then(
+          next => captureSession(next, current),
+          (cause) => {
+            if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current)
+            throw cause
+          },
+        ),
         api<{ initialized: boolean; theme: ApiSharedTheme | null }>('/api/v1/auth/status'),
       ])
       const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }

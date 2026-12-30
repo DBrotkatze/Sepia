@@ -13,7 +13,12 @@ const { outputText } = ts.transpileModule(source, {
 
 async function mount(t) {
   const username = crypto.randomUUID()
-  class ApiError extends Error { status = 401 }
+  class ApiError extends Error {
+    get status() {
+      gateway.on401?.()
+      return 401
+    }
+  }
   const gateway = { expired: false, status: { initialized: true } }
   let reads = 0
   const modules = {
@@ -110,6 +115,21 @@ test('a session 401 retires old callbacks while public status is still pending',
     const stale = recheckSession()
     status.resolve({ initialized: true })
     await Promise.all([checking, stale])
+    assert.equal(reads() - before, 0)
+  })
+})
+
+test('an old callback cannot read the session in the first microtask after a 401 is recognized', async t => {
+  const { current, reads, gateway } = await mount(t)
+  const { recheckSession, checkGateway } = current()
+  const recognized = Promise.withResolvers()
+  gateway.expired = true
+  gateway.on401 = recognized.resolve
+  await React.act(async () => {
+    const checking = checkGateway()
+    await recognized.promise
+    const before = reads()
+    await Promise.all([checking, recheckSession()])
     assert.equal(reads() - before, 0)
   })
 })
