@@ -917,18 +917,16 @@ impl Store {
         let interior_to = floor_hour(to.min(now));
         let seconds = bucket.seconds();
         let mut rows: Vec<RollupRow> = Vec::new();
-        // Both ends stay inside the interior: when the hours the interior
-        // wants are not rolled yet, `rolled_from` can lie past `interior_to`,
-        // and the two raw parts around the rolled range must still tile the
-        // window exactly once.
-        let (mut start, mut end) = if interior_from < interior_to {
-            self.ensure_rolled(interior_from, interior_to).await?
+        let (rolled_from, rolled_to) = if interior_from < interior_to {
+            // The rollup may cover only part of the requested full hours.
+            let (start, end) = self.ensure_rolled(interior_from, interior_to).await?;
+            let start = start.clamp(interior_from, interior_to);
+            (start, end.clamp(start, interior_to))
         } else {
-            (interior_from, interior_from)
+            // No full hour fits. The floored end can precede 'from', so
+            // leave the entire [from, to) window to a single raw query.
+            (from, from)
         };
-        start = start.max(interior_from).min(interior_to);
-        end = end.min(interior_to).max(start);
-        let (rolled_from, rolled_to) = (start, end);
         if rolled_from < rolled_to {
             let from_key = hour_key(rolled_from);
             let to_key = hour_key(rolled_to);
