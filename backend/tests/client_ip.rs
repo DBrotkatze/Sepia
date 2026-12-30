@@ -165,7 +165,7 @@ async fn trusted_proxy_honours_forwarded_address() {
         chat(),
     )
     .await;
-    assert_eq!(unknown.status(), 403);
+    assert_eq!(unknown.status(), 401);
 
     let requests = store.requests().await.unwrap();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -189,7 +189,7 @@ async fn untrusted_proxy_ignores_forwarded_address() {
         chat(),
     )
     .await;
-    assert_eq!(forged.status(), 403);
+    assert_eq!(forged.status(), 401);
 
     whitelist(&store, key_id, &[]).await;
     let recorded = post(
@@ -241,7 +241,7 @@ async fn auxiliary_and_response_routes_use_the_forwarded_address() {
         json!({"model":"gpt-test","input":["hi"]}),
     )
     .await;
-    assert_eq!(direct.status(), 403);
+    assert_eq!(direct.status(), 401);
 
     let requests = store.requests().await.unwrap();
     assert_eq!(requests.len(), 2, "{requests:?}");
@@ -333,7 +333,7 @@ async fn response_lifecycle_and_conversations_enforce_ip_whitelists() {
             let response = send(method, path.clone(), json!({}), "198.51.100.9")
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 403, "trusted={trusted_proxy} {path}");
+            assert_eq!(response.status(), 401, "trusted={trusted_proxy} {path}");
         }
         whitelist(&store, key_id, &[allowed_ip]).await;
         assert_eq!(

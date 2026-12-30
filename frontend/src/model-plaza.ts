@@ -1,4 +1,5 @@
 import type { RouteRule } from './workspace'
+import { displayPrefs, formatChinaCount, type DisplayPrefs } from './display-format.ts'
 import { compileNormalizeRules, explicitCanonical, normalizeModelName, type CompiledRules, type NormalizeRulesInput } from './model-normalize.ts'
 import { normalizeRouteStrategy } from './route-strategy.ts'
 
@@ -402,9 +403,14 @@ export function paginateFamilies<Item>(items: Item[], requestedPage: number, pag
   }
 }
 
-export function formatPrice(micros: number | null): string {
+export function formatPrice(micros: number | null, prefs: DisplayPrefs = displayPrefs()): string {
   if (micros === null) return '—'
   const perMillion = micros / 1_000_000
+  if (prefs.chinaMode) {
+    // Per-million rates are often sub-yuan; keep precision instead of rounding
+    // to 0.00 元. The ¥ symbol marks RMB (the table header names the currency).
+    return `¥${Number((perMillion * prefs.exchangeRate).toFixed(4))}`
+  }
   if (perMillion >= 1 && perMillion < 100 && micros % 10_000 === 0) {
     return `$${perMillion.toFixed(2)}`
   }
@@ -417,8 +423,9 @@ export function formatReferencePrice(nanos: number | null): string {
   return formatPrice(nanos === null ? null : nanos * 1_000)
 }
 
-export function formatContext(length: number): string {
+export function formatContext(length: number, prefs: DisplayPrefs = displayPrefs()): string {
   if (length <= 0) return '—'
+  if (prefs.chinaMode) return formatChinaCount(length, prefs)
   if (length >= 1_000_000) return `${(length / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
   if (length >= 1_000) return `${Math.round(length / 1_000)}K`
   return String(length)

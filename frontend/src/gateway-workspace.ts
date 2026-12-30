@@ -6,6 +6,8 @@ import { KEY_PANEL_PATH, clearStoredKey, handleKeyRestoreError, keyPanelRequest,
 import { defaultSettings, pickInterfacePreferences, readBrowserSettings, showingSharedTheme, type SharedTheme } from './settings'
 import type { SiteRole } from './site'
 import { applyTheme } from './theme'
+import { syncDisplayPrefs } from './display-format.ts'
+import { localeOf } from './translation'
 import type { Settings } from './workspace'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
@@ -351,6 +353,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   useEffect(() => {
     applyTheme(document.documentElement, data.settings, window.matchMedia('(prefers-color-scheme: light)').matches)
   }, [data.settings])
+
+  // Keep the China-mode display preference in step with settings before every
+  // render, so amount/count formatters read the current mode on first paint.
+  syncDisplayPrefs({
+    chinaMode: data.settings.chinaMode,
+    exchangeRate: data.settings.exchangeRate,
+    locale: localeOf(data.settings.language),
+  })
 
   return {
     status,

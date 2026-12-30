@@ -4,7 +4,8 @@
 //! an inference call and is public (no session), next to the sign-in
 //! endpoints. The key is judged by the inference rules: an unknown, a
 //! disabled and an expired key are one indistinguishable rejection, and the
-//! key's IP whitelist applies.
+//! key's IP whitelist applies. A valid key used from an address outside its
+//! whitelist joins that rejection: no answer says whether a key exists.
 //!
 //! Rejections are counted per client address. Once an address has collected
 //! `key_login_max_failed` of them (default 5) inside `FAILURE_WINDOW`,
@@ -185,6 +186,12 @@ enum Rejection {
     Unavailable(String),
 }
 
+/// How every key the caller may not use answers: unknown, disabled, expired,
+/// or valid but not from a whitelisted address. It is inference's answer to
+/// an unknown key, so no response says whether a key exists.
+const INVALID_KEY: Rejection =
+    Rejection::Key(StatusCode::UNAUTHORIZED, "invalid_key", "invalid API key");
+
 /// `client` is the client address as an inference call resolves it (the
 /// forwarded address behind a trusted proxy): the whitelist judges the same
 /// address the key would use for a request.
@@ -196,25 +203,17 @@ async fn load_panel(
     // Unknown, disabled and expired keys answer alike, exactly like inference.
     let key = match state.store.authenticate_client(token).await {
         Ok(Some(key)) => key,
-        Ok(None) => {
-            return Err(Rejection::Key(
-                StatusCode::UNAUTHORIZED,
-                "invalid_key",
-                "invalid API key",
-            ));
-        }
+        Ok(None) => return Err(INVALID_KEY),
         Err(message) => return Err(Rejection::Unavailable(message)),
     };
     let policy = match state.store.client_policy(key.id).await {
         Ok(policy) => policy,
         Err(message) => return Err(Rejection::Unavailable(message)),
     };
+    // A valid key from an address outside its whitelist answers the same way:
+    // the response must not say that the key exists.
     if !crate::Store::ip_allowed(&policy, client) {
-        return Err(Rejection::Key(
-            StatusCode::FORBIDDEN,
-            "key_ip_not_allowed",
-            "client IP is not allowed",
-        ));
+        return Err(INVALID_KEY);
     }
     let usage = state
         .store

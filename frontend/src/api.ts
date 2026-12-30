@@ -65,7 +65,6 @@ const describedErrors: Record<string, TranslationKey> = {
   replica_readonly: 'replicaReadonlyNotice',
   invalid_key: 'keyLoginInvalid',
   key_login_blocked: 'keyLoginBlocked',
-  key_ip_not_allowed: 'keyLoginIpNotAllowed',
 }
 
 function describeGatewayError(message: string, code?: string): string {

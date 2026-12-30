@@ -886,6 +886,8 @@ export function RoutingView() {
             <RouteChain
               route={selectedRoute}
               latestRequest={latestSuccessfulRouteRequest(selectedRoute, requests)}
+              canEdit={canEdit}
+              onPersist={persistRoute}
             />
 
             <div className="route-detail-foot">

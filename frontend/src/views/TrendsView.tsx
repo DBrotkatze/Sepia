@@ -6,7 +6,8 @@ import { chartTimeLabel, analyticsPeriodLabelKey, analyticsPeriods, modelPerform
 import { analyticsTrendBuckets, heatmapBuckets } from '../overview-heatmap'
 import { providerGroupMetrics } from '../overview-dashboard'
 import type { TranslationKey } from '../i18n'
-import { formatShare, usageSeriesIdentity, usageSeriesValue, usageTrendGroups, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
+import { formatCostMicros, formatCount, formatShare, usageSeriesIdentity, usageSeriesValue, usageTrendGroups, type UsageDimension, type UsageSeriesResponse, type UsageSeriesRow } from '../usage'
+import { costDisplayValue, currencyCode } from '../display-format.ts'
 import { routeDisplayCandidates } from '../route-display'
 import { InfoTip, ProviderCell, SectionHeading } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
@@ -39,7 +40,7 @@ const PROVIDER_PREVIEW = 8
 // Both accumulations (the top-label ranking and the per-bucket points) must use
 // this same value or the ranking would disagree with the bars.
 const trendValue = (row: UsageSeriesRow, metric: TrendMetric) =>
-  usageSeriesValue(row, metric) / (metric === 'cost' ? 1_000_000 : 1)
+  metric === 'cost' ? costDisplayValue(usageSeriesValue(row, metric)) : usageSeriesValue(row, metric)
 
 export function TrendsView() {
   const { providers, routes, channelGroups, analytics, refresh, notify } =
@@ -77,7 +78,7 @@ export function TrendsView() {
   const data = analyticsTrendBuckets(period, analytics.series, new Date(), analytics.window).map((point) => ({
     ...point,
     time: chartTimeLabel(point.time, period, locale, undefined, analytics.window?.bucket_seconds),
-    cost: point.cost_micros / 1_000_000,
+    cost: costDisplayValue(point.cost_micros),
     latency: point.latency_ms === undefined ? undefined : Math.round(point.latency_ms),
   }))
 
@@ -238,15 +239,15 @@ export function TrendsView() {
       <dl className="analytics-highlight glass-panel tabular">
         <div>
           <dt>{t('totalRequests')}</dt>
-          <dd>{analytics.requests.toLocaleString(locale)}</dd>
+          <dd>{formatCount(analytics.requests, locale)}</dd>
         </div>
         <div>
           <dt>{t('successful')}</dt>
-          <dd>{analytics.successful.toLocaleString(locale)}</dd>
+          <dd>{formatCount(analytics.successful, locale)}</dd>
         </div>
         <div>
           <dt>{t('totalCost')} <InfoTip text={t('costDescription')} /></dt>
-          <dd>${(analytics.cost_micros / 1_000_000).toFixed(4)}</dd>
+          <dd>{formatCostMicros(analytics.cost_micros)}</dd>
         </div>
       </dl>
 
@@ -290,7 +291,7 @@ export function TrendsView() {
               </p>
             </div>
             <span className="chart-unit">
-              {metric === 'Cost' ? 'USD' : metric === 'Latency' ? t('milliseconds') : metric === 'Tokens' ? t('tokens') : t('requestCount')}
+              {metric === 'Cost' ? currencyCode() : metric === 'Latency' ? t('milliseconds') : metric === 'Tokens' ? t('tokens') : t('requestCount')}
             </span>
           </div>
           <div className="traffic-chart tall">
