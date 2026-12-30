@@ -7,6 +7,9 @@ import { defaultSettings, pickInterfacePreferences, readBrowserSettings, showing
 import type { SiteRole } from './site'
 import { applyTheme } from './theme'
 import type { Settings } from './workspace'
+import type { RouteRule } from './workspace'
+import { routeInput } from './api'
+import { RouteUpdateQueue } from './route-persist'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
@@ -53,6 +56,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     settings: readSettings(),
   }))
   const dataRef = useRef(data)
+  dataRef.current = data
   const sequence = useRef(0)
   const refreshQueue = useRef(new WorkspaceRefreshQueue())
   // Bumped only when a refresh touches the providers domain, so panels that
@@ -101,6 +105,37 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
     })
   }, [])
+  const providersRef = useRef(data.providers)
+  providersRef.current = data.providers
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+  const notifyRef = useRef(notify)
+  notifyRef.current = notify
+  const [routeOverlays, setRouteOverlays] = useState<ReadonlyMap<number, RouteRule>>(() => new Map())
+  const routeQueueRef = useRef<RouteUpdateQueue | null>(null)
+  const routeQueue = routeQueueRef.current ?? (routeQueueRef.current = new RouteUpdateQueue({
+    save: async (route, changes) => {
+      if (Object.keys(changes).length === 1 && 'active' in changes) {
+        await api(`/api/v1/routes/${route.id}/enabled`, {
+          method: 'POST',
+          body: JSON.stringify({ enabled: route.active }),
+        })
+        return
+      }
+      await api(`/api/v1/routes/${route.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(routeInput(route, providersRef.current)),
+      })
+    },
+    // Reconciliation is deliberately background-only. A lost route read must
+    // leave the app ready and let the queue report the failed save path.
+    reload: () => refreshRef.current(undefined, ['routes'], { background: true }),
+    onChange: (overlays) => setRouteOverlays(overlays),
+    onError: (cause, routeName) => {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      notifyRef.current(routeName ? `${routeName} · ${message}` : message)
+    },
+  }))
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a
   // single workspace read.
@@ -352,6 +387,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     keySession,
     ...data,
     providersRevision,
+    routeQueue,
+    routeOverlays,
     setSettings,
     setChannelGroups,
     refresh,
@@ -374,6 +411,8 @@ export interface GatewayWorkspace extends WorkspaceData {
   /** The panel of the client key this tab signed in with; null in a console session and when signed out. */
   keySession: KeyPanelData | null
   providersRevision: number
+  routeQueue: RouteUpdateQueue
+  routeOverlays: ReadonlyMap<number, RouteRule>
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
   refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>

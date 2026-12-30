@@ -49,7 +49,7 @@ import {
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { RouteCards } from '../components/RouteCards'
 import { enabledFirst } from '../management-list'
-import { RouteUpdateQueue, type RouteEdit } from '../route-persist'
+import { type RouteUpdateQueue, type RouteEdit } from '../route-persist'
 
 type ProbeResult = {
   ok: boolean
@@ -92,7 +92,11 @@ function useRouteMeta() {
   return { t, strategyName }
 }
 
-function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () => void }) {
+function RouteForm({ route, queue, onClose }: {
+  route: RouteRule | null
+  queue: RouteUpdateQueue
+  onClose: () => void
+}) {
   const { providers, run, notify } = useWorkspace()
   const { t } = useRouteMeta()
   const enabledProviders = providers.filter((provider) => provider.enabled)
@@ -209,14 +213,25 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
       maxAttempts: parseAttemptBudget(maxAttempts),
       ...rewrite,
     }
+    if (route) {
+      const form = event.currentTarget
+      queue.enqueue(route, saved, (earlierWriteFailed) => {
+        // An earlier dialog's save must not close a newly opened editor.
+        if (!form.isConnected) return
+        // The workspace shows one toast. Keep the earlier failure visible.
+        if (!earlierWriteFailed) notify(t('routeUpdated'))
+        onClose()
+      })
+      return
+    }
     try {
       await run(() =>
-        api(route ? `/api/v1/routes/${route.id}` : '/api/v1/routes', {
-          method: route ? 'PUT' : 'POST',
+        api('/api/v1/routes', {
+          method: 'POST',
           body: JSON.stringify(routeInput(saved, providers)),
         }), ['routes'],
       )
-      notify(route ? t('routeUpdated') : t('routeCreated'))
+      notify(t('routeCreated'))
       onClose()
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
@@ -579,7 +594,7 @@ function RouteForm({ route, onClose }: { route: RouteRule | null; onClose: () =>
 }
 
 export function RoutingView() {
-  const { routes, run, notify, refresh, requests, providers, settings, session } = useWorkspace()
+  const { routes, run, notify, requests, settings, session, routeQueue: queue, routeOverlays } = useWorkspace()
   const canEdit = Boolean(session?.can_edit)
   const { t, strategyName } = useRouteMeta()
   const [editing, setEditing] = useState<RouteRule | null>(null)
@@ -592,38 +607,6 @@ export function RoutingView() {
   const [testRunning, setTestRunning] = useState(false)
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<number>()
-  const [routeOverlays, setRouteOverlays] = useState<ReadonlyMap<number, RouteRule>>(() => new Map())
-  const providersRef = useRef(providers)
-  providersRef.current = providers
-  const notifyRef = useRef(notify)
-  notifyRef.current = notify
-  const refreshRef = useRef(refresh)
-  refreshRef.current = refresh
-  const queueRef = useRef<RouteUpdateQueue | null>(null)
-  const queue = queueRef.current ?? (queueRef.current = new RouteUpdateQueue({
-    save: async (route, changes) => {
-      if (Object.keys(changes).length === 1 && 'active' in changes) {
-        await api(`/api/v1/routes/${route.id}/enabled`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled: route.active }),
-        })
-        return
-      }
-      await api(`/api/v1/routes/${route.id}`, {
-        method: 'PUT',
-        body: JSON.stringify(routeInput(route, providersRef.current)),
-      })
-    },
-    reload: async () => {
-      try {
-        await refreshRef.current(undefined, ['routes'])
-      } catch (cause) {
-        notifyRef.current(cause instanceof Error ? cause.message : String(cause))
-      }
-    },
-    onChange: (overlays) => setRouteOverlays(overlays),
-    onError: (cause) => notifyRef.current(cause instanceof Error ? cause.message : String(cause)),
-  }))
   const octopus = settings.themeSkin === 'octopus'
 
   const visibleRoutes = useMemo(
@@ -953,7 +936,7 @@ export function RoutingView() {
         descriptionTip
         size="route-dialog"
       >
-        <RouteForm key={editing?.id || 'new'} route={editing} onClose={close} />
+        <RouteForm key={editing?.id || 'new'} route={editing} queue={queue} onClose={close} />
       </Modal>
 
       <Modal
