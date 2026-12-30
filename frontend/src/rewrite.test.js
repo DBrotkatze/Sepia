@@ -108,6 +108,40 @@ test('testRegex applies global replacement and capture groups', () => {
   assert.throws(() => testRegex('(', '', 'x'), SyntaxError)
 })
 
+test('testRegex matches all 16 Rust regex 1.13.2 replacement examples', () => {
+  const examples = [
+    ['${1}0', 'A0'],
+    ['$10', ''],
+    ['${1}', 'A'],
+    ['$$', '$'],
+    ['${99}', ''],
+    ['$<name>', '$<name>'],
+    ['$name', 'A'],
+    ['$0', 'A'],
+    ['${0}', 'A'],
+    ['$$1', '$1'],
+    ['$1a', ''],
+    ['${no-such}', ''],
+    ['${name}', 'A'],
+    ['$&', '$&'],
+  ]
+  for (const [template, expected] of examples) {
+    assert.equal(testRegex('(?<name>A)', template, 'A'), expected, template)
+  }
+  const ten = '(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)'
+  assert.equal(testRegex(ten, '$10', 'abcdefghij'), 'j')
+  assert.equal(testRegex(ten, '${1}0', 'abcdefghij'), 'a0')
+})
+
+test('testRegex consumes escapes and the longest ASCII reference once per match', () => {
+  assert.equal(testRegex('(?<a_1>A)(B)?', '$$1|$$$1|$a_1|$a_1x|$a_1中|$2|$0', 'A AB'),
+    '$1|$A|A||A中||A $1|$A|A||A中|B|AB')
+  assert.equal(testRegex('(.+)', '${1}-$0', '$1'), '$1-$1')
+  assert.equal(testRegex('(A)', '$01/$2/$3/$unknown', 'A'), 'A///')
+  assert.equal(testRegex('A', '$! $中 $<x> ${unclosed $', 'A'), '$! $中 $<x> ${unclosed $')
+  assert.equal(testRegex('(?<x>A)', '${}${missing}$constructor$__proto__', 'A'), '')
+})
+
 test('param default values round-trip through JSON text', () => {
   assert.equal(parseParamValue(''), undefined)
   assert.equal(parseParamValue('   '), undefined)
