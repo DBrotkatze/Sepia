@@ -959,6 +959,18 @@ struct Finding<'t> {
     value: &'t str,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Half-open intervals in start order may touch at an endpoint.
+fn overlaps_in_order(left: &Finding<'_>, right: &Finding<'_>) -> bool {
+    #[cfg(test)]
+    OVERLAP_PROBES.set(OVERLAP_PROBES.get() + 1);
+    left.end > right.start
+}
+
 /// Every accepted, non-overlapping span of one text segment, in text order.
 fn detect<'t>(policy: &Policy, text: &'t str) -> Vec<Finding<'t>> {
     let mut candidates: Vec<Finding> = Vec::new();
@@ -988,17 +1000,24 @@ fn detect<'t>(policy: &Policy, text: &'t str) -> Vec<Finding<'t>> {
             .then_with(|| left.start.cmp(&right.start))
             .then_with(|| left.kind.cmp(&right.kind))
     });
-    let mut accepted: Vec<Finding> = Vec::new();
+    // Accepted spans are disjoint. Only the nearest earlier start and
+    // the first start at or after this one can conflict with the candidate.
+    let mut accepted = BTreeMap::<usize, Finding>::new();
     for candidate in candidates {
         if accepted
-            .iter()
-            .all(|finding| candidate.end <= finding.start || candidate.start >= finding.end)
+            .range(..candidate.start)
+            .next_back()
+            .is_some_and(|(_, left)| overlaps_in_order(left, &candidate))
+            || accepted
+                .range(candidate.start..)
+                .next()
+                .is_some_and(|(_, right)| overlaps_in_order(&candidate, right))
         {
-            accepted.push(candidate);
+            continue;
         }
+        accepted.insert(candidate.start, candidate);
     }
-    accepted.sort_by_key(|finding| finding.start);
-    accepted
+    accepted.into_values().collect()
 }
 
 /// Finds the sensitive spans of one text segment. With `redact` the text is
@@ -1683,6 +1702,107 @@ mod tests {
         let outcome = apply(&policy, &key, &mut replay);
         assert_eq!(outcome.decision, Decision::Allow);
         assert_eq!(replay.messages[0].text, placeholder);
+    }
+
+    // Reference for the fixed-width rules below, with no allowlist or
+    // placeholders in the input. Keep the old linear conflict scan here.
+    fn linear_reference<'t>(policy: &Policy, text: &'t str, count: usize) -> Vec<Finding<'t>> {
+        use std::cmp::Reverse;
+        let mut candidates = Vec::new();
+        for spec in &policy.specs {
+            for (start, end, value) in spec.spans(text) {
+                candidates.push(Finding {
+                    start,
+                    end,
+                    kind: spec.kind,
+                    value,
+                });
+            }
+        }
+        assert_eq!(candidates.len(), count);
+        candidates.sort_by_key(|hit| {
+            (
+                Reverse(hit.kind.priority()),
+                Reverse(hit.end - hit.start),
+                hit.start,
+                hit.kind,
+            )
+        });
+        let mut accepted: Vec<Finding> = Vec::new();
+        for hit in candidates {
+            if accepted
+                .iter()
+                .all(|other| hit.end <= other.start || hit.start >= other.end)
+            {
+                accepted.push(hit);
+            }
+        }
+        accepted.sort_by_key(|hit| hit.start);
+        accepted
+    }
+
+    #[test]
+    fn warn_checks_at_most_two_neighbors_for_each_of_256_adjacent_hits() {
+        let mut policy = policy_with(Action::Warn);
+        policy.specs = vec![Spec::new(Kind::Email, "甲", None, None).unwrap()];
+        let text = "甲".repeat(256);
+        let expected = linear_reference(&policy, &text, 256);
+        assert_eq!(expected.len(), 256);
+        let mut request = request_with(&text);
+        OVERLAP_PROBES.set(0);
+        let outcome = apply(&policy, &[7; 32], &mut request);
+        let probes = OVERLAP_PROBES.get();
+        eprintln!("overlap probes: warn {probes}");
+        assert!((1..=512).contains(&probes), "{probes} probes");
+        assert_eq!(outcome.decision, Decision::Warn);
+        assert_eq!(
+            outcome.counts,
+            BTreeMap::from([(Kind::Email, expected.len())])
+        );
+        assert_eq!(outcome.warning_summary(), "emailx256");
+        assert!(outcome.redactions.is_empty());
+        assert_eq!(request.messages[0].text, text);
+    }
+
+    #[test]
+    fn dry_run_matches_linear_selection_with_at_most_768_probes_for_384_candidates() {
+        let mut policy = policy_with(Action::Redact);
+        // "bc" wins against a longer match with the same start, an
+        // overlap from either side, and still permits both touching spans.
+        policy.specs = [
+            (Kind::Url, "de"),
+            (Kind::Email, "甲"),
+            (Kind::Phone, "甲b"),
+            (Kind::CnMobile, "cd"),
+            (Kind::PaymentCard, "bcd"),
+            (Kind::CommonSecret, "bc"),
+        ]
+        .map(|(kind, pattern)| Spec::new(kind, pattern, None, None).unwrap())
+        .into();
+        let text = "甲bcde".repeat(64);
+        let key = [7; 32];
+        let mut allocator = Allocator {
+            key: &key,
+            issued: HashMap::new(),
+        };
+        let expected: Vec<_> = linear_reference(&policy, &text, 384)
+            .into_iter()
+            .map(|hit| {
+                (
+                    hit.kind,
+                    hit.start,
+                    hit.end,
+                    allocator.placeholder(hit.kind, hit.value),
+                )
+            })
+            .collect();
+        assert_eq!(expected.len(), 192);
+        OVERLAP_PROBES.set(0);
+        let actual = dry_run(&policy, &key, &text);
+        let probes = OVERLAP_PROBES.get();
+        eprintln!("overlap probes: dry_run {probes}");
+        assert!((1..=768).contains(&probes), "{probes} probes");
+        assert_eq!(actual, expected);
     }
 
     #[test]
