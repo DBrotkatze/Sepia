@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Check, Layers, Pencil, Plus, Search, Trash2, X } from 'lucide-react'
 import { api } from '../api'
 import { ALL_ROUTES_GROUP_ID, scopedModels, setVisibleMembers } from '../key-models'
@@ -10,6 +10,7 @@ type EditorState = { id: number | null; name: string; description: string; membe
 export default function ModelGroupsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { providers, routes, modelGroups, run, notify } = useWorkspace()
   const t = useTranslation()
+  const editorVersion = useRef(0)
   const optionsByValue = new Map<string, ReturnType<typeof scopedModels>[number]>()
   for (const option of scopedModels(providers, routes)) {
     if (!optionsByValue.has(option.value)) optionsByValue.set(option.value, option)
@@ -55,22 +56,30 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
       members: setVisibleMembers(current.members, values, selected),
     }))
   }
+  const closeEditor = () => {
+    // A pending save belongs to the dismissed draft, even if the next one has the same id.
+    editorVersion.current += 1
+    setBusy(false)
+    setEditor(null)
+  }
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!editor || busy) return
     if (!editor.name.trim()) { setError(t('modelGroupName')); return }
+    const version = editorVersion.current
     setBusy(true)
     try {
       await run(() => api(editor.id === null ? '/api/v1/model-groups' : `/api/v1/model-groups/${editor.id}`, {
         method: editor.id === null ? 'POST' : 'PUT',
         body: JSON.stringify({ name: editor.name.trim(), description: editor.description.trim(), members: editor.members }),
       }), ['modelGroups'])
+      if (version !== editorVersion.current) return
       notify(t('modelGroupSaved'))
-      setEditor(null)
+      closeEditor()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
+      if (version !== editorVersion.current) return
       setBusy(false)
+      setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
   const remove = async (id: number) => {
@@ -84,7 +93,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
 
   if (editor) {
     return (
-      <Modal open={open} onClose={() => setEditor(null)} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupEditorHint')} size="model-groups-dialog">
+      <Modal open={open} onClose={closeEditor} title={editor.id === null ? t('modelGroupAdd') : t('modelGroupEdit')} description={t('modelGroupEditorHint')} size="model-groups-dialog">
         <form className="model-group-editor model-group-form" onSubmit={save}>
           <div className="model-group-fields">
             <Field label={t('modelGroupName')} value={editor.name} onChange={(value) => setEditor((current) => current && ({ ...current, name: value }))} placeholder={t('modelGroupNamePlaceholder')} required />
@@ -130,7 +139,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
             )}
           </fieldset>
           {error && <p className="key-policy-error" role="alert">{error}</p>}
-          <DialogActions onClose={() => setEditor(null)} label={t('saveChanges')} disabled={busy} />
+          <DialogActions onClose={closeEditor} label={t('saveChanges')} disabled={busy} />
         </form>
       </Modal>
     )
