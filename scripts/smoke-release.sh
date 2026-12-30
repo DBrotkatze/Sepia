@@ -8,7 +8,6 @@ fi
 
 package=$(cd "$1" && pwd)
 port=$2
-runtime=$(mktemp -d)
 executable=sepia-gateway
 if [[ -f "$package/bin/sepia-gateway.exe" ]]; then
   executable=sepia-gateway.exe
@@ -31,6 +30,7 @@ cleanup() {
   rm -rf "$runtime"
   exit "$status"
 }
+runtime=$(mktemp -d)
 trap cleanup EXIT
 
 cd "$runtime"

@@ -51,7 +51,7 @@ jobs:
         # acquiring these jobs (cancelled while queued with no steps run),
         # which blocked every release. Add macos-15-intel (macos-x64) and
         # macos-15 (macos-arm64) back here and raise the archive count in the
-        # release job when they are resumed.
+        # verify-native job when they are resumed.
         include:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
@@ -143,6 +143,21 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  verify-native:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: dist/
+          merge-multiple: true
+      - name: Verify all native archive checksums
+        working-directory: dist
+        run: |
+          [[ $(find . -maxdepth 1 -name '*.tar.gz' | wc -l) -eq 3 ]]
+          sha256sum -c ./*.sha256
+
   docker:
     needs: verify
     strategy:
@@ -178,7 +193,7 @@ jobs:
           retention-days: 1
 
   docker-publish:
-    needs: docker
+    needs: [docker, verify-native, tag]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -408,11 +423,6 @@ jobs:
           pattern: native-*
           path: dist/
           merge-multiple: true
-      - name: Verify all native archive checksums
-        working-directory: dist
-        run: |
-          [[ $(find . -maxdepth 1 -name '*.tar.gz' | wc -l) -eq 3 ]]
-          sha256sum -c ./*.sha256
       - uses: softprops/action-gh-release@v3
         with:
           name: Sepia ${{ github.ref_name }} (test build)

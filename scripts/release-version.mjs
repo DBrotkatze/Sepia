@@ -36,60 +36,62 @@ function read(file) {
   return fs.readFileSync(file, 'utf8')
 }
 
-function replaceOnce(text, pattern, replacement, label) {
+function replaceRequired(text, pattern, replacement, label) {
   if (!pattern.test(text)) throw new Error(`could not locate ${label}`)
   return text.replace(pattern, replacement)
 }
 
 function update() {
+  const updates = new Map()
   let text = read(files.cargo)
-  text = replaceOnce(text, /^(version\s*=\s*")[^"]+(")/m, `$1${version}$2`, 'backend/Cargo.toml version')
-  fs.writeFileSync(files.cargo, text)
+  text = replaceRequired(text, /^(version\s*=\s*")[^"]+(")/m, `$1${version}$2`, 'backend/Cargo.toml version')
+  updates.set(files.cargo, text)
 
   text = read(files.package)
-  text = replaceOnce(text, /^(\s*"version"\s*:\s*")[^"]+(")/m, `$1${version}$2`, 'frontend/package.json version')
-  fs.writeFileSync(files.package, text)
+  text = replaceRequired(text, /^(\s*"version"\s*:\s*")[^"]+(")/m, `$1${version}$2`, 'frontend/package.json version')
+  updates.set(files.package, text)
 
   text = read(files.lock)
-  text = replaceOnce(text, /^(\s*"version"\s*:\s*")[^"]+(")/m, `$1${version}$2`, 'package-lock root version')
-  text = replaceOnce(text, /("packages"\s*:\s*\{\s*""\s*:\s*\{[\s\S]*?"version"\s*:\s*")[^"]+(")/, `$1${version}$2`, 'package-lock workspace version')
-  fs.writeFileSync(files.lock, text)
+  text = replaceRequired(text, /^(\s*"version"\s*:\s*")[^"]+(")/m, `$1${version}$2`, 'package-lock root version')
+  text = replaceRequired(text, /("packages"\s*:\s*\{\s*""\s*:\s*\{[\s\S]*?"version"\s*:\s*")[^"]+(")/, `$1${version}$2`, 'package-lock workspace version')
+  updates.set(files.lock, text)
 
   text = read(files.cargoLock)
-  text = replaceOnce(text, /(\[\[package\]\]\s*\nname\s*=\s*"sepia-gateway"\s*\nversion\s*=\s*")[^"]+(")/, `$1${version}$2`, 'backend/Cargo.lock package version')
-  fs.writeFileSync(files.cargoLock, text)
+  text = replaceRequired(text, /(\[\[package\]\]\s*\nname\s*=\s*"sepia-gateway"\s*\nversion\s*=\s*")[^"]+(")/, `$1${version}$2`, 'backend/Cargo.lock package version')
+  updates.set(files.cargoLock, text)
 
   text = read(files.readme)
-  if (!/ghcr\.io\/lingyuins\/sepia:v\d/.test(text) || !/lingyuins\/sepia:\d/.test(text) || !/Sepia\/\d/.test(text)) {
-    throw new Error('could not locate README.md version examples')
+  text = replaceRequired(text, /(ghcr\.io\/lingyuins\/sepia:v)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
+  text = replaceRequired(text, /(lingyuins\/sepia:)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
+  text = replaceRequired(text, /(Sepia\/)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
+  updates.set(files.readme, text)
+
+  check(file => updates.get(file))
+  for (const [file, contents] of updates) {
+    fs.writeFileSync(file, contents)
   }
-  const next = text
-    .replace(/(ghcr\.io\/lingyuins\/sepia:v)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`)
-    .replace(/(lingyuins\/sepia:)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`)
-    .replace(/(Sepia\/)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`)
-  fs.writeFileSync(files.readme, next)
 }
 
-function check() {
+function check(readText) {
   const errors = []
-  const cargo = read(files.cargo)
+  const cargo = readText(files.cargo)
   if (!new RegExp(`^version\\s*=\\s*"${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`, 'm').test(cargo)) {
     errors.push('backend/Cargo.toml')
   }
 
   try {
-    if (JSON.parse(read(files.package)).version !== version) errors.push('frontend/package.json')
-    const lock = JSON.parse(read(files.lock))
+    if (JSON.parse(readText(files.package)).version !== version) errors.push('frontend/package.json')
+    const lock = JSON.parse(readText(files.lock))
     if (lock.version !== version || lock.packages?.['']?.version !== version) errors.push('frontend/package-lock.json')
   } catch (error) {
     errors.push(`frontend package metadata (${error.message})`)
   }
 
-  const cargoLock = read(files.cargoLock)
+  const cargoLock = readText(files.cargoLock)
   const packageVersion = cargoLock.match(/\[\[package\]\]\s*\nname\s*=\s*"sepia-gateway"\s*\nversion\s*=\s*"([^"]+)"/)
   if (!packageVersion || packageVersion[1] !== version) errors.push('backend/Cargo.lock')
 
-  const readme = read(files.readme)
+  const readme = readText(files.readme)
   const examples = [
     ...readme.matchAll(/ghcr\.io\/lingyuins\/sepia:v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g),
     ...readme.matchAll(/lingyuins\/sepia:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g),
@@ -101,13 +103,12 @@ function check() {
     console.error(`release version mismatch for ${version}: ${errors.join(', ')}`)
     process.exit(1)
   }
-
-  console.log(`release metadata is synchronized at ${version}`)
 }
 
 try {
-  if (!checkOnly) update()
-  check()
+  if (checkOnly) check(read)
+  else update()
+  console.log(`release metadata is synchronized at ${version}`)
 } catch (error) {
   console.error(error.message)
   process.exit(1)
