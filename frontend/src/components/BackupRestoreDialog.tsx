@@ -172,6 +172,7 @@ export function BackupRestoreDialog({
             return api(path, mode === 'recovery' && token ? withBootstrapToken(init, token) : init)
           },
           (done, total) => setProgress([done, total]),
+          signal,
         )
         if (signal.aborted) return
         setStep('restoring')

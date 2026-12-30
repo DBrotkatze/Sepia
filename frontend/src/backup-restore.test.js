@@ -187,3 +187,57 @@ test('a chunk larger than the gateway accepts is resent in smaller pieces', asyn
   await assert.rejects(() => uploadArchive(file, refusing), /413/)
   assert.equal(Math.min(...attempts), MIN_UPLOAD_CHUNK_BYTES)
 })
+
+test('a late chunk from a closed dialog cannot advance a reopened upload', async () => {
+  const controller = new AbortController()
+  const started = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const progress = []
+  const onProgress = (done, total) => progress.push([done, total])
+  const calls = []
+  const first = uploadArchive(new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 1)]), async (path, init) => {
+    calls.push(init.signal)
+    if (path.endsWith('/begin')) return { upload_id: 'a'.repeat(32) }
+    started.resolve()
+    return pending.promise
+  }, onProgress, controller.signal)
+
+  await started.promise
+  controller.abort()
+  const send = async (path) => path.endsWith('/begin') ? { upload_id: 'b'.repeat(32) } : { bytes: 10 }
+  await uploadArchive(new Blob([new Uint8Array(10)]), send, onProgress, new AbortController().signal)
+  // The original transport can resolve even after abort.
+  pending.resolve({ bytes: UPLOAD_CHUNK_BYTES })
+  await assert.rejects(first, { name: 'AbortError' })
+  assert.equal(calls.length, 2)
+  for (const signal of calls) assert.equal(signal, controller.signal)
+  assert.deepEqual(progress, [[10, 10]])
+})
+
+test('an aborted archive never starts or retries a rejected chunk', async () => {
+  const file = new Blob([new Uint8Array(10)])
+  const controller = new AbortController()
+  let calls = 0
+  const send = async (path) => {
+    calls++
+    if (path.endsWith('/begin')) return { upload_id: 'a'.repeat(32) }
+    controller.abort()
+    throw new ApiError('Request failed (413)', 413)
+  }
+  await assert.rejects(uploadArchive(file, send, undefined, controller.signal), { name: 'AbortError' })
+  await assert.rejects(uploadArchive(file, send, undefined, controller.signal), { name: 'AbortError' })
+  assert.equal(calls, 2)
+})
+
+test('cancellation from progress prevents the next chunk', async () => {
+  const controller = new AbortController()
+  const file = new Blob([new Uint8Array(UPLOAD_CHUNK_BYTES + 1)])
+  let chunks = 0
+  const send = async (path) => {
+    if (path.endsWith('/begin')) return { upload_id: 'a'.repeat(32) }
+    chunks++
+    return { bytes: UPLOAD_CHUNK_BYTES }
+  }
+  await assert.rejects(uploadArchive(file, send, () => controller.abort(), controller.signal), { name: 'AbortError' })
+  assert.equal(chunks, 1)
+})
