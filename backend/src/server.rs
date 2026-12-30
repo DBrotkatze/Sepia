@@ -831,19 +831,8 @@ pub async fn relay(
     }
     // Plugin filters run first (they may exclude candidates); the built-in
     // strategy orders the surviving list. `priority` keeps plugin output order.
-    // Weights follow candidate identity, not position: plugins may reorder
-    // the surviving list, so each candidate keeps its saved weight.
-    let weights: Vec<i64> = candidates
-        .iter()
-        .map(|candidate| {
-            route
-                .candidates
-                .iter()
-                .position(|saved| saved == candidate)
-                .and_then(|index| route.weights.get(index).copied())
-                .unwrap_or(1)
-        })
-        .collect();
+    let weights =
+        crate::strategy::candidate_weights(&route.candidates, &route.weights, &candidates);
     let input_estimate =
         crate::strategy::estimate_tokens(request.system.as_deref(), &request.messages);
     // Only the conversation strategy keeps a per-conversation memory; other
