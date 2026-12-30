@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { keyEditDraft, keyInput } from './api.ts'
 import { keyActions } from './key-actions.ts'
+import { copyKeyValue } from './key-copy.ts'
 import { setVisibleKeyModels } from './key-models.ts'
 import { parseKeyPolicy } from './key-policy.ts'
 
@@ -86,5 +87,152 @@ test('route bulk edits respect a shrinking catalog, locked rows and overlapping 
     for (const selected of [true, false]) {
       assert.deepEqual(setVisibleKeyModels(draft, field, [], locked, selected), draft)
     }
+  }
+})
+
+const marker = '◇'
+
+function copyAttempt() {
+  const controller = new AbortController()
+  const events = []
+  let reads = 0
+  const attempt = {
+    signal: controller.signal,
+    revealed: null,
+    request: async () => { reads++; return marker },
+    onCopied: () => events.push('copied'),
+    onManual: (value) => events.push(value === marker ? 'manual' : 'unexpected'),
+    onReadError: () => events.push('read error'),
+  }
+  return { attempt, events, controller, reads: () => reads }
+}
+
+test('the first item write starts synchronously and never reveals a successful read', async () => {
+  const { attempt, events } = copyAttempt()
+  const read = Promise.withResolvers()
+  let item
+  const copying = copyKeyValue({
+    ...attempt,
+    request: () => read.promise,
+    writeItem: async (data) => { item = data; await data },
+  })
+  assert.ok(item instanceof Promise)
+  assert.deepEqual(events, [])
+  read.resolve(marker)
+  await copying
+  assert.equal(await (await item).text(), marker)
+  assert.deepEqual(events, ['copied'])
+})
+
+test('ordinary writes reveal nothing while pending or after success', async () => {
+  const { attempt, events, reads } = copyAttempt()
+  const write = Promise.withResolvers()
+  let received
+  const copying = copyKeyValue({
+    ...attempt,
+    writeText: (value) => { received = value; return write.promise },
+  })
+  await Promise.resolve()
+  assert.equal(received, marker)
+  assert.deepEqual(events, [])
+  write.resolve()
+  await copying
+  assert.equal(reads(), 1)
+  assert.deepEqual(events, ['copied'])
+})
+
+test('early write refusal waits for the read and classifies failures without leaking a rejection', async () => {
+  for (const writeItem of [
+    () => { throw new Error() },
+    () => Promise.reject(new Error()),
+  ]) {
+    for (const failed of [false, true]) {
+      const { attempt, events } = copyAttempt()
+      const read = Promise.withResolvers()
+      const copying = copyKeyValue({ ...attempt, request: () => read.promise, writeItem })
+      await Promise.resolve()
+      assert.deepEqual(events, [])
+      if (failed) read.reject(new Error())
+      else read.resolve(marker)
+      await copying
+      assert.deepEqual(events, [failed ? 'read error' : 'manual'])
+    }
+  }
+})
+
+test('unavailable or denied clipboard permits manual retry without a second POST', async () => {
+  for (const writeText of [undefined, () => Promise.reject(new Error())]) {
+    const { attempt, events, reads } = copyAttempt()
+    await copyKeyValue({ ...attempt, writeText })
+    assert.deepEqual(events, ['manual'])
+    let retried
+    await copyKeyValue({
+      ...attempt,
+      revealed: marker,
+      writeItem: async (data) => { retried = data },
+    })
+    assert.ok(retried instanceof Blob)
+    assert.equal(await retried.text(), marker)
+    assert.equal(reads(), 1)
+    assert.deepEqual(events, ['manual', 'copied'])
+  }
+})
+
+test('a rejected read never reaches the ordinary clipboard or the manual fallback', async () => {
+  const { attempt, events } = copyAttempt()
+  await copyKeyValue({
+    ...attempt,
+    request: async () => { throw new Error() },
+    writeText: async () => events.push('write'),
+  })
+  assert.deepEqual(events, ['read error'])
+})
+
+test('closing before the read settles prevents stale writes, manual results and errors', async () => {
+  for (const failed of [false, true]) {
+    const first = copyAttempt()
+    const read = Promise.withResolvers()
+    const copying = copyKeyValue({
+      ...first.attempt,
+      request: () => read.promise,
+      writeText: async () => first.events.push('write'),
+    })
+    first.controller.abort()
+    if (failed) read.reject(new Error())
+    else read.resolve(marker)
+    await copying
+    assert.deepEqual(first.events, [])
+    await copyKeyValue(first.attempt)
+    assert.equal(first.reads(), 0)
+  }
+})
+
+test('a pending clipboard item cannot resolve with data after its dialog closes', async () => {
+  const { attempt, events, controller } = copyAttempt()
+  const read = Promise.withResolvers()
+  let item
+  const copying = copyKeyValue({
+    ...attempt,
+    request: () => read.promise,
+    writeItem: async (data) => { item = data; await data },
+  })
+  controller.abort()
+  read.resolve(marker)
+  await assert.rejects(item, { name: 'AbortError' })
+  await copying
+  assert.deepEqual(events, [])
+})
+
+test('late clipboard success or failure cannot close another dialog or show a fallback', async () => {
+  for (const failed of [false, true]) {
+    const { attempt, events, controller } = copyAttempt()
+    const write = Promise.withResolvers()
+    const copying = copyKeyValue({ ...attempt, writeText: () => write.promise })
+    await Promise.resolve()
+    controller.abort()
+    if (failed) write.reject(new Error())
+    else write.resolve()
+    await copying
+    assert.deepEqual(events, [])
   }
 })

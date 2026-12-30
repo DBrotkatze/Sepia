@@ -324,16 +324,18 @@ export function KeysView() {
         initial={editingDraft}
       />
 
-      <KeyCopyDialog
-        open={!!copyingKey}
-        keyId={copyingKeyId}
-        keyName={copyingKey?.name ?? ''}
-        onClose={() => setCopyingKeyId(null)}
-        onCopied={() => {
-          setCopyingKeyId(null)
-          notify(t('copiedApiKey'))
-        }}
-      />
+      {copyingKey && (
+        <KeyCopyDialog
+          key={copyingKey.id}
+          keyId={copyingKey.id}
+          keyName={copyingKey.name}
+          onClose={() => setCopyingKeyId(null)}
+          onCopied={() => {
+            setCopyingKeyId(null)
+            notify(t('copiedApiKey'))
+          }}
+        />
+      )}
 
       <Modal
         open={!!deletingKey}
