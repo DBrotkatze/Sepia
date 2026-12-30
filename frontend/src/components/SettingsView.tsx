@@ -24,7 +24,7 @@ import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } 
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { isSiteLocalSetting } from '../site'
-import { changedServerSettings, mergeSettingsDraft, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys, withBrowserTheme } from '../settings'
+import { changedServerSettings, mergeSettingsDraft, parseKeyLoginMaxFailed, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys, withBrowserTheme } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -327,8 +327,7 @@ export default function SettingsView() {
       notify(t('bodyRetentionValidation'))
       return
     }
-    const keyLoginMaxFailed = Number(nextSettings.keyLoginMaxFailed)
-    if (!Number.isInteger(keyLoginMaxFailed) || keyLoginMaxFailed < 1 || keyLoginMaxFailed > 100) {
+    if (parseKeyLoginMaxFailed(nextSettings.keyLoginMaxFailed) === null) {
       notify(t('keyLoginMaxFailedValidation'))
       return
     }
