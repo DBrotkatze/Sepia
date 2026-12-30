@@ -43,22 +43,32 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   const [copied, setCopied] = useState(false)
   // The stage of the manual sync job the console is following, if any.
   const [syncPhase, setSyncPhase] = useState<SiteSyncPhase | null>(null)
+  // Polls, action refreshes and manual sync results all update the same role.
+  const stateRequest = useRef(0)
   const mounted = useRef(true)
   useEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false
+      stateRequest.current++
     }
   }, [])
 
+  const applyState = useCallback((request: number, next: SiteState) => {
+    if (request !== stateRequest.current) return
+    setState(next)
+    setLoadError('')
+  }, [])
+
   const load = useCallback(async () => {
+    const request = ++stateRequest.current
     try {
-      setState(await api<SiteState>('/api/v1/site'))
-      setLoadError('')
+      applyState(request, await api<SiteState>('/api/v1/site'))
     } catch (cause) {
+      if (request !== stateRequest.current) return
       setLoadError(cause instanceof Error ? cause.message : String(cause))
     }
-  }, [])
+  }, [applyState])
 
   useEffect(() => {
     void load()
@@ -159,6 +169,7 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   }
 
   const syncNow = async () => {
+    const request = ++stateRequest.current
     setBusy(true)
     try {
       // The sync runs as a job; the console follows its stage until it ended.
@@ -182,7 +193,7 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
       } else {
         next = answer
       }
-      setState(next)
+      applyState(request, next)
       if (next.ok) {
         notify(t('siteSyncDone'))
         // The mirrored configuration may have changed: every panel re-reads it.
@@ -237,12 +248,18 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
       <section className="settings-card glass-panel">
         <h3>{t('siteTab')}</h3>
         <div className="site-role-head">
-          <StatusText tone={state?.role === 'replica' ? 'warning' : 'positive'}>
-            {state?.role === 'replica' ? t('siteRoleReplica') : t('siteRolePrimary')}
-          </StatusText>
-          <p className="site-role-hint">
-            {state?.role === 'replica' ? t('siteRoleReplicaHint') : t('siteRolePrimaryHint')}
-          </p>
+          {state === null ? (
+            <StatusText tone="neutral">{loadError ? t('statusUnknown') : t('loading')}</StatusText>
+          ) : (
+            <>
+              <StatusText tone={state.role === 'replica' ? 'warning' : 'positive'}>
+                {state.role === 'replica' ? t('siteRoleReplica') : t('siteRolePrimary')}
+              </StatusText>
+              <p className="site-role-hint">
+                {state.role === 'replica' ? t('siteRoleReplicaHint') : t('siteRolePrimaryHint')}
+              </p>
+            </>
+          )}
         </div>
         {!isAdmin && <p className="setting-note">{t('siteAdminOnly')}</p>}
       </section>
