@@ -128,6 +128,56 @@ async fn store_uses_wal_and_observability_indexes() {
 }
 
 #[tokio::test]
+async fn deleting_a_client_key_uses_the_audit_index_and_detaches_the_row() {
+    use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
+
+    let mut db = SqliteConnectOptions::new()
+        .in_memory(true)
+        .foreign_keys(true)
+        .connect()
+        .await
+        .unwrap();
+    sepia_gateway::MIGRATIONS.run(&mut db).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO client_keys (id, token_hash, name, models, token_limit, max_amount_micros, rpm, tpm)
+         VALUES (1, '', 'test', '[]', 0, 0, 0, 0);
+         INSERT INTO mcp_audit (client_key_id, key_name, tool, ok, created_at)
+         VALUES (1, 'test', 'list', 1, CURRENT_TIMESTAMP);",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+
+    let plan: Vec<String> = sqlx::query("EXPLAIN QUERY PLAN DELETE FROM client_keys WHERE id = ?")
+        .bind(1)
+        .fetch_all(&mut db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get("detail"))
+        .collect();
+    assert!(
+        !plan.iter().any(|s| s.contains("SCAN mcp_audit")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|s| s.contains("mcp_audit_client_key")),
+        "{plan:?}"
+    );
+
+    sqlx::query("DELETE FROM client_keys WHERE id = ?")
+        .bind(1)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let key_id: Option<i64> = sqlx::query_scalar("SELECT client_key_id FROM mcp_audit")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(key_id, None);
+}
+
+#[tokio::test]
 async fn attempt_write_failure_never_discards_a_successful_reply() {
     let upstream = serve(Router::new().fallback(post(|| async { axum::Json(chat_reply()) }))).await;
     let (store, key, directory) = seeded("attempt-loss.db", upstream).await;
