@@ -159,15 +159,30 @@ impl TunnelSupervisor {
                 return;
             }
         }
-        let snapshot = store.settings().await.ok();
+        let snapshot = match store.settings().await {
+            Ok(settings) => settings,
+            Err(message) => {
+                self.handle_read_error(
+                    proxies,
+                    data_directory,
+                    &format!("read tunnel settings: {message}"),
+                )
+                .await;
+                return;
+            }
+        };
         let enabled = snapshot
-            .as_ref()
-            .and_then(|settings| settings.get("proxy_pool_enabled"))
+            .get("proxy_pool_enabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // An explicit shutdown must not depend on reading entries or pools.
+        if !enabled {
+            self.inner.lock().unwrap().status.entries = 0;
+            self.enter_idle(proxies, data_directory).await;
+            return;
+        }
         let configured_path = snapshot
-            .as_ref()
-            .and_then(|settings| settings.get("sing_box_path"))
+            .get("sing_box_path")
             .and_then(Value::as_str)
             .unwrap_or("")
             .trim()
@@ -175,12 +190,24 @@ impl TunnelSupervisor {
         let entries = match store.tunnel_entries().await {
             Ok(entries) => entries,
             Err(message) => {
-                self.set_status("error", &message);
+                self.handle_read_error(proxies, data_directory, &message)
+                    .await;
                 return;
             }
         };
         // Only enabled entries in enabled pools get an inlet.
-        let pools = store.proxy_pools().await.unwrap_or_default();
+        let pools = match store.proxy_pools().await {
+            Ok(pools) => pools,
+            Err(message) => {
+                self.handle_read_error(
+                    proxies,
+                    data_directory,
+                    &format!("read proxy pools: {message}"),
+                )
+                .await;
+                return;
+            }
+        };
         let enabled_pools: HashSet<i64> = pools
             .iter()
             .filter(|pool| pool.enabled)
@@ -194,12 +221,8 @@ impl TunnelSupervisor {
             let mut inner = self.inner.lock().unwrap();
             inner.status.entries = desired.len() as i64;
         }
-        if !enabled || desired.is_empty() {
-            self.stop_child().await;
-            proxies.set_ready(HashSet::new());
-            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
-            self.inner.lock().unwrap().config_path = None;
-            self.set_status("idle", "");
+        if desired.is_empty() {
+            self.enter_idle(proxies, data_directory).await;
             return;
         }
         // Build the desired config: one socks inlet + one outbound per node,
@@ -228,11 +251,7 @@ impl TunnelSupervisor {
             nodes.push((entry.id, spec, port));
         }
         if nodes.is_empty() {
-            self.stop_child().await;
-            proxies.set_ready(HashSet::new());
-            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
-            self.inner.lock().unwrap().config_path = None;
-            self.set_status("idle", "");
+            self.enter_idle(proxies, data_directory).await;
             return;
         }
         let mut config = build_config(&nodes);
@@ -248,10 +267,7 @@ impl TunnelSupervisor {
                 // The old child runs a spec/binary that no longer resolves:
                 // stop it instead of letting it serve (and keep decrypted
                 // credentials in memory) until the next successful resolve.
-                self.stop_child().await;
-                proxies.set_ready(HashSet::new());
-                remove_config(&sing_box_directory(data_directory).join("config.json")).await;
-                self.inner.lock().unwrap().config_path = None;
+                self.clear_inlets(proxies, data_directory).await;
                 self.set_status("error", &message);
                 return;
             }
@@ -363,22 +379,8 @@ impl TunnelSupervisor {
             }
         }
         // Detect a dead child and respawn on the next tick.
-        let dead = {
-            let mut inner = self.inner.lock().unwrap();
-            match inner.child.as_mut() {
-                Some(child) => match child.try_wait() {
-                    Ok(Some(_)) => true,
-                    Ok(None) => false,
-                    Err(_) => true,
-                },
-                None => true,
-            }
-        };
-        if dead {
-            self.stop_child().await;
-            remove_config(&sing_box_directory(data_directory).join("config.json")).await;
-            self.inner.lock().unwrap().config_path = None;
-            proxies.set_ready(HashSet::new());
+        if !self.child_is_running() {
+            self.clear_inlets(proxies, data_directory).await;
             self.set_status("error", "sing-box exited; will respawn");
             return;
         }
@@ -402,6 +404,39 @@ impl TunnelSupervisor {
             inner.ready = ready;
         }
         self.set_status("running", "");
+    }
+
+    fn child_is_running(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    async fn handle_read_error(
+        &self,
+        proxies: &crate::proxy::ProxyRuntime,
+        data_directory: &Path,
+        message: &str,
+    ) {
+        // Keep the last good snapshot only while its child is still serving.
+        self.set_status("error", message);
+        if !self.child_is_running() {
+            self.clear_inlets(proxies, data_directory).await;
+        }
+    }
+
+    async fn clear_inlets(&self, proxies: &crate::proxy::ProxyRuntime, data_directory: &Path) {
+        proxies.set_ready(HashSet::new());
+        self.stop_child().await;
+        remove_config(&sing_box_directory(data_directory).join("config.json")).await;
+        self.inner.lock().unwrap().config_path = None;
+    }
+
+    async fn enter_idle(&self, proxies: &crate::proxy::ProxyRuntime, data_directory: &Path) {
+        self.clear_inlets(proxies, data_directory).await;
+        self.set_status("idle", "");
     }
 
     /// Reversible pause for a database switch. Maintenance has already drained
@@ -986,6 +1021,229 @@ pub fn spawn_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn start_snapshot(
+        store: &Store,
+        keys: &crate::KeyStore,
+        supervisor: &TunnelSupervisor,
+        proxies: &crate::proxy::ProxyRuntime,
+    ) -> (crate::proxy::ProxyEntry, u32) {
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({"type": "direct"})),
+        };
+        let entry = store
+            .add_tunnel_entry(pool.id, None, &node, keys)
+            .await
+            .unwrap();
+        // Use a live child to distinguish keeping the same process from
+        // merely keeping a stale ready set.
+        #[cfg(windows)]
+        let child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = Command::new("sleep")
+            .arg("60")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let ready = HashSet::from([entry.id]);
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            inner.child = Some(child);
+            inner.ready = ready.clone();
+            inner.status.state = "running".into();
+            inner.status.entries = 1;
+        }
+        proxies.set_ready(ready);
+        (entry, pid)
+    }
+
+    async fn check_snapshot_change(change: &str, expected_error: Option<&str>) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let (_, pid) = start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        let ready = proxies.tunnel_ready();
+        assert_eq!(ready.len(), 1);
+
+        sqlx::raw_sql(change).execute(&store.pool).await.unwrap();
+        supervisor
+            .reconcile(&store, &keys, &proxies, directory.path())
+            .await;
+
+        let status = supervisor.status();
+        if let Some(context) = expected_error {
+            assert_eq!(status.state, "error");
+            assert!(status.error.starts_with(context));
+            assert_eq!(status.entries, 1);
+            assert_eq!(proxies.tunnel_ready(), ready);
+            let mut inner = supervisor.inner.lock().unwrap();
+            assert_eq!(inner.ready, ready);
+            let child = inner.child.as_mut().unwrap();
+            assert_eq!(child.id(), Some(pid));
+            assert!(child.try_wait().unwrap().is_none());
+        } else {
+            assert_eq!(status.state, "idle");
+            assert_eq!(status.entries, 0);
+            assert!(status.error.is_empty());
+            assert!(proxies.tunnel_ready().is_empty());
+            let inner = supervisor.inner.lock().unwrap();
+            assert!(inner.ready.is_empty());
+            assert!(inner.child.is_none() && inner.stopping.is_none());
+        }
+        supervisor.shutdown().await;
+    }
+
+    async fn check_exit_during_read_error(table: &str, context: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let (entry, pid) = start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        let ready = proxies.tunnel_ready();
+        let config = sing_box_directory(directory.path()).join("config.json");
+        write_config(&config, &json!({})).await.unwrap();
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            inner.running_fingerprint = "original".into();
+            inner.config_path = Some(config.clone());
+        }
+        let select = || async {
+            let direct = reqwest::Client::new();
+            let bound = proxies
+                .select(&store, &keys, Some(entry.pool_id), true, 10, direct.clone())
+                .await;
+            let default = proxies
+                .select_default(&store, &keys, true, 10, false, direct)
+                .await;
+            (bound.entry_id, default.entry_id)
+        };
+        assert_eq!(select().await, (Some(entry.id), Some(entry.id)));
+        sqlx::query(&format!("ALTER TABLE {table} RENAME TO unavailable"))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        reconcile().await;
+        let status = supervisor.status();
+        assert_eq!(status.state, "error");
+        assert!(status.error.contains(context));
+        assert_eq!(status.entries, 1);
+        assert_eq!(proxies.tunnel_ready(), ready);
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            assert_eq!(inner.ready, ready);
+            assert_eq!(inner.running_fingerprint, "original");
+            assert_eq!(inner.config_path.as_ref(), Some(&config));
+            assert!(config.exists());
+            let child = inner.child.as_mut().unwrap();
+            assert_eq!(child.id(), Some(pid));
+            assert!(child.try_wait().unwrap().is_none());
+            // Request termination, leaving the wait to reconcile.
+            child.start_kill().unwrap();
+        }
+        for _ in 0..100 {
+            reconcile().await;
+            if supervisor.inner.lock().unwrap().child.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query(&format!("ALTER TABLE unavailable RENAME TO {table}"))
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        // No successful reconcile between restoring the table and selecting.
+        assert_eq!(select().await, (None, None));
+        assert_eq!(supervisor.status().state, "error");
+        assert_eq!(supervisor.status().error, status.error);
+        assert!(proxies.tunnel_ready().is_empty());
+        let inner = supervisor.inner.lock().unwrap();
+        assert!(inner.child.is_none() && inner.stopping.is_none());
+        assert!(inner.ready.is_empty());
+        assert!(inner.running_fingerprint.is_empty());
+        assert!(inner.config_path.is_none() && !config.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_settings_error_reaps_exited_child() {
+        check_exit_during_read_error("workspace_settings", "read tunnel settings").await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_pool_error_reaps_exited_child() {
+        check_exit_during_read_error("proxy_pools", "read proxy pools").await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_entries_error_reaps_exited_child() {
+        check_exit_during_read_error("proxy_entries", "proxy_entries").await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_invalid_setting_preserves_child() {
+        check_snapshot_change(
+            "UPDATE workspace_settings SET value = '{' WHERE key = 'proxy_pool_enabled'",
+            Some("read tunnel settings"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_pool_read_failure_preserves_child() {
+        // Leave the entries query intact so only the pool list fails.
+        check_snapshot_change(
+            "ALTER TABLE proxy_pools RENAME TO unavailable_pools",
+            Some("read proxy pools"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_disabled_switch_stops_child() {
+        check_snapshot_change(
+            "UPDATE workspace_settings SET value = 'false' WHERE key = 'proxy_pool_enabled'",
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_disabled_switch_stops_child_even_when_pools_unavailable() {
+        check_snapshot_change(
+            "UPDATE workspace_settings SET value = 'false' WHERE key = 'proxy_pool_enabled';
+             ALTER TABLE proxy_pools RENAME TO unavailable_pools",
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_empty_pools_stop_child() {
+        check_snapshot_change("DELETE FROM proxy_pools", None).await;
+    }
 
     /// The core routing contract: every inlet must carry an explicit route rule
     /// binding it to its OWN outbound. Without rules sing-box sends all inlets
