@@ -24,6 +24,7 @@ import {
   heatRampMax,
 } from '../overview-heat'
 import type { HeatCell, HeatFlatGeometry, HeatViewportHint, TokenHeatDay } from '../overview-heat'
+import { displayPrefs, formatChinaCount } from '../display-format.ts'
 import './overview-heat.css'
 
 export type { TokenHeatDay } from '../overview-heat'
@@ -91,6 +92,8 @@ function full(value: number, locale: string): string {
 }
 
 function compactTokens(value: number, locale: string): string {
+  const prefs = displayPrefs()
+  if (prefs.chinaMode) return formatChinaCount(value, { ...prefs, locale })
   const key = `${locale}|compact`
   const cached = numberFormatters.get(key)
   if (cached) return cached.format(value)

@@ -851,13 +851,13 @@ async fn mcp_http_honours_the_key_ip_whitelist() {
         )
         .await
         .unwrap();
-    let (status, _) = gateway
-        .post(
-            &key.plaintext,
-            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-        )
-        .await;
-    assert_eq!(status, 403, "IP whitelist was not applied to MCP");
+    let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let (status, body) = gateway.post(&key.plaintext, call.clone()).await;
+    assert_eq!(status, 401, "IP whitelist was not applied to MCP");
+    // Refused exactly as an unknown key is: the answer does not say the key
+    // exists.
+    let (unknown_status, unknown_body) = gateway.post("sk-unknown", call).await;
+    assert_eq!((status, body), (unknown_status, unknown_body));
 }
 
 #[tokio::test]

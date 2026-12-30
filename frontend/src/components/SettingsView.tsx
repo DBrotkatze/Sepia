@@ -202,6 +202,10 @@ export default function SettingsView() {
       : []
   ).filter((key) => !(sharedThemeKeys.includes(key) && !settings.sharedThemeEnabled))
   const [localDraft, setDraft] = useState(settings)
+  const [rateInput, setRateInput] = useState(String(settings.exchangeRate))
+  useEffect(() => {
+    setRateInput(String(settings.exchangeRate))
+  }, [settings.exchangeRate])
   const baseline = useRef(settings)
   const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
   const endpointPreview = gatewayPreviewUrl(draft)
@@ -326,6 +330,13 @@ export default function SettingsView() {
     const keyLoginMaxFailed = Number(nextSettings.keyLoginMaxFailed)
     if (!Number.isInteger(keyLoginMaxFailed) || keyLoginMaxFailed < 1 || keyLoginMaxFailed > 100) {
       notify(t('keyLoginMaxFailedValidation'))
+      return
+    }
+    if (
+      !Number.isFinite(nextSettings.exchangeRate) || nextSettings.exchangeRate <= 0 ||
+      (nextSettings.chinaMode && (!Number.isFinite(Number(rateInput)) || Number(rateInput) <= 0))
+    ) {
+      notify(t('exchangeRateHint'))
       return
     }
     const monitorInterval = Number(nextSettings.providerMonitorInterval)
@@ -1236,6 +1247,35 @@ export default function SettingsView() {
                     ))}
                 </div>
                 </fieldset>
+              </section>
+
+              <section className="settings-card glass-panel">
+                <h3>{t('chinaMode')}</h3>
+                <SettingRow title={t('chinaMode')} description={t('chinaModeDescription')}>
+                  <Toggle
+                    label={t('chinaMode')}
+                    checked={draft.chinaMode}
+                    onChange={() => update('chinaMode', !draft.chinaMode)}
+                  />
+                </SettingRow>
+                {draft.chinaMode && (
+                  <SettingRow title={t('exchangeRate')} description={t('exchangeRateHint')}>
+                    <input
+                      className="field"
+                      type="number"
+                      min={0}
+                      step={0.01}
+                      value={rateInput}
+                      onChange={(event) => setRateInput(event.target.value)}
+                      onBlur={() => {
+                        const parsed = Number(rateInput)
+                        if (Number.isFinite(parsed) && parsed > 0) update('exchangeRate', parsed)
+                        else setRateInput(String(draft.exchangeRate))
+                      }}
+                      aria-label={t('exchangeRate')}
+                    />
+                  </SettingRow>
+                )}
               </section>
             </>
           )}

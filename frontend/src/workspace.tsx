@@ -205,6 +205,10 @@ export type Settings = {
   accent: string
   reducedMotion: boolean
   compact: boolean
+  /** China mode: show amounts in RMB (USD × exchangeRate) and counts in 万/亿. Browser-local. */
+  chinaMode: boolean
+  /** USD→RMB exchange rate used by China mode (positive; default 7.2). Browser-local. */
+  exchangeRate: number
   requireApproval: boolean
   pluginNetwork: boolean
   pluginSecrets: boolean

@@ -86,19 +86,22 @@ async fn authorize(
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
         Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "key store unavailable"),
     };
-    if !client.mcp_enabled {
-        return error(StatusCode::FORBIDDEN, "this API key has no MCP access");
-    }
+    // The address is judged before anything the key itself may lack, such as
+    // MCP access: answered like an unknown key, the response must not say
+    // the key exists.
     let ip = crate::client_ip::client_ip(request.headers(), peer.ip(), state.trusted_proxy);
     match state.store.client_policy(client.id).await {
         Ok(policy) if crate::Store::ip_allowed(&policy, ip) => {}
-        Ok(_) => return error(StatusCode::FORBIDDEN, "client IP is not allowed"),
+        Ok(_) => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
         Err(_) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "client policy unavailable",
             );
         }
+    }
+    if !client.mcp_enabled {
+        return error(StatusCode::FORBIDDEN, "this API key has no MCP access");
     }
     request
         .extensions_mut()

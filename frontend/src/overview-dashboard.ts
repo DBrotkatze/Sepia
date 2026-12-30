@@ -6,6 +6,7 @@
 import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
+import { displayPrefs, formatChinaCount, formatRmb, type DisplayPrefs } from './display-format.ts'
 import type { ApiAnalyticsTotals, ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
 import type { TranslationKey } from './i18n'
 
@@ -191,13 +192,15 @@ const EXACT_RATE = new Intl.NumberFormat('en', { maximumFractionDigits: 3 })
 const EXACT_COUNT = new Intl.NumberFormat('en')
 
 /** A token volume in the dashboard's compact style: `5.7M`, `652.9K`, `999`. */
-export function formatTokensCompact(value: number): string {
-  return Number.isFinite(value) ? COMPACT_TOKENS.format(value) : NO_READING
+export function formatTokensCompact(value: number, prefs: DisplayPrefs = displayPrefs()): string {
+  if (!Number.isFinite(value)) return NO_READING
+  return prefs.chinaMode ? formatChinaCount(value, prefs) : COMPACT_TOKENS.format(value)
 }
 
 /** A token rate: compact, two decimals (`3.96K`). */
-export function formatRateCompact(value: number | null): string {
-  return value === null || !Number.isFinite(value) ? NO_READING : COMPACT_RATE.format(value)
+export function formatRateCompact(value: number | null, prefs: DisplayPrefs = displayPrefs()): string {
+  if (value === null || !Number.isFinite(value)) return NO_READING
+  return prefs.chinaMode ? formatChinaCount(value, prefs) : COMPACT_RATE.format(value)
 }
 
 /** A request rate: exact digits, at most three decimals (`0.232`, `14.5`). */
@@ -212,15 +215,21 @@ export function formatPercent(value: number | null): string {
 }
 
 /** Dollars with two decimals for a per-request average; a positive figure never prints as `$0.00`. */
-export function formatPerRequest(micros: number): string {
+export function formatPerRequest(micros: number, prefs: DisplayPrefs = displayPrefs()): string {
   const dollars = micros / 1_000_000
+  if (prefs.chinaMode) {
+    const yuan = dollars * prefs.exchangeRate
+    if (!(yuan > 0)) return '0.00 元'
+    return yuan < 0.005 ? '<0.01 元' : formatRmb(dollars, prefs)
+  }
   if (!(dollars > 0)) return '$0.00'
   return dollars < 0.005 ? '<$0.01' : `$${dollars.toFixed(2)}`
 }
 
 /** The exact count behind a compact reading, for titles and accessible names. */
-export function formatFull(value: number): string {
-  return Number.isFinite(value) ? EXACT_COUNT.format(value) : NO_READING
+export function formatFull(value: number, prefs: DisplayPrefs = displayPrefs()): string {
+  if (!Number.isFinite(value)) return NO_READING
+  return prefs.chinaMode ? Math.round(value).toLocaleString(prefs.locale) : EXACT_COUNT.format(value)
 }
 
 export type CostCaption =
