@@ -566,8 +566,9 @@ impl Store {
             // loop outlasts sqlx's 5 s busy_timeout and every concurrent
             // `begin_request` fails with `database is locked` (production incident
             // 2026-12-06).
+            // Deleting an in-flight parent would cascade to its open realtime session and frames.
             let affected = sqlx::query(
-                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? LIMIT 100)",
+                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') LIMIT 100)",
             )
             .bind(&cutoff)
             .execute(&self.pool)
@@ -587,8 +588,8 @@ impl Store {
                 cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
             }
         }
-        // The usage rollup forgets the hours whose rows are gone and
-        // re-aggregates the hour the cutoff falls in.
+        // Refresh the rolled hours through the cutoff, including any
+        // older hours that still contain in-flight requests.
         if let Some(cutoff) = deleted_through {
             self.prune_usage_rollup(cutoff).await?;
         }

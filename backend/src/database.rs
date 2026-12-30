@@ -312,7 +312,11 @@ fn rewrite_mysql_sql(sql: &str) -> String {
         }
     }
     static DELETE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^DELETE FROM (requests|mcp_audit) WHERE id IN \(SELECT id FROM (?:requests|mcp_audit)( WHERE created_at < \?)? LIMIT 100\)$").unwrap()
+        Regex::new(concat!(
+            r"^DELETE FROM (requests|mcp_audit) WHERE id IN \(SELECT id FROM (?:requests|mcp_audit)",
+            r"( WHERE created_at < \?(?: AND status NOT IN \('pending', 'routing'\))?)? LIMIT 100\)$",
+        ))
+        .unwrap()
     });
     rewritten = DELETE_BATCH
         .replace(&rewritten, "DELETE FROM $1${2} LIMIT 100")
@@ -701,6 +705,23 @@ mod tests {
             "SELECT '?' literal, name FROM providers WHERE id = $1 AND name = $2 -- ?\n"
         );
     }
+
+    #[test]
+    fn mysql_retention_skips_in_flight_requests_in_batched_deletes() {
+        assert_eq!(
+            rewrite_mysql_sql(
+                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') LIMIT 100)"
+            ),
+            "DELETE FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') LIMIT 100"
+        );
+        assert_eq!(
+            rewrite_mysql_sql(
+                "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 100)"
+            ),
+            "DELETE FROM mcp_audit WHERE created_at < ? LIMIT 100"
+        );
+    }
+
     #[test]
     fn mysql_upserts_and_reserved_columns_are_translated() {
         assert_eq!(

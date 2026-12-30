@@ -190,6 +190,10 @@ async fn seed_retention_rows(store: &Store, pool: &SqlitePool, endpoint: &str) -
         .begin_request(key.id, ProviderProtocol::OpenAI, "m")
         .await
         .unwrap();
+    store
+        .finish_request(&old, "success", 1, 1, 1)
+        .await
+        .unwrap();
     let fresh = store
         .begin_request(key.id, ProviderProtocol::OpenAI, "m")
         .await
@@ -201,6 +205,120 @@ async fn seed_retention_rows(store: &Store, pool: &SqlitePool, endpoint: &str) -
         .await
         .unwrap();
     (old, fresh)
+}
+
+#[tokio::test]
+async fn retention_skips_in_flight_realtime_sessions_until_completion() {
+    use sepia_gateway::observability::{RealtimeCounters, RealtimeEvent};
+
+    let db = "retention-realtime.db";
+    let (store, _, directory) = seeded(db, ([127, 0, 0, 1], 8080).into()).await;
+    let pool = external_pool(directory.path(), db).await;
+    let (client_id, provider_id): (i64, i64) =
+        sqlx::query_as("SELECT client_keys.id, providers.id FROM client_keys CROSS JOIN providers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let request = store
+        .begin_request(client_id, ProviderProtocol::OpenAI, "upstream-model")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE requests SET created_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .bind(&request)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let session = "active";
+    store
+        .begin_realtime_session(
+            session,
+            &request,
+            "websocket",
+            "openai",
+            "upstream-model",
+            provider_id,
+        )
+        .await
+        .unwrap();
+    store.open_realtime_session(session).await.unwrap();
+    let frame = |sequence| RealtimeEvent {
+        session_id: session,
+        sequence,
+        direction: "client_to_upstream",
+        frame_type: "text",
+        event_type: None,
+        byte_count: 2,
+        payload_preview: None,
+    };
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM requests), (SELECT COUNT(*) FROM realtime_sessions), (SELECT COUNT(*) FROM realtime_events)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    store.record_realtime_event(frame(1)).await.unwrap();
+    assert_eq!(counts().await, (1, 1, 1));
+    let deleted = store.prune_requests(1).await.unwrap();
+    assert_eq!(counts().await, (1, 1, 1));
+    assert_eq!(deleted, 0);
+    store.record_realtime_event(frame(2)).await.unwrap();
+    store
+        .finish_request(&request, "routing", 0, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(store.prune_requests(1).await.unwrap(), 0);
+    assert_eq!(counts().await, (1, 1, 2));
+
+    store
+        .finish_realtime_session(
+            session,
+            "closed",
+            "normal",
+            RealtimeCounters {
+                client_to_upstream_frames: 2,
+                upstream_to_client_frames: 0,
+                client_to_upstream_bytes: 4,
+                upstream_to_client_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .finish_request(&request, "success", 0, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(store.prune_requests(1).await.unwrap(), 1);
+    assert_eq!(counts().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn retention_keeps_the_rolled_hour_of_an_in_flight_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = "retention-mixed.db";
+    let store = Store::connect(&directory.path().join(db)).await.unwrap();
+    let pool = external_pool(directory.path(), db).await;
+    seed_retention_rows(&store, &pool, "http://127.0.0.1:9").await;
+    // The completed and pending requests share an already aggregated hour.
+    sqlx::query("UPDATE requests SET created_at = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let totals = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT requests, in_flight, (SELECT COUNT(*) FROM usage_hourly_dirty) FROM usage_hourly WHERE dimension = 'total'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(totals().await, Some((2, 1, 1)));
+    assert_eq!(store.prune_requests(1).await.unwrap(), 1);
+    assert_eq!(totals().await, Some((1, 1, 1)));
 }
 
 #[tokio::test]
