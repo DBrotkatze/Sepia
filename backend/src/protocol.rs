@@ -87,7 +87,7 @@ pub fn encode_sse(protocol: Protocol, events: &[StreamEvent]) -> String {
 
 pub struct SseEncoder {
     protocol: Protocol,
-    openai_next_tool_index: usize,
+    openai: openai::Encoder,
     gemini: gemini::Encoder,
     anthropic: anthropic::Encoder,
 }
@@ -96,7 +96,7 @@ impl SseEncoder {
     pub fn new(protocol: Protocol) -> Self {
         Self {
             protocol,
-            openai_next_tool_index: 0,
+            openai: openai::Encoder::default(),
             gemini: gemini::Encoder::default(),
             anthropic: anthropic::Encoder::default(),
         }
@@ -105,7 +105,7 @@ impl SseEncoder {
     pub fn encode(&mut self, events: &[StreamEvent]) -> String {
         let protocol = self.protocol;
         let mapped = match protocol {
-            Protocol::OpenAI => openai::encode_sse(events, &mut self.openai_next_tool_index),
+            Protocol::OpenAI => self.openai.encode(events),
             Protocol::Anthropic => self.anthropic.encode(events),
             Protocol::Gemini => self.gemini.encode(events),
             Protocol::OpenAIResponses => {
