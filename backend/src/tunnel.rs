@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::process::{Child, Command};
 
 const RELEASE_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
@@ -89,6 +90,8 @@ pub struct TunnelSupervisor {
     /// Wakes the sweep's sleep when a paused handoff fails and probing should
     /// resume immediately instead of waiting for the next reconcile interval.
     wake: Arc<tokio::sync::Notify>,
+    release_api: Arc<str>,
+    release_timeout: Duration,
 }
 
 impl Default for TunnelSupervisor {
@@ -97,6 +100,8 @@ impl Default for TunnelSupervisor {
             inner: Arc::new(Mutex::new(SupervisorState::default())),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             wake: Arc::new(tokio::sync::Notify::new()),
+            release_api: RELEASE_API.into(),
+            release_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -559,7 +564,13 @@ impl TunnelSupervisor {
             inner.downloading = true;
         }
         self.set_status("downloading", "");
-        let result = download_binary(data_directory, &path).await;
+        let result = download_binary(
+            data_directory,
+            &path,
+            &self.release_api,
+            self.release_timeout,
+        )
+        .await;
         self.inner.lock().unwrap().downloading = false;
         result.map(|_| path)
     }
@@ -768,19 +779,31 @@ fn platform_asset(version: &str) -> Option<(String, bool)> {
 /// Download + SHA256-verify + extract the sing-box binary for this platform.
 /// Reuses the self-update download/verify facilities; the release JSON carries
 /// a per-asset `digest` ("sha256:<hex>"), so no sidecar file is needed.
-async fn download_binary(data_directory: &Path, destination: &Path) -> Result<(), String> {
+async fn download_binary(
+    data_directory: &Path,
+    destination: &Path,
+    release_api: &str,
+    release_timeout: Duration,
+) -> Result<(), String> {
     let client = crate::self_update::github_client_for_tunnel()?;
-    let response = client
-        .get(RELEASE_API)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("Sepia/", env!("CARGO_PKG_VERSION")))
-        .send()
+    // Bound headers and the entire body while reconcile holds a maintenance
+    // activity. Let resolve_binary exit normally so it clears downloading.
+    let metadata = async {
+        let response = client
+            .get(release_api)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", concat!("Sepia/", env!("CARGO_PKG_VERSION")))
+            .send()
+            .await
+            .map_err(|e| format!("sing-box release unreachable: {e}"))?;
+        if !response.status().is_success() {
+            return Err(format!("sing-box release HTTP {}", response.status()));
+        }
+        crate::self_update::capped_body_for_tunnel(response, MAX_API_BYTES).await
+    };
+    let bytes = tokio::time::timeout(release_timeout, metadata)
         .await
-        .map_err(|e| format!("sing-box release unreachable: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("sing-box release HTTP {}", response.status()));
-    }
-    let bytes = crate::self_update::capped_body_for_tunnel(response, MAX_API_BYTES).await?;
+        .map_err(|_| "sing-box release metadata timed out")??;
     let body: Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("sing-box release unreadable: {e}"))?;
     let version = body
@@ -986,6 +1009,91 @@ pub fn spawn_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_release_body_allows_drain_handoff_and_retry() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        store
+            .set_setting("proxy_pool_enabled", &json!(true))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("airport", 3, 60).await.unwrap();
+        let node = crate::proxy_feed::FeedNode {
+            scheme: "ss".into(),
+            host: "a.example".into(),
+            port: 8388,
+            username: String::new(),
+            password: String::new(),
+            tunnel: Some(json!({"type": "direct"})),
+        };
+        store
+            .add_tunnel_entry(pool.id, None, &node, &keys)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let supervisor = TunnelSupervisor {
+            release_api: format!("http://{}/latest", listener.local_addr().unwrap()).into(),
+            release_timeout: Duration::from_millis(200),
+            ..shared()
+        };
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let reconcile = || supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        let limit = Duration::from_secs(2);
+
+        let stall = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{")
+                .await
+                .unwrap();
+            assert_eq!(supervisor.status().state, "downloading");
+            // Keep the response open while maintenance waits for reconcile to exit.
+            store
+                .maintenance()
+                .enter(limit)
+                .await
+                .expect("metadata download blocked maintenance")
+        };
+        let ((), freeze) = timeout(limit * 2, async { tokio::join!(reconcile(), stall) })
+            .await
+            .unwrap();
+        assert_eq!(supervisor.status().state, "error");
+        assert_eq!(
+            supervisor.status().error,
+            "sing-box release metadata timed out"
+        );
+        assert!(!supervisor.inner.lock().unwrap().downloading);
+        drop(freeze);
+
+        timeout(limit, supervisor.pause_for_handoff())
+            .await
+            .unwrap();
+        supervisor.resume_after_handoff(None).await;
+        let retry = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        timeout(limit, async { tokio::join!(reconcile(), retry) })
+            .await
+            .unwrap();
+        assert!(supervisor.status().error.contains("HTTP 503"));
+    }
 
     /// The core routing contract: every inlet must carry an explicit route rule
     /// binding it to its OWN outbound. Without rules sing-box sends all inlets
