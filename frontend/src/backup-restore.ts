@@ -6,7 +6,7 @@ import type { TranslationKey } from './i18n'
 
 export type RestoreState = {
   id: string
-  phase: 'draining' | 'importing' | 'starting' | 'complete' | 'failed' | string
+  phase: 'decrypting' | 'checking' | 'draining' | 'importing' | 'starting' | 'complete' | 'failed' | string
   message: string
   backup_id: string
   started_at: number
@@ -109,6 +109,8 @@ export function parseRestoreState(raw: unknown): RestoreState | null {
 }
 
 export const restorePhaseKeys: Record<string, TranslationKey> = {
+  decrypting: 'backupRestoreDecrypting',
+  checking: 'backupRestoreChecking',
   draining: 'backupRestoreDraining',
   importing: 'backupRestoreImporting',
   starting: 'backupRestoreStarting',
@@ -120,9 +122,10 @@ export function restorePhaseKey(phase: string): TranslationKey {
   return restorePhaseKeys[phase] ?? 'backupRestoreWaiting'
 }
 
-// How long to wait before reading the restore record again.
+// How long to wait before reading the restore record again: the phases the
+// gateway works through change within a second, the ones it ends in do not.
 export function restorePollDelay(phase: string): number {
-  return phase === 'draining' || phase === 'importing' ? 1000 : 1500
+  return phase === 'starting' || phase === 'complete' || phase === 'failed' ? 1500 : 1000
 }
 
 /** Slices `file` into gateway-sized chunks and uploads them in order. */

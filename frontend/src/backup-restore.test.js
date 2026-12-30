@@ -83,12 +83,15 @@ test('restore state parsing accepts the gateway record and rejects anything else
 })
 
 test('every restore phase has a label and a poll delay', () => {
+  assert.equal(restorePhaseKey('decrypting'), 'backupRestoreDecrypting')
+  assert.equal(restorePhaseKey('checking'), 'backupRestoreChecking')
   assert.equal(restorePhaseKey('draining'), 'backupRestoreDraining')
   assert.equal(restorePhaseKey('importing'), 'backupRestoreImporting')
   assert.equal(restorePhaseKey('starting'), 'backupRestoreStarting')
   assert.equal(restorePhaseKey('complete'), 'backupRestoreComplete')
   assert.equal(restorePhaseKey('failed'), 'backupRestoreFailedPhase')
   assert.equal(restorePhaseKey('unknown-phase'), 'backupRestoreWaiting')
+  assert.equal(restorePollDelay('decrypting'), 1000)
   assert.equal(restorePollDelay('importing'), 1000)
   assert.equal(restorePollDelay('starting'), 1500)
 })

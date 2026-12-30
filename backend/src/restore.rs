@@ -559,7 +559,8 @@ fn restore_path(directory: &Path) -> PathBuf {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RestoreState {
     pub id: String,
-    /// `draining`, `importing`, `starting`, `complete` or `failed`.
+    /// `decrypting`, `checking`, `draining`, `importing`, `starting`,
+    /// `complete` or `failed`.
     pub phase: String,
     pub message: String,
     pub backup_id: String,
@@ -587,13 +588,14 @@ fn write_restore_state(directory: &Path, state: &RestoreState) -> Result<(), Str
     )
 }
 
-/// Writes the `draining` record a restore starts from and returns it.
+/// Writes the `decrypting` record a restore starts from and returns it: the
+/// console follows the restore through it from the decrypt on.
 pub fn begin_restore(directory: &Path, backup_id: &str) -> Result<RestoreState, String> {
     let now = chrono::Utc::now().timestamp();
     let state = RestoreState {
         id: hex::encode(rand::random::<[u8; 16]>()),
-        phase: "draining".into(),
-        message: "waiting for in-flight requests to finish".into(),
+        phase: "decrypting".into(),
+        message: "decrypting the backup archive".into(),
         backup_id: backup_id.into(),
         started_at: now,
         updated_at: now,
@@ -625,6 +627,72 @@ pub fn finish_restore(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes the decrypted snapshot of a restore when its owner returns,
+/// whichever way.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Restores the archive at `archive` and returns the record it leaves: the
+/// archive is decrypted, checked that this gateway can adopt it, then run
+/// against a frozen gateway ([`run_restore`]). The caller has written the
+/// record and holds the operation, which ends up with the restore or is
+/// dropped with its failure. Every failure, the decrypt's and the checks'
+/// included, ends in the record as `failed`, so the console following the
+/// record sees the reason; no decrypted snapshot is left behind either way.
+pub async fn restore_archive<R: TransitionRuntime>(
+    state: AppState,
+    runtime: R,
+    mut record: RestoreState,
+    archive: PathBuf,
+    snapshot_path: PathBuf,
+    recovery_password: &str,
+    operation: R::Operation,
+) -> RestoreState {
+    let directory = state.data_directory.clone();
+    let _snapshot_cleanup = RemoveOnDrop(snapshot_path.clone());
+    let metadata =
+        match crate::backup::decrypt_on_worker(&archive, &snapshot_path, recovery_password, None)
+            .await
+        {
+            Ok(metadata) => metadata,
+            Err(message) => {
+                set_phase(&directory, &mut record, "failed", &message);
+                return record;
+            }
+        };
+    set_phase(
+        &directory,
+        &mut record,
+        "checking",
+        "checking that this gateway can restore the backup",
+    );
+    if let Some(message) = restore_blockers(&state, &snapshot_path, metadata.master_key()).await {
+        set_phase(&directory, &mut record, "failed", &message);
+        return record;
+    }
+    set_phase(
+        &directory,
+        &mut record,
+        "draining",
+        "waiting for in-flight requests to finish",
+    );
+    run_restore(
+        state,
+        runtime,
+        record,
+        snapshot_path,
+        metadata.master_key(),
+        metadata.settings,
+        operation,
+    )
+    .await
+}
+
 /// Runs a restore against a frozen gateway.
 ///
 /// The caller has already validated the archive and written the `draining`
@@ -641,12 +709,6 @@ pub async fn run_restore<R: TransitionRuntime>(
     _operation: R::Operation,
 ) -> RestoreState {
     let directory = state.data_directory.clone();
-    struct RemoveOnDrop(PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
     let _snapshot_cleanup = RemoveOnDrop(snapshot_path.clone());
     let freeze = match runtime
         .enter(&state, std::time::Duration::from_secs(60))

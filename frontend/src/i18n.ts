@@ -2115,6 +2115,8 @@ export const translations = {
   backupImportDecrypting: ['Decrypting and verifying the backup… {percent}%', '正在解密并校验… {percent}%', 'バックアップを復号して検証しています… {percent}%'],
   backupImportDecryptingUnknown: ['Decrypting and verifying the backup…', '正在解密并校验…', 'バックアップを復号して検証しています…'],
   backupImportRestoring: ['Preparing the restore…', '正在准备恢复…', '復元を準備しています…'],
+  backupRestoreDecrypting: ['Decrypting the backup…', '正在解密备份…', 'バックアップを復号しています…'],
+  backupRestoreChecking: ['Checking that the backup can be restored here…', '正在检查备份能否在此恢复…', 'バックアップをこのゲートウェイで復元できるか確認しています…'],
   backupRestoreDraining: ['Waiting for in-flight requests to finish…', '正在等待进行中的请求结束…', '実行中のリクエストの完了を待っています…'],
   backupRestoreImporting: ['Copying the backup into the database ({done}/{total} tables)…', '正在把备份写入数据库（{done}/{total} 张表）…', 'バックアップをデータベースに書き込んでいます（{done}/{total} テーブル）…'],
   backupRestoreStarting: ['The backup is restored. The gateway is restarting…', '备份已恢复，网关正在重启…', 'バックアップを復元しました。ゲートウェイを再起動しています…'],

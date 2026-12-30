@@ -9,6 +9,7 @@ import {
   importStatusPath,
   parseImportJob,
   parseRestoreState,
+  restorePhaseKey,
   restorePollDelay,
   restoreStartPath,
   restoreStatusPath,
@@ -86,7 +87,7 @@ export function BackupRestoreDialog({
 
   const follow = async (id: string) => {
     const deadline = Date.now() + RESTORE_TIMEOUT_MS
-    let phase = 'draining'
+    let phase = 'decrypting'
     while (!cancelled.current && Date.now() < deadline) {
       // The project targets ES2020's library, which has no `withResolvers`.
       await new Promise<void>((resume) => setTimeout(resume, restorePollDelay(phase)))
@@ -116,7 +117,7 @@ export function BackupRestoreDialog({
         setStatusMessage(
           phase === 'importing' && state.tables_total > 0
             ? t('backupRestoreImporting', { done: state.tables_done, total: state.tables_total })
-            : t('backupRestoreDraining'),
+            : t(restorePhaseKey(phase)),
         )
       }
     }
@@ -301,7 +302,7 @@ export function BackupRestoreDialog({
           )}
           {step === 'restoring' && (
             <>
-              <p>{statusMessage || t('backupRestoreDraining')}</p>
+              <p>{statusMessage || t('backupRestoreDecrypting')}</p>
               {importProgress !== undefined && <progress max={100} value={importProgress ?? undefined} />}
             </>
           )}
