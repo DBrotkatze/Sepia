@@ -494,6 +494,76 @@ async fn anthropic_fake_stream_preserves_parallel_tool_calls_in_chat_sse() {
 }
 
 #[tokio::test]
+async fn responses_tool_arguments_stream_to_chat_once_per_call() {
+    let item = |id: &str, arguments: &str| json!({"type":"function_call","call_id":id,"name":"f","arguments":arguments});
+    let first = r#"{"x":1}"#;
+    let second = r#"{"x":2}"#;
+    let frames = [
+        json!({"type":"response.output_item.added","output_index":2,"item":item("a","")}),
+        json!({"type":"response.output_item.added","output_index":3,"item":item("b","")}),
+        json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"x\":"}),
+        json!({"type":"response.function_call_arguments.done","output_index":3,"arguments":second}),
+        json!({"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"x\":"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":3,"delta":"2}"}),
+        json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":first}),
+        json!({"type":"response.output_item.done","output_index":2,"item":item("a",first)}),
+        json!({"type":"response.output_item.done","output_index":3,"item":item("b",second)}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[item("a",first),item("b",second)]}}),
+    ];
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(move || async move {
+            let stream: String = frames
+                .iter()
+                .map(|frame| format!("data: {frame}\n\n"))
+                .collect();
+            ([("content-type", "text/event-stream")], stream)
+        }),
+    ))
+    .await;
+    let (store, key, _directory) = store_with_route(
+        "responses-tools.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let body = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hi"}]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let chunks: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let mut arguments = [String::new(), String::new()];
+    for call in chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+    {
+        let index = call["index"].as_u64().unwrap() as usize;
+        arguments[index].push_str(call["function"]["arguments"].as_str().unwrap());
+    }
+    assert_eq!(arguments, [first, second]);
+    assert!(
+        chunks
+            .iter()
+            .any(|chunk| chunk["choices"][0]["finish_reason"] == "tool_calls")
+    );
+}
+
+#[tokio::test]
 async fn chat_request_retries_to_responses_on_responses_only_upstream() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) =

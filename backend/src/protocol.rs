@@ -22,9 +22,8 @@ pub struct AnthropicState {
 
 #[derive(Default)]
 pub struct ResponsesState {
-    calls: std::collections::BTreeMap<usize, usize>,
+    calls: std::collections::BTreeMap<usize, openai_responses::FunctionCallState>,
     next_call: usize,
-    pending_arguments: std::collections::BTreeMap<usize, String>,
     text_delta_seen: std::collections::BTreeSet<usize>,
     reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
