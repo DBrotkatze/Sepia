@@ -104,6 +104,7 @@ test('create seeds both catalogs on open after shrink or growth and retains in-p
     }
     catalog(['later'])
     await submit(render())
+    assert.equal(editor(), undefined)
     assert.equal(requests[0].body.name, '◇')
     assert.deepEqual(requests[0].body.models, {
       clear: [], selectAll: ['a', 'p-a'], default: ['a', 'b', 'p-a', 'p-b'],
@@ -112,7 +113,7 @@ test('create seeds both catalogs on open after shrink or growth and retains in-p
 })
 
 test('refreshing an edit preserves the draft and grants outside both catalogs', async () => {
-  const { workspace, requests, edit, form } = fixture()
+  const { workspace, requests, editor, edit, form } = fixture()
   edit('A')
   const render = form()
   nameField(render()).onChange('◇')
@@ -120,6 +121,66 @@ test('refreshing an edit preserves the draft and grants outside both catalogs', 
   workspace.clientKeys = workspace.clientKeys.map((key) => ({ ...key, name: 'updated' }))
   for (const button of bulk(render(), 'clear')) button.props.onClick()
   await submit(render())
+  assert.equal(editor(), undefined)
   assert.equal(requests[0].body.name, '◇')
   assert.deepEqual(requests[0].body.models, ['hidden'])
 })
+
+for (const phase of ['save', 'refresh', 'failed save']) {
+  test(`a delayed ${phase} only affects the submitting instance`, async () => {
+    for (const scenario of ['switch', 'same', 'create', 'replica', 'demotion', 'removal', 'create replica', 'create demotion']) {
+      const { workspace, requests, editor, create, edit, form } = fixture()
+      const gate = Promise.withResolvers()
+      const refreshing = Promise.withResolvers()
+      let refreshes = 0
+      workspace.run = (operation, domains) => {
+        assert.deepEqual(domains, ['keys'])
+        return completeWorkspaceMutation(async () => {
+          await operation()
+          if (phase !== 'refresh') await gate.promise
+        }, async () => {
+          refreshes++
+          refreshing.resolve()
+          if (phase === 'refresh') await gate.promise
+        }, assert.fail)
+      }
+
+      const creating = scenario.startsWith('create')
+      if (creating) create()
+      else edit('A')
+      const previous = editor().key
+      const oldForm = form()
+      nameField(oldForm()).onChange('◇')
+      const saving = submit(oldForm())
+      if (phase === 'refresh') await refreshing.promise
+      assert.equal(first(oldForm(), 'DialogActions').props.disabled, true)
+
+      const keys = workspace.clientKeys
+      if (scenario.endsWith('replica')) workspace.session = { ...primary, site_role: 'replica' }
+      else if (scenario.endsWith('demotion')) workspace.session = { ...primary, can_edit: false }
+      else if (scenario === 'removal') workspace.clientKeys = keys.slice(1)
+      else first(oldForm(), 'DialogActions').props.onClose()
+      assert.equal(editor(), undefined, scenario)
+      workspace.session = primary
+      workspace.clientKeys = keys
+      assert.equal(editor(), undefined, scenario)
+
+      if (creating) create()
+      else edit(scenario === 'same' ? 'A' : 'B')
+      const current = editor().key
+      assert.notEqual(current, previous, scenario)
+      const newForm = form()
+      assert.equal(first(newForm(), 'DialogActions').props.disabled, false)
+      nameField(newForm()).onChange('△')
+      if (phase === 'failed save') gate.reject(new Error('◇'))
+      else gate.resolve()
+      await saving
+
+      assert.equal(editor()?.key, current, scenario)
+      assert.equal(nameField(newForm()).value, '△')
+      assert.equal(findAll(newForm(), 'p').some(({ props }) => props.role === 'alert'), false)
+      assert.deepEqual(requests.map(({ url }) => url), [creating ? '/api/v1/keys' : '/api/v1/keys/0'])
+      assert.equal(refreshes, phase === 'failed save' ? 0 : 1)
+    }
+  })
+}

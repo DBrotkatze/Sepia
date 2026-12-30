@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api, cachedApi, keyCreateInput, keyEditDraft, keyInput } from '../api'
@@ -30,19 +30,24 @@ export function KeysView() {
   const locale = useLocale()
   const { canCopy, canManage, managedKey, copyTarget } = keyActions(session, clientKeys)
   const [copyingKeyId, setCopyingKeyId] = useState<number | null>(null)
-  const [newKeyOpen, setNewKeyOpen] = useState(false)
-  const [editingKeyId, setEditingKeyId] = useState<number | null>(null)
+  const nextInstance = useRef(0)
+  const [editor, setEditor] = useState<{ id: number | null; instance: number } | null>(null)
+  const openEditor = (id: number | null) => setEditor({ id, instance: ++nextInstance.current })
+  // A save can outlive its form, including a reopen of the same key.
+  const closeEditor = useCallback(() => {
+    setEditor((current) => current?.instance === editor?.instance ? null : current)
+  }, [editor])
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
-  const editingKey = managedKey(editingKeyId)
+  const editingKey = managedKey(editor?.id ?? null)
+  const editorOpen = canManage && editor !== null && (editor.id === null || !!editingKey)
   const deletingKey = managedKey(deletingKeyId)
   const copyingKey = copyTarget(copyingKeyId)
 
   useEffect(() => {
-    if (!canManage) setNewKeyOpen(false)
-    if (!editingKey) setEditingKeyId(null)
+    if (!editorOpen) closeEditor()
     if (!deletingKey) setDeletingKeyId(null)
     if (!copyingKey) setCopyingKeyId(null)
-  }, [canManage, editingKey, deletingKey, copyingKey])
+  }, [editorOpen, closeEditor, deletingKey, copyingKey])
 
   const [usage, setUsage] = useState<Record<number, KeyUsage>>({})
   const [usageFailed, setUsageFailed] = useState(false)
@@ -118,7 +123,7 @@ export function KeysView() {
   }, [usageRefresh])
 
   const createKey = async (policy: KeyPolicy) => {
-    if (!canManage || !newKeyOpen) return
+    if (!canManage || editor?.id !== null) return
     const body = keyCreateInput(policy, providers)
     await run(() =>
       api<{ id: number }>('/api/v1/keys', {
@@ -126,7 +131,7 @@ export function KeysView() {
         body: JSON.stringify(body),
       }), ['keys'],
     )
-    setNewKeyOpen(false)
+    closeEditor()
     notify(t('keyGenerated'))
   }
 
@@ -140,7 +145,7 @@ export function KeysView() {
         body: JSON.stringify(body),
       }), ['keys'],
     )
-    setEditingKeyId(null)
+    closeEditor()
     notify(t('keyUpdated'))
   }
 
@@ -179,7 +184,7 @@ export function KeysView() {
         description={t('keysSubtitle')}
         action={
           canManage ? (
-            <button type="button" className="button primary" onClick={() => setNewKeyOpen(true)}>
+            <button type="button" className="button primary" onClick={() => openEditor(null)}>
               <Plus size={15} />
               {t('createKey')}
             </button>
@@ -276,7 +281,7 @@ export function KeysView() {
                           <button
                             type="button"
                             className="icon-button"
-                            onClick={() => setEditingKeyId(key.id)}
+                            onClick={() => openEditor(key.id)}
                             aria-label={t('editNamed', { name: key.name })}
                             title={t('editNamed', { name: key.name })}
                           >
@@ -314,15 +319,11 @@ export function KeysView() {
         </div>
       </section>
 
-      {canManage && newKeyOpen && (
-        <KeyPolicyDialog key="create" onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
-      )}
-
-      {editingKey && (
+      {editorOpen && (
         <KeyPolicyDialog
-          key={editingKey.id}
-          onClose={() => setEditingKeyId(null)}
-          onCreate={updateKey}
+          key={editor.instance}
+          onClose={closeEditor}
+          onCreate={editingKey ? updateKey : createKey}
           initial={editingDraft}
         />
       )}
