@@ -668,9 +668,13 @@ pub fn schedule_restart(
         let freeze = match maintenance.enter(std::time::Duration::from_secs(60)).await {
             Ok(freeze) => freeze,
             Err(message) => {
-                let report = format!("self-update restart cancelled: {message}");
+                // A busy gateway keeps the downloaded and verified update: the
+                // operator retries the restart once traffic subsides instead
+                // of downloading everything again.
+                let report = format!(
+                    "self-update restart cancelled: {message}; the staged update was kept, apply it again later"
+                );
                 report_handoff_failure(&mut std::io::stderr(), &report);
-                discard_staged_update(&data_directory);
                 updates.fail(report.clone());
                 tunnels.resume_after_handoff(Some(report)).await;
                 return;
