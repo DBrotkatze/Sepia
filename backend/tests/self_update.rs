@@ -1084,8 +1084,10 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
             "version": "5",
         })),
     };
+    // A manually added node: no subscription, so the candidate filter does
+    // not require an enabled subscription row for it.
     store
-        .add_tunnel_entry(pool.id, Some(0), &node, &keys)
+        .add_tunnel_entry(pool.id, None, &node, &keys)
         .await
         .unwrap();
     let proxies = sepia_gateway::proxy::ProxyRuntime::shared();

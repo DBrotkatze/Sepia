@@ -2,6 +2,7 @@
 //! read from the rollup, a closed hour that still held an in-flight request is
 //! re-aggregated once that request finishes, and retention or a cleared
 //! history is reflected by the next read.
+use chrono::DurationRound;
 use sepia_gateway::{
     KeyStore, NewProvider, ProviderProtocol, Store, UpsertClientKey,
     server::{AppState, app},
@@ -290,6 +291,121 @@ async fn custom_analytics_keeps_partial_hours_inside_each_window() {
             .sum();
         assert_eq!((current, previous, series), expected, "{window}");
     }
+}
+
+#[tokio::test]
+async fn dirty_hour_exposes_settled_cost_while_another_request_is_in_flight() {
+    use chrono::{Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("in-flight.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store.create_client_key(key_input("client")).await.unwrap();
+    let hour = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(2);
+    for id in ["finished", "pending"] {
+        store
+            .begin_request_with_id(id, key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE requests SET created_at = ?")
+        .bind((hour + Duration::minutes(5)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    store
+        .finish_request_with_cost("finished", "success", 1, 1, Some(37), 10)
+        .await
+        .unwrap();
+
+    let from = hour.to_rfc3339();
+    let to = (hour + Duration::hours(1)).to_rfc3339();
+    let totals = store
+        .analytics_for("custom", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(totals["successful"], 1);
+    assert_eq!(totals["in_flight"], 1);
+    assert_eq!(totals["cost_micros"], 37);
+    let usage = store
+        .usage_for("custom", "key", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(usage["groups"][0]["client_key_id"], key.id);
+    assert_eq!(usage["groups"][0]["cost_micros"], 37);
+}
+
+async fn check_dirty_hours_beyond_limit(settle_all: bool) {
+    use chrono::{Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("many-dirty.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store.create_client_key(key_input("client")).await.unwrap();
+    let end = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(1);
+    let first = end - Duration::hours(65);
+    for i in 0..65 {
+        let at = first + Duration::hours(i) + Duration::minutes(5);
+        backdated(&pool, &i.to_string(), key.id, "pending", at).await;
+    }
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let dirty = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_hourly_dirty")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(dirty().await, 65);
+    store
+        .finish_request_with_cost("64", "success", 1, 1, Some(37), 10)
+        .await
+        .unwrap();
+
+    if settle_all {
+        sqlx::query(
+            "UPDATE requests SET status = 'success', cost_micros = 1 WHERE status = 'pending'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let to = end.to_rfc3339();
+    let wide = store
+        .usage_for(
+            "custom",
+            "model",
+            Some(&first.to_rfc3339()),
+            Some(&to),
+            None,
+        )
+        .await
+        .unwrap();
+    let earlier = if settle_all { 64 } else { 0 };
+    assert_eq!(wide["totals"]["requests"], earlier + 1);
+    assert_eq!(wide["totals"]["cost_micros"], earlier + 37);
+    assert_eq!(dirty().await, 65 - earlier);
+    // Only the requested hour should compete for the repair budget.
+    let from = (end - Duration::hours(1)).to_rfc3339();
+    let last = store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(last["totals"]["requests"], 1);
+    assert_eq!(last["totals"]["cost_micros"], 37);
+    assert_eq!(dirty().await, 64 - earlier);
+}
+
+#[tokio::test]
+async fn dirty_hour_after_sixty_four_in_flight_hours_is_visible_and_repaired_in_its_own_window() {
+    check_dirty_hours_beyond_limit(false).await;
+}
+
+#[tokio::test]
+async fn dirty_hour_beyond_the_repair_limit_counts_even_if_all_requests_settled() {
+    check_dirty_hours_beyond_limit(true).await;
 }
 
 #[tokio::test]
@@ -701,6 +817,211 @@ async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
             expected.2.len() as i64
         );
     }
+}
+
+async fn retention_fixture(
+    path: &std::path::Path,
+    seeded: i64,
+    previous_hour: bool,
+    days: u64,
+) -> (Store, sqlx::SqlitePool, chrono::DateTime<chrono::Utc>) {
+    let store = Store::connect(path).await.unwrap();
+    let pool = sqlite_pool(path).await;
+    let key = store
+        .create_client_key(key_input("retention"))
+        .await
+        .unwrap();
+    store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    let hour = (chrono::Utc::now() - chrono::Duration::days(2))
+        .duration_trunc(chrono::Duration::hours(1))
+        .unwrap();
+    for id in 0..seeded {
+        backdated(
+            &pool,
+            &id.to_string(),
+            key.id,
+            "success",
+            if previous_hour && id == seeded - 1 {
+                hour - chrono::Duration::minutes(2)
+            } else {
+                hour + chrono::Duration::minutes(2)
+            },
+        )
+        .await;
+    }
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled: i64 = sqlx::query_scalar(
+        "SELECT SUM(requests) FROM usage_hourly WHERE dimension = 'model' AND group_value = 'm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rolled, seeded);
+
+    // Make the new setting visible with the first batch's commit, without
+    // racing the sweep's short pause between batches.
+    sqlx::query(&format!(
+        "CREATE TRIGGER relax_retention AFTER DELETE ON requests BEGIN
+            UPDATE workspace_settings SET value = '{days}' WHERE key = 'body_retention_days' AND value = '1';
+         END"
+    )).execute(&pool).await.unwrap();
+    (store, pool, hour)
+}
+
+async fn assert_rolled_requests(
+    store: &Store,
+    pool: &sqlx::SqlitePool,
+    hour: chrono::DateTime<chrono::Utc>,
+    hours: i64,
+    expected: i64,
+) {
+    let from = hour.to_rfc3339();
+    let to = (hour + chrono::Duration::hours(hours)).to_rfc3339();
+    let raw: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM requests WHERE created_at >= ? AND created_at < ?",
+    )
+    .bind(&from)
+    .bind(&to)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(raw, expected);
+    let usage = store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(usage["totals"]["requests"], raw);
+    if raw > 0 {
+        assert_eq!(usage["groups"][0]["requests"], raw);
+    } else {
+        assert!(usage["groups"].as_array().unwrap().is_empty());
+    }
+}
+
+async fn check_relaxed_retention(seeded: i64, days: u64) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.db");
+    let (store, pool, hour) = retention_fixture(&path, seeded, false, days).await;
+    let events = sepia_gateway::events::Events::new();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 100);
+    assert_rolled_requests(&store, &pool, hour, 1, seeded - 100).await;
+}
+
+#[tokio::test]
+async fn unchanged_retention_removes_all_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.db");
+    let (store, pool, hour) = retention_fixture(&path, 251, false, 1).await;
+    let events = sepia_gateway::events::Events::new();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 251);
+    assert_rolled_requests(&store, &pool, hour, 1, 0).await;
+}
+
+#[tokio::test]
+async fn failed_dirty_marker_rolls_back_the_request_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.db");
+    let (store, pool, hour) = retention_fixture(&path, 101, false, 0).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_marker BEFORE INSERT ON usage_hourly_dirty BEGIN
+            SELECT RAISE(ABORT, 'marker failed');
+         END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = store.prune_requests(1).await.unwrap_err();
+    assert!(error.contains("marker failed"));
+    assert_rolled_requests(&store, &pool, hour, 1, 101).await;
+}
+
+// Poll the sweep only until the trigger's change is visible on another
+// connection. The caller can then drop or resume it without racing a timer.
+async fn first_batch_committed(pool: &sqlx::SqlitePool) {
+    loop {
+        let days: String = sqlx::query_scalar(
+            "SELECT value FROM workspace_settings WHERE key = 'body_retention_days'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if days == "0" {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_prune_recovers_on_first_read_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.db");
+    let (store, pool, hour) = retention_fixture(&path, 101, false, 0).await;
+    let events = sepia_gateway::events::Events::new();
+    tokio::select! {
+        result = store.enforce_retention(&events) => panic!("sweep ended early: {result:?}"),
+        () = first_batch_committed(&pool) => {}
+    }
+    drop(store);
+    pool.close().await;
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
+}
+
+#[tokio::test]
+async fn late_history_does_not_hide_the_partially_deleted_hour() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("retention.db");
+    let (store, pool, hour) = retention_fixture(&path, 101, true, 0).await;
+    let events = sepia_gateway::events::Events::new();
+    let sweep = store.enforce_retention(&events);
+    tokio::pin!(sweep);
+    tokio::select! {
+        result = &mut sweep => panic!("sweep ended early: {result:?}"),
+        () = first_batch_committed(&pool) => {}
+    }
+    let previous = hour - chrono::Duration::hours(1);
+    let dirty: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly_dirty")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(dirty, 2);
+    // A late replica write and its dirty marker commit together before pruning.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO requests (id, client_key_id, protocol, model, status, created_at)
+         SELECT 'late', client_key_id, protocol, model, status, ? FROM requests",
+    )
+    .bind(previous.to_rfc3339())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT OR IGNORE INTO usage_hourly_dirty (hour) VALUES (?)")
+        .bind(previous.format("%Y-%m-%dT%H:00:00Z").to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap(), 100);
+    assert_rolled_requests(&store, &pool, hour, 1, 1).await;
+    assert_rolled_requests(&store, &pool, previous, 1, 1).await;
+    assert_rolled_requests(&store, &pool, previous, 2, 2).await;
+}
+
+#[tokio::test]
+async fn relaxed_retention_preserves_a_partial_hour_after_extending_to_thirty_days() {
+    check_relaxed_retention(101, 30).await;
+}
+
+#[tokio::test]
+async fn relaxed_retention_preserves_a_partial_hour_after_switching_to_forever() {
+    check_relaxed_retention(350, 0).await;
 }
 
 #[tokio::test]

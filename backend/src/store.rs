@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, any::AnyPoolOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -353,7 +353,8 @@ async fn staged_delete(
             .map_err(|e| e.to_string())?;
     Ok(staged.map(|staged| staged.is_some()))
 }
-/// Clears `column` on the rows of `table` whose `id` is in `ids`. The ids
+/// Detaches a batch and records its hours in the same transaction, so a
+/// missed refresh can be retried even after the owner is gone. The ids
 /// carry the column's own type (`requests.id` is text, `attempts.id` an
 /// integer): PostgreSQL refuses to compare an integer column with a text
 /// bind, so the attempts must not go in as strings.
@@ -362,24 +363,41 @@ async fn detach_rows<T>(
     table: &'static str,
     column: &'static str,
     owner: i64,
-    ids: &[T],
-) -> Result<(), String>
+    batch: &[sqlx::any::AnyRow],
+    kind: crate::database::DatabaseKind,
+) -> Result<BTreeSet<DateTime<Utc>>, String>
 where
-    T: for<'q> sqlx::Encode<'q, sqlx::Any> + sqlx::Type<sqlx::Any>,
+    T: for<'q> sqlx::Encode<'q, sqlx::Any>
+        + for<'r> sqlx::Decode<'r, sqlx::Any>
+        + sqlx::Type<sqlx::Any>,
 {
+    if batch.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ids: Vec<T> = batch.iter().map(|row| row.get("id")).collect();
     let placeholders = vec!["?"; ids.len()].join(", ");
     let sql =
         format!("UPDATE {table} SET {column} = NULL WHERE {column} = ? AND id IN ({placeholders})");
     let mut query = sqlx::query(&sql);
     query = query.bind(owner);
-    for id in ids {
+    for id in &ids {
         query = query.bind(id);
     }
     query
         .execute(&mut *transaction)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let hours: BTreeSet<_> = batch
+        .iter()
+        .filter_map(|row| crate::rollup::hour_of(&row.get::<String, _>("created_at")))
+        .collect();
+    crate::rollup::remember_dirty_hours(
+        transaction,
+        kind,
+        hours.iter().copied().map(crate::rollup::hour_key),
+    )
+    .await?;
+    Ok(hours)
 }
 #[derive(Clone)]
 pub struct Store {
@@ -2256,7 +2274,7 @@ impl Store {
     pub async fn detach_provider(&self, provider_id: i64) -> Result<(), String> {
         // The hours whose rollup rows name this channel: they are
         // re-aggregated once every attempt is detached.
-        let mut hours = std::collections::BTreeSet::new();
+        let mut hours = BTreeSet::new();
         loop {
             let mut tx = self
                 .pool
@@ -2272,17 +2290,19 @@ impl Store {
             .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-            let ids: Vec<i64> = batch.iter().map(|row| row.get("id")).collect();
             hours.extend(
-                batch
-                    .iter()
-                    .filter_map(|row| crate::rollup::hour_of(&row.get::<String, _>("created_at"))),
+                detach_rows::<i64>(
+                    &mut tx,
+                    "attempts",
+                    "provider_id",
+                    provider_id,
+                    &batch,
+                    self.pool.kind(),
+                )
+                .await?,
             );
-            if !ids.is_empty() {
-                detach_rows(&mut tx, "attempts", "provider_id", provider_id, &ids).await?;
-            }
             tx.commit().await.map_err(|e| e.to_string())?;
-            if ids.len() < DELETION_BATCH as usize {
+            if batch.len() < DELETION_BATCH as usize {
                 break;
             }
             tokio::time::sleep(DELETION_PAUSE).await;
@@ -3773,7 +3793,7 @@ impl Store {
     pub async fn detach_client_key(&self, id: i64) -> Result<(), String> {
         // The hours whose rollup rows name this key: they are
         // re-aggregated once every request is detached.
-        let mut hours = std::collections::BTreeSet::new();
+        let mut hours = BTreeSet::new();
         loop {
             let mut tx = self
                 .pool
@@ -3788,17 +3808,19 @@ impl Store {
             .fetch_all(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-            let ids: Vec<String> = batch.iter().map(|row| row.get("id")).collect();
             hours.extend(
-                batch
-                    .iter()
-                    .filter_map(|row| crate::rollup::hour_of(&row.get::<String, _>("created_at"))),
+                detach_rows::<String>(
+                    &mut tx,
+                    "requests",
+                    "client_key_id",
+                    id,
+                    &batch,
+                    self.pool.kind(),
+                )
+                .await?,
             );
-            if !ids.is_empty() {
-                detach_rows(&mut tx, "requests", "client_key_id", id, &ids).await?;
-            }
             tx.commit().await.map_err(|e| e.to_string())?;
-            if ids.len() < DELETION_BATCH as usize {
+            if batch.len() < DELETION_BATCH as usize {
                 break;
             }
             tokio::time::sleep(DELETION_PAUSE).await;

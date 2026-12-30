@@ -1,4 +1,4 @@
-use crate::{ProviderProtocol, Store};
+use crate::{ProviderProtocol, Store, database::DatabaseKind};
 use chrono::Utc;
 use serde::Serialize;
 use sqlx::Row;
@@ -560,21 +560,12 @@ impl Store {
         let mut deleted_through: Option<chrono::DateTime<Utc>> = None;
         let mut deleted = 0;
         while days != 0 {
-            let cutoff = cutoff_time.to_rfc3339();
             // Batches keep each write short, and the pause between batches hands the
             // write lock to inference: with multi-GiB captured bodies a back-to-back
             // loop outlasts sqlx's 5 s busy_timeout and every concurrent
             // `begin_request` fails with `database is locked` (production incident
-            // 2026-12-06).
-            // Deleting an in-flight parent would cascade to its open realtime session and frames.
-            let affected = sqlx::query(
-                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') LIMIT 100)",
-            )
-            .bind(&cutoff)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
+            // 2026-12-06). Each batch also marks the hours it emptied.
+            let affected = self.prune_request_batch(&cutoff_time.to_rfc3339()).await?;
             deleted += affected;
             if affected > 0 {
                 deleted_through = Some(cutoff_time);
@@ -595,6 +586,51 @@ impl Store {
         }
         Ok(deleted)
     }
+
+    // A sweep can stop after any commit. Persist every affected hour with
+    // the deletion so a restart or late history cannot hide a partial hour.
+    async fn prune_request_batch(&self, cutoff: &str) -> Result<u64, String> {
+        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        // In-flight parents are kept: deleting one would cascade to its open
+        // realtime session and frames.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, created_at FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') ORDER BY created_at LIMIT 100",
+        )
+        .bind(cutoff)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+
+        let placeholders = vec!["?"; rows.len()].join(", ");
+        let sql = format!("DELETE FROM requests WHERE id IN ({placeholders})");
+        let mut query = sqlx::query(&sql);
+        let mut hours = std::collections::BTreeSet::new();
+        for (id, created_at) in &rows {
+            query = query.bind(id);
+            hours.insert(hour_key(
+                hour_of(created_at).ok_or("invalid request creation time")?,
+            ));
+        }
+        let affected = query
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+        remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(affected)
+    }
+
     async fn retention_days(&self) -> Result<u64, String> {
         Ok(self
             .settings()
@@ -643,7 +679,7 @@ impl Store {
         let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
             "SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit WHERE 1 = 1",
         );
-        push_audit_filters(&mut query, filters);
+        push_audit_filters(&mut query, self.pool.kind(), filters);
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
             .push_bind(page_size + 1)
@@ -743,6 +779,7 @@ impl Store {
     /// open `streaming` attempt placeholder with it.
     pub async fn recover_orphaned_requests(&self) -> Result<u64, String> {
         self.recover_orphaned_quota().await?;
+        self.recover_orphaned_realtime_sessions().await?;
         let mut recovered = 0;
         loop {
             let ids: Vec<String> = sqlx::query_scalar(
@@ -777,6 +814,31 @@ impl Store {
                 return Ok(recovered);
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    // A previous startup may have already cancelled the parent request.
+    // Recover sessions independently, leaving counters and event history intact.
+    async fn recover_orphaned_realtime_sessions(&self) -> Result<(), String> {
+        loop {
+            // Materialize the limited batch in a derived table for MySQL.
+            let recovered = sqlx::query(
+                "UPDATE realtime_sessions
+                 SET status = 'cancelled', close_reason = 'gateway_restart', ended_at = ?
+                 WHERE status IN ('connecting', 'open') AND id IN (
+                     SELECT id FROM (
+                         SELECT id FROM realtime_sessions
+                         WHERE status IN ('connecting', 'open') LIMIT 100
+                     ) AS orphans
+                 )",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+            if recovered < 100 {
+                return Ok(());
+            }
         }
     }
     pub async fn request_bodies(
@@ -848,7 +910,7 @@ impl Store {
             query.push(" WHERE r.id = ").push_bind(id);
         } else if let Some((limit, offset)) = page {
             query.push(" WHERE 1 = 1");
-            push_request_filters(&mut query, filters);
+            push_request_filters(&mut query, self.pool.kind(), filters);
             query
                 .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
                 .push_bind(limit)
@@ -942,6 +1004,7 @@ const SERVING_PROVIDER: &str = "(SELECT p.name FROM attempts a JOIN providers p 
 
 fn push_request_filters<'a>(
     query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    kind: DatabaseKind,
     filters: RequestFilters<'a>,
 ) {
     if let Some(from) = filters.from {
@@ -970,6 +1033,7 @@ fn push_request_filters<'a>(
     if let Some(search) = filters.search {
         push_contains(
             query,
+            kind,
             search,
             &[
                 "r.id",
@@ -985,6 +1049,7 @@ fn push_request_filters<'a>(
 
 fn push_audit_filters<'a>(
     query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    kind: DatabaseKind,
     filters: AuditFilters<'a>,
 ) {
     if let Some(from) = filters.from {
@@ -1002,21 +1067,30 @@ fn push_audit_filters<'a>(
     if let Some(search) = filters.search {
         push_contains(
             query,
+            kind,
             search,
             &["tool", "key_name", "args_summary", "error", "client_ip"],
         );
     }
 }
-fn push_contains(query: &mut sqlx::QueryBuilder<'_, sqlx::Any>, search: &str, columns: &[&str]) {
+fn push_contains(
+    query: &mut sqlx::QueryBuilder<'_, sqlx::Any>,
+    kind: DatabaseKind,
+    search: &str,
+    columns: &[&str],
+) {
     if search.is_empty() {
         return;
     }
     let literal = search
-        .to_lowercase()
         .replace('!', "!!")
         .replace('%', "!%")
         .replace('_', "!_");
-    let pattern = format!("%{literal}%");
+    let original = format!("%{literal}%");
+    let pattern = original.to_lowercase();
+    // SQLite's built-in LOWER only folds ASCII. Keep the original spelling
+    // searchable when Rust also lowercases a non-ASCII character.
+    let match_original = kind == DatabaseKind::Sqlite && !original.eq_ignore_ascii_case(&pattern);
     query.push(" AND (");
     for (index, column) in columns.iter().enumerate() {
         if index > 0 {
@@ -1028,6 +1102,14 @@ fn push_contains(query: &mut sqlx::QueryBuilder<'_, sqlx::Any>, search: &str, co
             .push(") LIKE ")
             .push_bind(pattern.clone())
             .push(" ESCAPE '!'");
+        if match_original {
+            query
+                .push(" OR ")
+                .push(*column)
+                .push(" LIKE ")
+                .push_bind(original.clone())
+                .push(" ESCAPE '!'");
+        }
     }
     query.push(")");
 }

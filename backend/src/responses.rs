@@ -57,7 +57,14 @@ pub(crate) fn validate_persistent_request(value: &Value) -> Result<(), &'static 
     Ok(())
 }
 
-pub(crate) fn encode_persistent_fields(body: &mut Value, context: &ResponseContext) {
+/// Assemble the native request before privacy inspection. Re-encoding chat
+/// messages loses item order, hosted tools and opaque continuation fields.
+pub(crate) fn encode_persistent_request(
+    request: &ChatRequest,
+    context: &ResponseContext,
+) -> Result<Value, String> {
+    let mut body =
+        crate::protocol::encode_request(Protocol::OpenAIResponses, request, &request.model)?;
     for key in ["input", "tools", "tool_choice", "reasoning"] {
         if let Some(value) = context.original.get(key) {
             body[key] = value.clone();
@@ -78,6 +85,7 @@ pub(crate) fn encode_persistent_fields(body: &mut Value, context: &ResponseConte
         body["background"] = true.into();
         body["store"] = true.into();
     }
+    Ok(body)
 }
 
 pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, ResponseContext), String> {

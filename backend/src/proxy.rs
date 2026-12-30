@@ -191,7 +191,7 @@ struct Runtime {
     clients: HashMap<(i64, String, u64), reqwest::Client>,
     /// Tunnel entries whose sing-box inlet is currently listening; filled by
     /// the supervisor, consulted (never mutated) during selection.
-    ready: std::collections::HashSet<i64>,
+    ready: ReadyInlets,
 }
 
 /// Process-wide proxy selection + client cache. Cheap to clone (Arc).
@@ -869,7 +869,7 @@ impl Store {
         &self,
         pool_id: i64,
         keys: &crate::KeyStore,
-        tunnel_ready: &std::collections::HashSet<i64>,
+        tunnel_ready: &ReadyInlets,
     ) -> Result<Vec<Candidate>, String> {
         let pool = self
             .proxy_pool(pool_id)
@@ -907,7 +907,7 @@ impl Store {
             let url = if entry.is_tunnel {
                 let Some(port) = entry
                     .local_port
-                    .filter(|_| tunnel_ready.contains(&entry.id))
+                    .filter(|&port| tunnel_ready.contains(&(entry.id, port)))
                 else {
                     continue;
                 };
@@ -1439,12 +1439,12 @@ impl ProxyRuntime {
     }
 
     /// Snapshot which tunnel entries have a live inlet right now.
-    pub fn tunnel_ready(&self) -> std::collections::HashSet<i64> {
+    pub fn tunnel_ready(&self) -> ReadyInlets {
         self.inner.lock().unwrap().ready.clone()
     }
 
     /// Supervisor-only: publish the set of live tunnel inlets.
-    pub fn set_ready(&self, ready: std::collections::HashSet<i64>) {
+    pub fn set_ready(&self, ready: ReadyInlets) {
         self.inner.lock().unwrap().ready = ready;
     }
 

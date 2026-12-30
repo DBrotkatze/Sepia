@@ -313,12 +313,12 @@ fn rewrite_mysql_sql(sql: &str) -> String {
     static DELETE_BATCH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"^DELETE FROM (requests|mcp_audit) WHERE id IN \(SELECT id FROM (?:requests|mcp_audit)",
-            r"( WHERE created_at < \?(?: AND status NOT IN \('pending', 'routing'\))?)? LIMIT 100\)$",
+            r"( WHERE created_at < \?(?: AND status NOT IN \('pending', 'routing'\))?)?( ORDER BY created_at)? LIMIT 100\)$",
         ))
         .unwrap()
     });
     rewritten = DELETE_BATCH
-        .replace(&rewritten, "DELETE FROM $1${2} LIMIT 100")
+        .replace(&rewritten, "DELETE FROM $1${2}${3} LIMIT 100")
         .into_owned();
     static SUM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"COALESCE\(SUM\((tokens|amount_micros)\), 0\)").unwrap());
@@ -718,6 +718,20 @@ mod tests {
                 "DELETE FROM mcp_audit WHERE id IN (SELECT id FROM mcp_audit WHERE created_at < ? LIMIT 100)"
             ),
             "DELETE FROM mcp_audit WHERE created_at < ? LIMIT 100"
+        );
+    }
+
+    #[test]
+    fn mysql_retention_deletes_oldest_requests_first() {
+        let batch = "SELECT id, created_at FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100";
+        assert_eq!(rewrite_mysql_sql(batch), batch);
+        let delete = "DELETE FROM requests WHERE id IN (?, ?)";
+        assert_eq!(rewrite_mysql_sql(delete), delete);
+        assert_eq!(
+            rewrite_mysql_sql(
+                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100)"
+            ),
+            "DELETE FROM requests WHERE created_at < ? ORDER BY created_at LIMIT 100"
         );
     }
 

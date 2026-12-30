@@ -641,34 +641,123 @@ pub fn encode_response(response: &ChatResponse) -> Value {
     }
     json!({"id":response.id,"object":"chat.completion","created":0,"model":response.model,"choices":[{"index":0,"message":message,"finish_reason":openai_finish(response.finish_reason)}],"usage":{"prompt_tokens":response.input_tokens,"completion_tokens":response.output_tokens,"total_tokens":response.input_tokens.saturating_add(response.output_tokens)}})
 }
-pub fn encode_sse(
-    events: &[StreamEvent],
-    next_tool_index: &mut usize,
-) -> Vec<(Option<&'static str>, Value)> {
-    events.iter().flat_map(|event| {
-        let chunk = |delta, finish_reason| json!({"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]});
-        match event {
-            StreamEvent::Start { id, model } => vec![(None, json!({"id":id,"object":"chat.completion.chunk","created":0,"model":model,"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}))],
-            StreamEvent::Delta(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
-            StreamEvent::Content(block) => match block {
-                ContentBlock::Text(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
-                ContentBlock::ToolCall { id, name, arguments } => {
-                    let index = *next_tool_index;
-                    *next_tool_index += 1;
-                    vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))]
-                }
-                ContentBlock::AnthropicThinking(_) => Vec::new(),
-                ContentBlock::OpenAIReasoning(text) => vec![(None, chunk(json!({"reasoning_content":text}), Value::Null))],
-                _ => vec![(None, chunk(json!({"content":[content_block_value(block)]}), Value::Null))],
-            },
-            StreamEvent::ToolCallStart { index, id, name } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}), Value::Null))],
-            StreamEvent::ToolCallDelta { index, arguments } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]}), Value::Null))],
-            StreamEvent::ToolCallEnd { .. } => Vec::new(),
-            StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, reasoning_tokens, .. } => vec![(None, json!({"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[],"usage":{"prompt_tokens":input_tokens,"completion_tokens":output_tokens,"prompt_tokens_details":{"cached_tokens":cached_tokens},"completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}}))],
-            StreamEvent::Stop(reason) => vec![(None, chunk(json!({}), json!(openai_finish(*reason))))],
-        }
-    }).collect()
+
+#[derive(Default)]
+pub struct Encoder {
+    id: String,
+    model: String,
+    /// The index given to the next `Content::ToolCall` block, so that
+    /// complete tool calls emitted without `ToolCallStart` stay distinct.
+    next_tool_index: usize,
 }
+
+impl Encoder {
+    pub fn encode(&mut self, events: &[StreamEvent]) -> Vec<(Option<&'static str>, Value)> {
+        events.iter().flat_map(|event| {
+            if let StreamEvent::Start { id, model } = event {
+                if !id.is_empty() {
+                    self.id.clone_from(id);
+                }
+                if !model.is_empty() {
+                    self.model.clone_from(model);
+                }
+            }
+            let chunk = |delta, finish_reason| json!({"id":self.id,"object":"chat.completion.chunk","created":0,"model":self.model,"choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]});
+            match event {
+                StreamEvent::Start { .. } => vec![(None, chunk(json!({"role":"assistant"}), Value::Null))],
+                StreamEvent::Delta(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
+                StreamEvent::Content(block) => match block {
+                    ContentBlock::Text(text) => vec![(None, chunk(json!({"content":text}), Value::Null))],
+                    ContentBlock::ToolCall { id, name, arguments } => {
+                        let index = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":arguments}}]}), Value::Null))]
+                    }
+                    ContentBlock::AnthropicThinking(_) => Vec::new(),
+                    ContentBlock::OpenAIReasoning(text) => vec![(None, chunk(json!({"reasoning_content":text}), Value::Null))],
+                    _ => vec![(None, chunk(json!({"content":[content_block_value(block)]}), Value::Null))],
+                },
+                StreamEvent::ToolCallStart { index, id, name } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"id":id,"type":"function","function":{"name":name,"arguments":""}}]}), Value::Null))],
+                StreamEvent::ToolCallDelta { index, arguments } => vec![(None, chunk(json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]}), Value::Null))],
+                StreamEvent::ToolCallEnd { .. } => Vec::new(),
+                StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, reasoning_tokens, .. } => vec![(None, json!({"id":self.id,"object":"chat.completion.chunk","created":0,"model":self.model,"choices":[],"usage":{"prompt_tokens":input_tokens,"completion_tokens":output_tokens,"prompt_tokens_details":{"cached_tokens":cached_tokens},"completion_tokens_details":{"reasoning_tokens":reasoning_tokens}}}))],
+                StreamEvent::Stop(reason) => vec![(None, chunk(json!({}), json!(openai_finish(*reason))))],
+            }
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+    use crate::protocol::SseEncoder;
+
+    fn completed_frames(wire: &str) -> Vec<Value> {
+        wire.strip_suffix("data: [DONE]\n\n")
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn chat_sse_keeps_id_and_model_across_encode_calls() {
+        let mut encoder = SseEncoder::new(Protocol::OpenAI);
+        let events = [
+            StreamEvent::Start {
+                id: "r1".into(),
+                model: "chat".into(),
+            },
+            StreamEvent::Delta("ok".into()),
+            StreamEvent::Usage {
+                input_tokens: 3,
+                output_tokens: 2,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: 0,
+            },
+            StreamEvent::Stop(FinishReason::Stop),
+        ];
+        let wire: String = events
+            .iter()
+            .map(|event| encoder.encode(std::slice::from_ref(event)))
+            .collect();
+        let frames = completed_frames(&wire);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(frames[1]["choices"][0]["delta"]["content"], "ok");
+        assert_eq!(frames[2]["usage"]["prompt_tokens"], 3);
+        assert_eq!(frames[3]["choices"][0]["finish_reason"], "stop");
+        for frame in frames {
+            assert_eq!(
+                (frame["id"].as_str(), frame["model"].as_str()),
+                (Some("r1"), Some("chat"))
+            );
+        }
+    }
+
+    #[test]
+    fn chat_sse_updates_only_nonempty_start_fields_in_a_batch() {
+        let wire = SseEncoder::new(Protocol::OpenAI).encode(&[
+            StreamEvent::Start {
+                id: "r1".into(),
+                model: "chat".into(),
+            },
+            StreamEvent::Start {
+                id: String::new(),
+                model: "updated".into(),
+            },
+            StreamEvent::Stop(FinishReason::Stop),
+        ]);
+        let frames = completed_frames(&wire);
+        assert_eq!(frames[0]["model"], "chat");
+        assert_eq!(frames[1]["id"], "r1");
+        assert_eq!(frames[2]["id"], "r1");
+        assert_eq!(frames[2]["model"], "updated");
+    }
+}
+
 pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String> {
     if root.get("error").is_some_and(|error| !error.is_null()) {
         return Err("upstream stream error".into());

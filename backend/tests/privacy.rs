@@ -384,6 +384,71 @@ async fn redacted_placeholders_reach_the_upstream_and_json_and_sse_replies_are_r
 }
 
 #[tokio::test]
+async fn adjacent_cjk_text_agrees_in_preview_redaction_streaming_and_block() {
+    let (upstream, captured) = upstream().await;
+    let gateway = gateway(upstream, &[("privacy_enabled", json!(true))]).await;
+    let text = "邮箱alice@example.com请查收";
+    let preview: Value = gateway
+        .client
+        .post(format!("http://{}/api/v1/privacy/dry-run", gateway.address))
+        .header("cookie", &gateway.cookie)
+        .json(&json!({"text": text}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let finding = &preview["findings"][0];
+    assert_eq!(finding["kind"], "email");
+    assert_eq!(finding["start"], 2);
+    assert_eq!(finding["end"], 19);
+    let placeholder = finding["placeholder"].as_str().unwrap();
+    assert!(placeholder.starts_with("<email_"));
+    for stream in [false, true] {
+        let (status, _, body) = chat(&gateway, text, stream).await;
+        assert_eq!(status, 200);
+        let sent = captured.lock().unwrap();
+        assert_eq!(
+            user_text(sent.last().unwrap()),
+            format!("邮箱{placeholder}请查收")
+        );
+        assert_eq!(reply_text(&body), text);
+    }
+    gateway.set_setting("privacy_action", json!("block")).await;
+    let (status, _, _) = chat(&gateway, text, false).await;
+    assert_eq!(status, 400);
+    assert_eq!(captured.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn international_phone_extensions_next_to_cjk_are_redacted_and_blocked() {
+    let (upstream, captured) = upstream().await;
+    let gateway = gateway(upstream, &[("privacy_enabled", json!(true))]).await;
+    let inputs = ["前+442079460018x123后", "前+14155552671x123后"];
+    for text in inputs {
+        let (status, _, body) = chat(&gateway, text, false).await;
+        assert_eq!(status, 200);
+        let sent = captured.lock().unwrap();
+        let protected = user_text(sent.last().unwrap());
+        assert!(protected.starts_with("前<phone_") && protected.ends_with(">后"));
+        assert_eq!(reply_text(&body), text);
+    }
+    gateway.set_setting("privacy_action", json!("block")).await;
+    for text in inputs {
+        let (status, _, body) = chat(&gateway, text, false).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            json_text_error(&body),
+            "request blocked by the privacy policy: phone (1)"
+        );
+    }
+    assert_eq!(captured.lock().unwrap().len(), inputs.len());
+}
+
+#[tokio::test]
 async fn block_rejects_before_any_upstream_call_and_warn_only_reports() {
     let (upstream, captured) = upstream().await;
     let gateway = gateway(

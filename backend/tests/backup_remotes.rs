@@ -19,6 +19,7 @@ use russh_sftp::protocol::{
 };
 use sepia_gateway::{
     KeyStore, Store,
+    backup::{self, BackupConfig},
     server::{AppState, app},
     store::UserRole,
 };
@@ -284,6 +285,74 @@ async fn set_enabled(client: &reqwest::Client, base: &str, admin: &str, id: &str
         .await
         .unwrap();
     assert_eq!(response.status(), 204, "toggling {id}");
+}
+
+async fn check_local_retention(scheduled: bool, config: BackupConfig) {
+    let directory = tempdir().unwrap();
+    let path = directory.path();
+    let (state, base) = test_app(path).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    enable_backups(&client, &base, &admin).await;
+    backup::save_config(path, &config).unwrap();
+    let copies = tempdir().unwrap();
+    if scheduled {
+        let id = add_local(&client, &base, &admin, "NAS", copies.path()).await;
+        set_enabled(&client, &base, &admin, &id, false).await;
+    }
+
+    let oldest = start_backup(&client, &base, &admin).await;
+    let middle = start_backup(&client, &base, &admin).await;
+    let newest = if scheduled {
+        serde_json::to_value(backup::create_scheduled_backup(&state).await.unwrap()).unwrap()
+    } else {
+        start_backup(&client, &base, &admin).await
+    };
+    assert_eq!(newest["remote"], "not_configured");
+    let records = backup::list(path);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].id, newest["id"]);
+    assert_eq!(records[1].id, middle["id"]);
+    for (record, kept) in [(&oldest, false), (&middle, true), (&newest, true)] {
+        let id = record["id"].as_str().unwrap();
+        for extension in ["sepia", "json"] {
+            let file = path.join("backups").join(format!("{id}.{extension}"));
+            assert_eq!(file.is_file(), kept, "{}", file.display());
+        }
+    }
+}
+
+fn keep_only_newest_two() -> BackupConfig {
+    BackupConfig {
+        keep_daily: 0,
+        keep_weekly: 0,
+        keep_monthly: 0,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn manual_backup_applies_retention_without_destinations() {
+    check_local_retention(false, keep_only_newest_two()).await;
+}
+
+#[tokio::test]
+async fn scheduled_backup_applies_retention_with_a_disabled_destination() {
+    let config = BackupConfig {
+        enabled: true,
+        ..keep_only_newest_two()
+    };
+    check_local_retention(true, config).await;
+}
+
+#[tokio::test]
+async fn manual_backup_applies_retention_size_cap_without_destinations() {
+    // The default daily window would otherwise keep all three archives.
+    let config = BackupConfig {
+        max_bytes: 1024 * 1024,
+        ..Default::default()
+    };
+    check_local_retention(false, config).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +694,52 @@ async fn restored_local_destinations_cannot_copy_into_the_archive_directory() {
     assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn verification_preserves_an_upload_completed_while_checking() {
+    use sepia_gateway::backup;
+
+    let data = tempdir().unwrap();
+    let copies = tempdir().unwrap();
+    let (state, base) = test_app(data.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    add_local(&client, &base, &admin, "NAS", copies.path()).await;
+    enable_backups(&client, &base, &admin).await;
+
+    let record = backup::create_backup(&state, true).await.unwrap();
+    let read = || {
+        backup::list(data.path())
+            .into_iter()
+            .find(|r| r.id == record.id)
+            .unwrap()
+    };
+    let pending = read();
+    assert_eq!(pending.remote, "pending");
+    assert_eq!(pending.remotes[0].attempts, 0);
+    // Poll past the initial lookup before yielding to the upload task.
+    let mut check = std::pin::pin!(backup::verify_archive(
+        data.path(),
+        &record.id,
+        RECOVERY_PHRASE
+    ));
+    assert!(futures_util::poll!(check.as_mut()).is_pending());
+    let done = wait_for_backup(&client, &base, &admin, &record.id, |r| {
+        r["remote"] != "pending"
+    })
+    .await;
+    assert_eq!(done["remote"], "uploaded");
+    assert_eq!(done["remotes"][0]["remote"], "uploaded");
+    assert_eq!(done["remotes"][0]["attempts"], 1);
+
+    let verified = check.await.unwrap();
+    for result in [read(), verified] {
+        assert!(result.verified);
+        assert_eq!(result.remote, "uploaded");
+        assert_eq!(result.remotes[0].remote, "uploaded");
+        assert_eq!(result.remotes[0].attempts, 1);
+    }
+}
+
 #[tokio::test]
 async fn local_destination_copies_into_an_existing_folder_only() {
     let directory = tempdir().unwrap();
@@ -777,6 +892,16 @@ async fn several_destinations_each_report_their_own_outcome() {
         "{error}"
     );
     assert!(!error.contains("NAS"), "{error}");
+    // A successful archive check must not clear a remote copy failure.
+    let checked = sepia_gateway::backup::verify_archive(
+        directory.path(),
+        created["id"].as_str().unwrap(),
+        RECOVERY_PHRASE,
+    )
+    .await
+    .unwrap();
+    assert!(checked.verified);
+    assert_eq!(checked.error, error);
     // The same record, once listed.
     let status: Value = client
         .get(format!("{base}/api/v1/backups"))
@@ -788,6 +913,7 @@ async fn several_destinations_each_report_their_own_outcome() {
         .await
         .unwrap();
     assert_eq!(status["backups"][0]["remote"], "partial");
+    assert_eq!(status["backups"][0]["error"], error);
     assert_eq!(status["backups"][0]["remotes"][1]["code"], "http_status");
 
     // With the local folder gone as well, no destination took the copy.

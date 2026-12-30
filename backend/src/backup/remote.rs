@@ -192,19 +192,33 @@ struct LegacyS3 {
 /// reads as no destination rather than as a guess; the legacy flat S3 object
 /// reads as one enabled destination.
 pub(super) fn load_remotes(directory: &Path) -> Vec<RemoteStored> {
-    let Ok(bytes) = fs::read(remote_path(directory)) else {
-        return Vec::new();
+    read_remotes(directory).unwrap_or_default()
+}
+
+// An edit may initialize a missing file, but must never replace unreadable settings.
+fn read_remotes(directory: &Path) -> Result<Vec<RemoteStored>, RemoteSaveError> {
+    let bytes = match fs::read(remote_path(directory)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(RemoteSaveError::Storage(
+                "remote copy settings could not be read".into(),
+            ));
+        }
     };
+    let invalid = || RemoteSaveError::Storage("remote copy settings are invalid".into());
     if bytes.len() > REMOTE_FILE_LIMIT {
-        return Vec::new();
+        return Err(invalid());
     }
-    if let Ok(file) = serde_json::from_slice::<RemoteFile>(&bytes)
-        && file.version == 2
-    {
-        return file.destinations;
+    let contents = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    if let Ok(file) = serde_json::from_str::<RemoteFile>(contents) {
+        if file.version != 2 {
+            return Err(invalid());
+        }
+        return Ok(file.destinations);
     }
-    match serde_json::from_slice::<LegacyS3>(&bytes) {
-        Ok(legacy) => vec![RemoteStored {
+    match serde_json::from_str::<LegacyS3>(contents) {
+        Ok(legacy) => Ok(vec![RemoteStored {
             id: LEGACY_S3_ID.into(),
             name: "S3".into(),
             enabled: true,
@@ -217,8 +231,8 @@ pub(super) fn load_remotes(directory: &Path) -> Vec<RemoteStored> {
                 secret_nonce: legacy.secret_nonce,
                 secret_ciphertext: legacy.secret_ciphertext,
             }),
-        }],
-        Err(_) => Vec::new(),
+        }]),
+        Err(_) => Err(invalid()),
     }
 }
 
@@ -241,7 +255,7 @@ fn edit_remotes<T>(
     let _serial = DESTINATIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut destinations = load_remotes(directory);
+    let mut destinations = read_remotes(directory)?;
     let value = edit(&mut destinations)?;
     write_remotes(
         directory,
@@ -1990,6 +2004,52 @@ mod tests {
         }
         fs::write(remote_path(directory.path()), oversized).unwrap();
         assert!(load_remotes(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn creating_a_remote_preserves_damaged_settings_and_initializes_a_missing_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let copies = tempfile::tempdir().unwrap();
+        let input = RemoteInput {
+            name: "Local copy".into(),
+            enabled: true,
+            target: RemoteTargetInput::Local(LocalInput {
+                directory: copies.path().to_string_lossy().into_owned(),
+            }),
+        };
+        let keys = KeyStore::testing();
+        let path = remote_path(directory.path());
+        let damaged = br#"{"version":2,"destinations":["#;
+        fs::write(&path, damaged).unwrap();
+        assert!(matches!(
+            create_remote(directory.path(), &keys, &input),
+            Err(RemoteSaveError::Storage(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+
+        fs::remove_file(&path).unwrap();
+        let id = create_remote(directory.path(), &keys, &input).unwrap();
+        let stored = load_remotes(directory.path());
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].id, id);
+
+        let mut damaged = fs::read(&path).unwrap();
+        assert_eq!(damaged.pop(), Some(b'}'));
+        damaged.extend_from_slice(b",\"note\":\"\xff\"}");
+        fs::write(&path, &damaged).unwrap();
+        #[cfg(unix)]
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        assert!(matches!(
+            set_remote_enabled(directory.path(), &id, false),
+            Err(RemoteSaveError::Storage(_))
+        ));
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&path).unwrap(), damaged);
     }
 
     #[test]
