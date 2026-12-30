@@ -561,6 +561,105 @@ async fn pool_mutations_are_admin_only_but_generation_allows_editors() {
 }
 
 #[tokio::test]
+async fn generation_reloads_lower_limit_after_update_readback_fails() {
+    let (address, state, directory) = gateway(&["m-a".into()]).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+
+    // Each arrival hands the test a way to release just that upstream call.
+    let (arrived, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = serve(Router::new().fallback(any(move || {
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        arrived.send(release).unwrap();
+        async move {
+            wait.await.unwrap();
+            axum::Json(json!({"choices":[{"message":{"content":r#"{"routes":[]}"#}}]}))
+        }
+    })))
+    .await;
+    let endpoint = format!("http://{upstream}");
+    let created: Value = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_body(&endpoint, "planner-x", 2))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    let generate = || {
+        tokio::spawn(
+            client
+                .post(format!("{base}/api/v1/ai/routes/generate"))
+                .header("cookie", &cookie)
+                .json(&json!({"instruction":"group"}))
+                .send(),
+        )
+    };
+    let first = generate();
+    let release_first = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Commit the new limit, but break JSON decoding in the subsequent SELECT.
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(directory.path().join("ai.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER break_readback AFTER UPDATE OF concurrency ON ai_pool_services
+         BEGIN UPDATE ai_pool_services SET models = 'invalid' WHERE id = NEW.id; END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let update = client
+        .put(format!("{base}/api/v1/ai/pool/{id}"))
+        .header("cookie", &cookie)
+        .json(&service_body(&endpoint, "planner-x", 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), 400);
+    assert!(state.store.ai_pool_services().await.is_err());
+    sqlx::query("UPDATE ai_pool_services SET models = '[]' WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.store.ai_pool_services().await.unwrap()[0].concurrency,
+        1
+    );
+
+    let second = generate();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), calls.recv())
+            .await
+            .is_err(),
+        "second request reached the upstream while the first still held the only permit"
+    );
+    release_first.send(()).unwrap();
+    let release_second = tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release_second.send(()).unwrap();
+    for request in [first, second] {
+        let result: Value = request.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["batches"], 1);
+    }
+}
+
+#[tokio::test]
 async fn generation_dispatches_batches_dynamically_and_retries_failures() {
     let models: Vec<String> = (0..6).map(|index| format!("m-{index}")).collect();
     let (address, state, _directory) = gateway(&models).await;
