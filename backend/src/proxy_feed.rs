@@ -259,13 +259,14 @@ fn parse_vmess(line: &str) -> Option<FeedNode> {
         tls_spec["insecure"] = json!(text("allowInsecure") == "1");
         outbound["tls"] = tls_spec;
     }
-    if !apply_transport(
-        &mut outbound,
-        &net,
-        &text("path"),
-        &text("host"),
-        &text("type"),
-    ) {
+    // VMess supplies a raw JSON field. Keep its WebSocket decode here,
+    // since VLESS and Trojan paths are already decoded by query_pairs().
+    let path = text("path");
+    let path = match net.as_str() {
+        "ws" | "websocket" => percent_decode(&path),
+        _ => path,
+    };
+    if !apply_transport(&mut outbound, &net, &path, &text("host"), &text("type")) {
         return None;
     }
     Some(FeedNode {
@@ -397,7 +398,7 @@ fn apply_transport(
         "ws" | "websocket" => {
             let mut transport = json!({"type": "ws"});
             if !path.is_empty() {
-                transport["path"] = json!(percent_decode(path));
+                transport["path"] = json!(path);
             }
             if !host.is_empty() {
                 transport["headers"] = json!({"Host": host});
@@ -1115,6 +1116,49 @@ mod tests {
             "vmess://{}\n",
             base64::engine::general_purpose::STANDARD.encode(json)
         )
+    }
+
+    #[test]
+    fn websocket_query_paths_decode_once_before_deduplication() {
+        for (scheme, transport) in [("vless", "ws"), ("trojan", "websocket")] {
+            let link = |path: &str| {
+                format!("{scheme}://node@edge.example.com:443?type={transport}&path={path}")
+            };
+            let escaped = link("%2Fa%252Fb");
+            let plain = link("%2Fa%2Fb");
+            let body = format!("{escaped}\n{plain}\n{escaped}");
+            for format in ["raw", "auto"] {
+                let feed = parse_feed(format, &body).unwrap();
+                assert_eq!(feed.skipped, 0);
+                assert_eq!(feed.nodes.len(), 2, "{scheme} {format}");
+                let paths: Vec<_> = feed
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        node.tunnel.as_ref().unwrap()["transport"]["path"]
+                            .as_str()
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(paths, ["/a%2Fb", "/a/b"]);
+                assert_ne!(feed.nodes[0].identity(), feed.nodes[1].identity());
+            }
+        }
+    }
+
+    #[test]
+    fn websocket_vmess_paths_keep_their_single_decode() {
+        for (path, expected) in [("/a/b", "/a/b"), ("%2Fa%252Fb", "/a%2Fb")] {
+            let node = json!({
+                "add": "edge.example.com", "port": 443, "id": "node",
+                "net": "ws", "path": path,
+            });
+            let feed = parse_feed("raw", &vmess_link(&node.to_string())).unwrap();
+            assert_eq!(feed.skipped, 0);
+            assert_eq!(feed.nodes.len(), 1);
+            let spec = feed.nodes[0].tunnel.as_ref().unwrap();
+            assert_eq!(spec["transport"]["path"], expected);
+        }
     }
 
     #[test]
