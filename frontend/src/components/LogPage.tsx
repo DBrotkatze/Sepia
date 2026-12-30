@@ -2,12 +2,9 @@ import { useEffect, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import { useTranslation } from '../workspace'
 import { useLiveRead } from '../use-live-read'
+import { logPageAfterRead, type LogPage } from '../log-page.ts'
 
-// `total` is null when the gateway answers `has_more` instead of an exact
-// count (the request log, issue #24); the audit log still counts.
-type Page = { total: number | null; has_more?: boolean; items: unknown[] }
-
-export function useLogPage<Result extends Page>(path: string, pageSize: number, filters: Record<string, string>, revision: unknown) {
+export function useLogPage<Result extends LogPage>(path: string, pageSize: number, filters: Record<string, string>, revision: unknown) {
   const [page, setPage] = useState(1)
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
@@ -16,18 +13,15 @@ export function useLogPage<Result extends Page>(path: string, pageSize: number, 
   for (const [name, value] of Object.entries(filters)) if (value) params.set(name, value)
   if (from) params.set('from', new Date(from).toISOString())
   if (to) params.set('to', new Date(to).toISOString())
-  const { data, failed, loading } = useLiveRead<Result>(invalid ? null : path + '?' + params, revision, 180)
+  const { data, failed, loading, stale } = useLiveRead<Result>(invalid ? null : path + '?' + params, revision, 180)
   const result = data && Array.isArray(data.items) ? data : undefined
   const total = result?.total ?? null
   const pages = total === null ? null : Math.max(1, Math.ceil(total / pageSize))
   const hasMore = result?.has_more ?? (total !== null && page * pageSize < total)
+  const targetPage = logPageAfterRead(page, pages, { data: result, failed, loading, stale })
   useEffect(() => {
-    if (!result) return
-    if (pages !== null && page > pages) setPage(pages)
-    // Without a count, a page that no longer has rows (history was pruned)
-    // steps back to the last page that does.
-    if (pages === null && page > 1 && result.items.length === 0) setPage(page - 1)
-  }, [result, page, pages])
+    if (targetPage !== page) setPage(targetPage)
+  }, [page, targetPage])
   const t = useTranslation()
   const timeFields = <>
     <label className="request-time-filter">
