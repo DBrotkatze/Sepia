@@ -44,17 +44,21 @@ const files = {
 // Match a complete example at a document boundary. A slash before the
 // prefix belongs to a longer repository path, never a standalone example.
 const exampleStart = /(?<=^|[\s`"'*|=([{<,;:!?，。；：、！？“‘（【])/
-const versionField = /[^\s`"'*|()[\]{}<>,;:!?，。；：、！？“”‘’（）【】]*/
+// Keep angle-bracket placeholders distinct from a missing field.
+const versionField = /<[^<>\r\n]*>|[^\s`"'*|()[\]{}<>,;:!?，。；：、！？“”‘’（）【】]*/
 const examplePatterns = [
-  /ghcr\.io\/lingyuins\/sepia:v/,
-  /lingyuins\/sepia:/,
+  /ghcr\.io\/lingyuins\/sepia:v?/,
+  /lingyuins\/sepia:v?/,
   /Sepia\//,
 ].map(prefix => new RegExp(`${exampleStart.source}(${prefix.source})(${versionField.source})`, 'g'))
 
 function synchronizeExamples(text) {
   for (const pattern of examplePatterns) {
     let found = false
-    text = text.replace(pattern, (_, prefix, field) => {
+    text = text.replace(pattern, (match, prefix, field) => {
+      // Ignore rolling tags, paths and placeholders, but reject bare prefixes.
+      if (field && !/^\d/.test(field)) return match
+
       // A final prose period is punctuation. Interior dots and suffixes
       // (including unsupported metadata) belong to the version field.
       const current = field.endsWith('.') ? field.slice(0, -1) : field
