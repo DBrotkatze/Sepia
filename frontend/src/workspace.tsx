@@ -76,6 +76,7 @@ export type Provider = {
 export type ChannelGroup = { id: string; name: string; description: string }
 export type RouteCandidate = {
   id: string
+  providerId: number
   provider: string
   model: string
   enabled: boolean
