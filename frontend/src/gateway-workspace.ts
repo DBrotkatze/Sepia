@@ -233,6 +233,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const keySessionEpoch = useRef(0)
   const signInWithKey = useCallback(async (key: string) => {
     const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
+    // The console session is a cookie every tab of this browser sends. One
+    // signed in from another tab since this tab last looked is ended here:
+    // no request from this browser carries console authority while the key
+    // panel is what it shows.
+    await api('/api/v1/auth/logout', { method: 'POST' })
     ++sequence.current
     ++keySessionEpoch.current
     storeKey(key)

@@ -143,6 +143,31 @@ async function checkManualRoute(page, providerId, routeId) {
   await dialog.waitFor({ state: 'hidden' })
   console.log('Cleared wildcard and manual candidates survived sync and reload')
 }
+async function checkKeySignsInAlone(secret) {
+  // The console session cookie belongs to the browser, not to a tab: a tab
+  // that signs in with a client key ends it, whichever tab signed in.
+  const signedIn = await fetch(base + '/api/v1/auth/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password }),
+  })
+  assert.equal(signedIn.status, 200)
+  const token = signedIn.headers.get('set-cookie').split(';')[0].slice('sepia_session='.length)
+  const context = await browser.newContext()
+  const page = await context.newPage()
+  page.setDefaultTimeout(20000)
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.goto(vite.resolvedUrls.local[0])
+  // This tab is at the sign-in screen when another tab signs in.
+  await page.locator('#gateway-username').waitFor()
+  await context.addCookies([{ name: 'sepia_session', value: token, url: vite.resolvedUrls.local[0] }])
+  await page.locator('.gateway-login-mode button').nth(1).click()
+  await page.locator('#gateway-client-key').fill(secret)
+  await page.locator('form button[type=submit]').click()
+  await page.locator('.key-panel').waitFor()
+  assert.equal((await context.cookies()).some((cookie) => cookie.name === 'sepia_session'), false)
+  assert.equal((await page.request.get(new URL('/api/v1/keys', page.url()).href)).status(), 401)
+  await context.close()
+  console.log('Key sign-in ended the console session of the browser')
+}
 async function checkViewer() {
   const viewer = await login('viewer')
   for (const [destination, name, remove] of [
@@ -213,6 +238,7 @@ try {
     name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model'], [provider.id, 'smoke-old']],
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
+  await checkKeySignsInAlone(secret)
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
   await page.reload()
   await page.locator('.nav-item').first().waitFor()
