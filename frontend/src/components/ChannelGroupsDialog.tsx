@@ -90,6 +90,7 @@ export function ChannelGroupsDialog({ onClose, onCreated, onDeleted }: {
       await run(() => api(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }), ['groups'])
       notify(t('groupDeleted'))
       setDeleteTarget(null)
+      if (editingId === id) resetForm()
       onDeleted?.(id)
     } catch (cause) {
       setDeleteError(cause instanceof Error ? cause.message : String(cause))
