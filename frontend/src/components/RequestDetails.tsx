@@ -16,6 +16,8 @@ import { bodyPreview, BODY_PREVIEW_CHARS } from '../request-body'
 import { isActiveStatus, statusMeta, type StatusTone } from '../status'
 import type { TranslationKey } from '../i18n'
 import { OriginSiteBadge, ProviderCell, StatusBadge, ThinkingBadge } from './UI'
+import { formatUsdString } from '../display-format.ts'
+import { formatCount } from '../usage'
 
 type Bodies = { request_body: string; response_body: string | null }
 
@@ -378,34 +380,34 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
           <dt>{t('tokensDetail')}</dt>
           <dd className="tabular">
             {t('inputOutput', {
-              input: request.inputTokens.toLocaleString(locale),
-              output: request.outputTokens.toLocaleString(locale),
+              input: formatCount(request.inputTokens, locale),
+              output: formatCount(request.outputTokens, locale),
             })}
           </dd>
         </div>
         <div>
           <dt>{t('totalTokens')}</dt>
-          <dd className="tabular">{requestTotalTokens(request).toLocaleString(locale)}</dd>
+          <dd className="tabular">{formatCount(requestTotalTokens(request), locale)}</dd>
         </div>
         <div>
           <dt>{t('cachedTokens')}</dt>
           <dd className="tabular">
-            {request.cachedTokens.toLocaleString(locale)} · {cacheHitRate(request)}
+            {formatCount(request.cachedTokens, locale)} · {cacheHitRate(request)}
           </dd>
         </div>
         {request.cacheWriteTokens > 0 && (
           <div>
             <dt>{t('cacheWriteTokens')}</dt>
-            <dd className="tabular">{request.cacheWriteTokens.toLocaleString(locale)}</dd>
+            <dd className="tabular">{formatCount(request.cacheWriteTokens, locale)}</dd>
           </div>
         )}
         <div>
           <dt>{request.cachedTokens > 0 || request.cacheWriteTokens > 0 ? t('logRealInput') : t('inputTokens')}</dt>
-          <dd className="tabular">{realInputTokens(request).toLocaleString(locale)}</dd>
+          <dd className="tabular">{formatCount(realInputTokens(request), locale)}</dd>
         </div>
         <div>
           <dt>{t('reasoningTokens')}</dt>
-          <dd className="tabular">{request.reasoningTokens.toLocaleString(locale)}</dd>
+          <dd className="tabular">{formatCount(request.reasoningTokens, locale)}</dd>
         </div>
         {request.privacy && (
           <div className="request-detail-wide">
@@ -437,7 +439,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         </div>
         <div>
           <dt>{t('estimatedCost')}</dt>
-          <dd className="tabular">{request.cost}</dd>
+          <dd className="tabular">{formatUsdString(request.cost)}</dd>
         </div>
         <div>
           <dt>{t('status')}</dt>

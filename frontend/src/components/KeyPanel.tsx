@@ -4,7 +4,7 @@ import { ApiError } from '../api'
 import { formatRequestDateTime } from '../analytics'
 import { keyExpiry, limitProgress } from '../key-login'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
-import { formatCostMicros } from '../usage'
+import { formatCostMicros, formatCount } from '../usage'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { LanguagePicker } from './GatewayGate'
 
@@ -49,7 +49,7 @@ export function KeyPanel() {
 
   if (!keySession) return null
   const { key: info, usage, quota } = keySession
-  const count = (value: number) => value.toLocaleString(locale)
+  const count = (value: number) => formatCount(value, locale)
   const expiry = keyExpiry(info.expires_at, Date.now())
   const everyModel = info.models.includes('*')
   const models = everyModel ? [] : info.models

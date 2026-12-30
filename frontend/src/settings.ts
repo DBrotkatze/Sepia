@@ -1,4 +1,5 @@
 import type { Settings } from './workspace'
+import { DEFAULT_EXCHANGE_RATE, normalizeExchangeRate } from './display-format.ts'
 import { legacyThemePreference, type ThemeModeChoice, type ThemeSkin } from './theme.ts'
 import type { NavLayout } from './nav.ts'
 import { isSiteLocalSetting } from './site.ts'
@@ -10,6 +11,7 @@ export const defaultSettings: Settings = {
   providerMonitorInterval: '60', providerMonitorTimeout: '10', providerMonitorFailureThreshold: '1', providerMonitorRecoveryThreshold: '1', providerMonitorExemptStatusCodes: '',
   strategy: 'Failover', affinity: false, affinityTtl: '30', circuitBreaker: false,
   themeSkin: 'sepia', themeMode: 'dark', logStyle: 'sepia', accent: 'Sage', reducedMotion: false, compact: false,
+  chinaMode: false, exchangeRate: DEFAULT_EXCHANGE_RATE,
   requireApproval: true, pluginNetwork: false, pluginSecrets: false,
   normalizePrefixes: [], normalizeSuffixes: [], normalizeMappings: [],
   aiPoolEnabled: false,
@@ -24,7 +26,7 @@ export const defaultSettings: Settings = {
 }
 
 /** Browser-local interface preferences; gateway configuration is persisted by the gateway. */
-export const interfacePreferenceKeys = ['language', 'themeSkin', 'themeMode', 'logStyle', 'accent', 'reducedMotion', 'compact'] as const
+export const interfacePreferenceKeys = ['language', 'themeSkin', 'themeMode', 'logStyle', 'accent', 'reducedMotion', 'compact', 'chinaMode', 'exchangeRate'] as const
 
 /**
  * The interface preferences to keep for this browser. While the gateway
@@ -53,11 +55,12 @@ export function readBrowserSettings(raw: string | null): Settings {
     // A theme saved before skins and modes were split apart still selects the
     // same look; an explicit newer choice wins over it.
     const legacy = typeof stored?.theme === 'string' ? legacyThemePreference(stored.theme) : {}
-    return {
+    const picked = {
       ...defaultSettings,
       ...legacy,
       ...pickInterfacePreferences(stored ?? {}),
     }
+    return { ...picked, exchangeRate: normalizeExchangeRate(picked.exchangeRate) }
   } catch {
     return defaultSettings
   }
