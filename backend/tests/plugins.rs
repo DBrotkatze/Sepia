@@ -354,6 +354,7 @@ async fn install_runs_as_a_job_with_phases() {
 
     // The package is read and unpacked, then the request answers at once;
     // compiling, storing and reloading the module is the job's.
+    let runtime = state.plugins.write().await;
     let started = std::time::Instant::now();
     let accepted = client
         .post(format!("{base}/api/v1/plugins/install"))
@@ -386,11 +387,28 @@ async fn install_runs_as_a_job_with_phases() {
         "{job}"
     );
 
+    // Keep validation paused until the 202 body and its request guard are gone.
+    let version = store.config_version().await.unwrap();
+    let maintenance = state.maintenance();
+    assert!(
+        maintenance
+            .enter(std::time::Duration::from_millis(20))
+            .await
+            .is_err()
+    );
+    drop(runtime);
+
     // The job endpoint reaches `done`, and the plugin is listed with the
     // new version.
     let done = wait_for_install(&client, &base, &cookie, &job).await;
     assert_eq!(done["phase"], "done", "{done}");
     assert!(done["error"].is_null(), "{done}");
+    // The final version bump runs after the job reports done.
+    maintenance
+        .enter(std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(store.config_version().await.unwrap() > version);
     let listed: Value = client
         .get(format!("{base}/api/v1/plugins"))
         .header("cookie", &cookie)
