@@ -111,8 +111,8 @@ const BUILTIN_ROUTER_PREFIXES: &[&str] = &[
     "\\[[^\\]]+\\]-?",
 ];
 
-const COMPACT_DATE_SUFFIX: &str = r"-\d{8}";
-const DASHED_DATE_SUFFIX: &str = r"-\d{4}-\d{2}-\d{2}";
+const COMPACT_DATE_SUFFIX: &str = r"-[0-9]{8}";
+const DASHED_DATE_SUFFIX: &str = r"-[0-9]{4}-[0-9]{2}-[0-9]{2}";
 
 /// Builtin functional suffixes — keep in sync with
 /// `BUILTIN_FUNCTIONAL_SUFFIXES` in model-normalize.ts.
@@ -127,7 +127,7 @@ const BUILTIN_FUNCTIONAL_SUFFIXES: &[&str] = &[
     "-guan",
     "-all",
     "-:batch",
-    "-\\d+off",
+    "-[0-9]+off",
     COMPACT_DATE_SUFFIX,
     DASHED_DATE_SUFFIX,
 ];
@@ -681,6 +681,8 @@ mod tests {
             vec![("A", "a")],
             vec![("a", "b"), ("b", "a")],
             vec![("a-cc", "b"), ("b", "a")],
+            vec![("a-５０off-cc", "b"), ("b", "a.５０off")],
+            vec![("a-50off", "b"), ("b", "a")],
             vec![("openai-a", "b"), ("b", "a")],
             vec![("org/a", "b"), ("b", "a")],
             vec![("a-b", "c"), ("c", "a.b")],
@@ -707,6 +709,8 @@ mod tests {
             vec![("a-b", "a.b")],
             vec![("a", "b"), ("b", "c")],
             vec![("a", "b"), ("c", "b")],
+            vec![("a-５０off", "b"), ("b", "a")],
+            vec![("a-50off-cc", "b"), ("b", "a.50off")],
         ] {
             let mut candidate = rules(&[], &[], &pairs);
             for _ in 0..2 {
