@@ -5,6 +5,7 @@ import {
   BUILTIN_ROUTER_PREFIXES,
   compileNormalizeRules,
   dotDashKey,
+  explicitCanonical,
   normalizeModelName,
   validateNormalizeRules,
 } from './model-normalize.ts'
@@ -192,11 +193,26 @@ test('explicit cycles use case-folded names and report the edge closing the path
   }
 })
 
+test('explicit cycles through aliases are rejected in either mapping order', () => {
+  for (const pairs of [
+    [['a-cc', 'b'], ['b', 'a']],
+    [['a-b', 'c'], ['c', 'a.b']],
+    [['org/openai-a-cc', 'b'], ['b', 'c'], ['c', 'a']],
+  ]) {
+    const mappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    for (const explicitMappings of [mappings, [...mappings].reverse()]) {
+      assert.equal(validateNormalizeRules({ explicitMappings })?.key, 'normalizeErrMappingUnstable')
+    }
+  }
+})
+
 test('explicit chains, shared targets and normalized aliases are acyclic', () => {
   for (const pairs of [
     [['a', 'b'], ['b', 'c']],
     [['b', 'c'], ['a', 'b']],
     [['a', 'b'], ['c', 'b']],
+    [['a-cc', 'a']],
+    [['a-b', 'a.b']],
     [['kimi-k2.5-cc', 'kimi-k2.5']],
     [['claude-opus-4-6', 'claude-opus-4.6']],
   ]) {
@@ -206,28 +222,42 @@ test('explicit chains, shared targets and normalized aliases are acyclic', () =>
   }
 })
 
-test('all 625 four-vertex mapping graphs agree with independent path revisits', () => {
-  const names = ['a', 'b', 'c', 'd']
-  let cyclic = 0
-  for (let code = 0; code < 625; code++) {
-    // Each base-5 digit is a destination index, with 4 meaning no edge.
-    const next = names.map((_, i) => Math.floor(code / 5 ** i) % 5)
-    const explicitMappings = names.flatMap((variant, i) =>
-      next[i] === 4 ? [] : [{ variant, canonical: names[next[i]] }])
-    const hasCycle = next.some((_, start) => {
-      const path = []
-      for (let i = start; i !== 4; i = next[i]) {
-        if (path.includes(i)) return true
-        path.push(i)
+for (const [kind, variantOf] of [
+  ['original', name => name],
+  ['suffix', name => name + '-cc'],
+  ['prefix', name => 'openai-' + name],
+  ['path', name => 'org/' + name],
+  ['dot-dash', name => name.replace('.', '-')],
+]) {
+  test(`all 625 four-vertex graphs with ${kind} sources agree with explicit lookup`, () => {
+    const names = kind === 'original' ? ['a', 'b', 'c', 'd'] : ['a.1', 'b.1', 'c.1', 'd.1']
+    let cyclic = 0
+    for (let code = 0; code < 625; code++) {
+      // Each base-5 digit is a destination index, with 4 meaning no edge.
+      const next = names.map((_, i) => Math.floor(code / 5 ** i) % 5)
+      const explicitMappings = names.flatMap((name, i) =>
+        next[i] === 4 ? [] : [{ variant: variantOf(name), canonical: names[next[i]] }])
+      const compiled = compileNormalizeRules({ explicitMappings })
+      for (const [i, name] of names.entries()) {
+        assert.equal(explicitCanonical(name, compiled), names[next[i]] ?? null)
       }
-      return false
-    })
-    if (hasCycle) cyclic++
-    const error = validateNormalizeRules({ explicitMappings })
-    assert.equal(error?.key ?? null, hasCycle ? 'normalizeErrMappingUnstable' : null, JSON.stringify(next))
-  }
-  assert.equal(cyclic, 500)
-})
+      const hasCycle = next.some((_, start) => {
+        const path = []
+        for (let i = start; i !== 4; i = next[i]) {
+          // An alias resolving to its own canonical name is a stable endpoint.
+          if (next[i] === i) return kind === 'original'
+          if (path.includes(i)) return true
+          path.push(i)
+        }
+        return false
+      })
+      if (hasCycle) cyclic++
+      const error = validateNormalizeRules({ explicitMappings })
+      assert.equal(error?.key ?? null, hasCycle ? 'normalizeErrMappingUnstable' : null, JSON.stringify(next))
+    }
+    assert.equal(cyclic, kind === 'original' ? 500 : 193)
+  })
+}
 
 // --- plaza integration ---
 

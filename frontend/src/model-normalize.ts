@@ -296,8 +296,7 @@ export function validateNormalizeRules(rules: NormalizeRulesInput): RuleError | 
   }
   const compiled = compileNormalizeRules(rules)
   const mappings = rules.explicitMappings ?? []
-  const mappingsByKey = new Map<string, string>()
-  const edges = new Map<string, { canonical: string; index: number }>()
+  const mappingsByKey = new Map<string, { canonical: string; index: number }>()
   for (let index = 0; index < mappings.length; index++) {
     const variant = mappings[index].variant.trim()
     const canonical = mappings[index].canonical.trim().toLowerCase()
@@ -309,30 +308,33 @@ export function validateNormalizeRules(rules: NormalizeRulesInput): RuleError | 
     for (const key of [dotDashKey(routerBase), dotDashKey(stripFunctionalSuffixes(routerBase, compiled.functionalSuffixes))]) {
       if (!key) return { key: 'normalizeErrMappingEmpty', params: { index: index + 1 } }
       const previous = mappingsByKey.get(key)
-      if (previous !== undefined && previous !== canonical) return { key: 'normalizeErrMappingConflict', params: { value: key, previous, canonical } }
-      mappingsByKey.set(key, canonical)
+      if (previous && previous.canonical !== canonical) return { key: 'normalizeErrMappingConflict', params: { value: key, previous: previous.canonical, canonical } }
+      if (!previous) mappingsByKey.set(key, { canonical, index: index + 1 })
     }
-    // Lookup keys can collapse legitimate aliases. Only the original names
-    // (trimmed and case-folded) are vertices in the explicit mapping graph.
-    const source = variant.toLowerCase()
-    if (!edges.has(source)) edges.set(source, { canonical, index: index + 1 })
   }
 
-  // Each source has one destination after conflict validation. Follow each
-  // path iteratively so even long chains cannot exhaust the call stack.
+  // Check original self-mappings after conflicts. An alias that resolves to
+  // its own canonical name (a-cc → a) is a valid fixed point.
   const checked = new Set<string>()
-  for (const start of edges.keys()) {
-    if (checked.has(start)) continue
-    const path = new Set<string>()
-    let current = start
+  for (const [index, mapping] of mappings.entries()) {
+    const source = mapping.variant.trim().toLowerCase()
+    let current = mapping.canonical.trim().toLowerCase()
+    if (source === current) return { key: 'normalizeErrMappingUnstable', params: { index: index + 1, value: current } }
+    if (checked.has(current)) continue
+
+    // Follow the same one-hop lookup as normalization, including aliases.
+    // Seed the path with the source so we report the edge closing the cycle.
+    const path = new Set([source])
     while (!checked.has(current)) {
-      const edge = edges.get(current)
-      if (!edge) break
       path.add(current)
-      if (path.has(edge.canonical)) {
-        return { key: 'normalizeErrMappingUnstable', params: { index: edge.index, value: edge.canonical } }
+      const next = explicitCanonical(current, compiled)
+      if (next === null || next === current) break
+      if (path.has(next)) {
+        // Validated targets are already stripped, so full and base keys agree.
+        const edge = mappingsByKey.get(dotDashKey(current))!
+        return { key: 'normalizeErrMappingUnstable', params: { index: edge.index, value: next } }
       }
-      current = edge.canonical
+      current = next
     }
     for (const name of path) checked.add(name)
   }
