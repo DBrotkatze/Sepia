@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api, cachedApi, keyCreateInput, keyEditDraft, keyInput } from '../api'
+import { keyActions } from '../key-actions'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
 import { LiveRefreshCoalescer } from '../live-refresh'
@@ -27,11 +28,22 @@ export function KeysView() {
   const { clientKeys, providers, routes, requests, analytics, notify, run, session } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
-  const isAdmin = session?.role === 'admin' && session.can_edit
+  const { canCopy, canManage, managedKey, copyTarget } = keyActions(session, clientKeys)
   const [copyingKeyId, setCopyingKeyId] = useState<number | null>(null)
   const [newKeyOpen, setNewKeyOpen] = useState(false)
   const [editingKeyId, setEditingKeyId] = useState<number | null>(null)
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
+  const editingKey = managedKey(editingKeyId)
+  const deletingKey = managedKey(deletingKeyId)
+  const copyingKey = copyTarget(copyingKeyId)
+
+  useEffect(() => {
+    if (!canManage) setNewKeyOpen(false)
+    if (!editingKey) setEditingKeyId(null)
+    if (!deletingKey) setDeletingKeyId(null)
+    if (!copyingKey) setCopyingKeyId(null)
+  }, [canManage, editingKey, deletingKey, copyingKey])
+
   const [usage, setUsage] = useState<Record<number, KeyUsage>>({})
   const [usageFailed, setUsageFailed] = useState(false)
   const [quota, setQuota] = useState<Record<number, KeyUsageRow>>({})
@@ -106,6 +118,7 @@ export function KeysView() {
   }, [usageRefresh])
 
   const createKey = async (policy: KeyPolicy) => {
+    if (!canManage || !newKeyOpen) return
     const body = keyCreateInput(policy, providers)
     await run(() =>
       api<{ id: number }>('/api/v1/keys', {
@@ -117,8 +130,10 @@ export function KeysView() {
     notify(t('keyGenerated'))
   }
 
-  const updateKey = async (id: number, policy: KeyPolicy) => {
-    const body = keyInput(policy, clientKeys.find((key) => key.id === id), providers)
+  const updateKey = async (policy: KeyPolicy) => {
+    if (!editingKey) return
+    const id = editingKey.id
+    const body = keyInput(policy, editingKey, providers)
     await run(() =>
       api(`/api/v1/keys/${id}`, {
         method: 'PUT',
@@ -129,7 +144,6 @@ export function KeysView() {
     notify(t('keyUpdated'))
   }
 
-  const editingKey = editingKeyId === null ? null : clientKeys.find((key) => key.id === editingKeyId) ?? null
   const editingDraft: KeyPolicyDraft | undefined = useMemo(
     () =>
       editingKey
@@ -143,6 +157,7 @@ export function KeysView() {
   const orderedClientKeys = enabledFirst(clientKeys, (key) => key.enabled)
 
   const toggleKey = async (id: number, enabled: boolean) => {
+    if (!managedKey(id)) return
     try {
       await run(() =>
         api(`/api/v1/keys/${id}/enabled`, {
@@ -163,7 +178,7 @@ export function KeysView() {
         title={t('keys')}
         description={t('keysSubtitle')}
         action={
-          isAdmin ? (
+          canManage ? (
             <button type="button" className="button primary" onClick={() => setNewKeyOpen(true)}>
               <Plus size={15} />
               {t('createKey')}
@@ -173,6 +188,7 @@ export function KeysView() {
       />
 
       <section className="management-panel glass-panel">
+        {session?.site_role === 'replica' && <p className="setting-note">{t('replicaReadonlyNotice')}</p>}
         {clientKeys.length > 0 && (
           <table className="management-table keys-table">
             <thead>
@@ -181,7 +197,7 @@ export function KeysView() {
                 <th className="key-rates">{t('rateLimits')}</th>
                 <th>{t('keyUsageLimits')}</th>
                 <th className="key-traffic">{t('last24h')}</th>
-                {isAdmin && <th className="management-actions">{t('actions')}</th>}
+                {canManage && <th className="management-actions">{t('actions')}</th>}
               </tr>
             </thead>
             <tbody>
@@ -200,7 +216,7 @@ export function KeysView() {
                         <div>
                           <div className="key-name">
                             <strong title={key.name}>{key.name}</strong>
-                            {isAdmin && (key.copyable ? (
+                            {canCopy && (key.copyable ? (
                               <button
                                 type="button"
                                 className="icon-button"
@@ -254,7 +270,7 @@ export function KeysView() {
                         <dt>{t('cost')}</dt><dd>{traffic ? formatCostMicros(traffic.cost) : '—'}</dd>
                       </dl>
                     </td>
-                    {isAdmin && (
+                    {canManage && (
                       <td className="management-actions">
                         <div className="row-actions">
                           <button
@@ -298,20 +314,20 @@ export function KeysView() {
         </div>
       </section>
 
-      <KeyPolicyDialog open={isAdmin && newKeyOpen} onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
+      <KeyPolicyDialog open={canManage && newKeyOpen} onClose={() => setNewKeyOpen(false)} onCreate={createKey} />
 
       <KeyPolicyDialog
         key={editingKeyId ?? 'edit'}
-        open={isAdmin && editingKey !== null}
+        open={!!editingKey}
         onClose={() => setEditingKeyId(null)}
-        onCreate={(policy) => updateKey(editingKeyId!, policy)}
+        onCreate={updateKey}
         initial={editingDraft}
       />
 
       <KeyCopyDialog
-        open={isAdmin && copyingKeyId !== null}
+        open={!!copyingKey}
         keyId={copyingKeyId}
-        keyName={clientKeys.find((key) => key.id === copyingKeyId)?.name ?? ''}
+        keyName={copyingKey?.name ?? ''}
         onClose={() => setCopyingKeyId(null)}
         onCopied={() => {
           setCopyingKeyId(null)
@@ -320,17 +336,18 @@ export function KeysView() {
       />
 
       <Modal
-        open={isAdmin && deletingKeyId !== null}
+        open={!!deletingKey}
         onClose={() => setDeletingKeyId(null)}
         title={t('deleteKeyTitle')}
         description={t('deleteKeyDescription', {
-          name: clientKeys.find((key) => key.id === deletingKeyId)?.name ?? '',
+          name: deletingKey?.name ?? '',
         })}
       >
         <form
           onSubmit={(event) => {
             event.preventDefault()
-            const id = deletingKeyId!
+            if (!deletingKey) return
+            const id = deletingKey.id
             setDeletingKeyId(null)
             run(() => api(`/api/v1/keys/${id}`, { method: 'DELETE' }), ['keys'])
               .then(() => {
