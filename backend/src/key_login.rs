@@ -9,6 +9,9 @@
 //! Rejections are counted per client address. Once an address has collected
 //! `key_login_max_failed` of them (default 5) inside `FAILURE_WINDOW`,
 //! further attempts from it are refused until those failures have aged out.
+//! A valid key still signs in from such an address, but its success leaves
+//! the failures where they are: the holder of one key must not be able to
+//! keep guessing other keys from the same address.
 use crate::server::AppState;
 use axum::Json;
 use axum::extract::{ConnectInfo, State};
@@ -76,11 +79,6 @@ impl KeyLoginLimiter {
             }
         }
         failures.entry(ip).or_default().push(now);
-    }
-
-    /// Forgets `ip`'s failures: a successful sign-in.
-    pub fn forget(&self, ip: IpAddr) {
-        self.lock().remove(&ip);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, Vec<Instant>>> {
@@ -197,10 +195,7 @@ pub async fn key_panel(
         );
     };
     match load_panel(&state, token, ip).await {
-        Ok(panel) => {
-            limiter.forget(ip);
-            Json(panel).into_response()
-        }
+        Ok(panel) => Json(panel).into_response(),
         Err(Rejection::Key(status, code, message)) => {
             limiter.record_failure(ip, Instant::now());
             crate::admin::coded_error(status, code, message)
@@ -239,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn failures_age_out_after_the_window_and_a_success_forgets_them() {
+    fn failures_age_out_after_the_window() {
         let limiter = KeyLoginLimiter::default();
         let start = Instant::now();
         let aged = address(3);
@@ -254,14 +249,6 @@ mod tests {
         assert!(limiter.is_blocked(aged, 5, later));
         // Once the first five have aged out, only the newer one remains.
         assert!(!limiter.is_blocked(aged, 5, later + Duration::from_secs(61)));
-
-        let signed_in = address(4);
-        for _ in 0..5 {
-            limiter.record_failure(signed_in, later);
-        }
-        assert!(limiter.is_blocked(signed_in, 5, later));
-        limiter.forget(signed_in);
-        assert!(!limiter.is_blocked(signed_in, 5, later));
     }
 
     #[test]

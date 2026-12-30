@@ -1123,7 +1123,7 @@ export const translations = {
   keyLoginIpNotAllowed: ['This key may not be used from this address.', '这把密钥不允许从当前地址使用。', 'このキーはこの接続元からは使用できません。'],
   keyLoginTitle: ['Key login', '密钥登录', 'キーログイン'],
   keyLoginMaxFailed: ['Failed sign-in limit', '登录失败次数上限', 'サインイン失敗の上限'],
-  keyLoginMaxFailedDescription: ['How many times one address may fail to sign in with a client key within 10 minutes before it is refused (1–100). A failed attempt stops counting 10 minutes after it happened; a successful sign-in clears them.', '同一来源地址在 10 分钟内用客户端密钥登录失败多少次后会被拒绝（1–100）。每次失败在 10 分钟后不再计入，登录成功会清零。', '同じ接続元が 10 分間にクライアントキーでサインインに失敗できる回数です。超えると拒否されます（1〜100）。失敗は 10 分後に数えられなくなり、サインインに成功するとリセットされます。'],
+  keyLoginMaxFailedDescription: ['How many times one address may fail to sign in with a client key within 10 minutes before it is refused (1–100). A failed attempt stops counting 10 minutes after it happened; a successful sign-in does not clear them.', '同一来源地址在 10 分钟内用客户端密钥登录失败多少次后会被拒绝（1–100）。每次失败在 10 分钟后不再计入，登录成功不会清零。', '同じ接続元が 10 分間にクライアントキーでサインインに失敗できる回数です。超えると拒否されます（1〜100）。失敗は 10 分後に数えられなくなり、サインインに成功してもリセットされません。'],
   keyLoginMaxFailedValidation: ['The failed sign-in limit must be an integer between 1 and 100.', '登录失败次数上限须为 1–100 的整数。', 'サインイン失敗の上限は 1〜100 の整数にしてください。'],
   keyPanelExpiry: ['Expires', '有效期', '有効期限'],
   keyPanelNeverExpires: ['Never', '永不过期', '無期限'],

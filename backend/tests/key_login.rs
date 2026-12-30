@@ -297,7 +297,7 @@ async fn the_panel_names_the_retention_window_its_figures_cover() {
 }
 
 #[tokio::test]
-async fn failed_sign_ins_are_limited_per_address_until_a_sign_in_succeeds() {
+async fn failed_sign_ins_are_limited_per_address_and_a_success_does_not_clear_them() {
     let (_directory, base, store, _database) = harness().await;
     let valid = store
         .create_client_key_with_mcp(key("valid", &["m"]), None, None)
@@ -312,20 +312,33 @@ async fn failed_sign_ins_are_limited_per_address_until_a_sign_in_succeeds() {
             "attempt {attempt}"
         );
     }
-    // A success clears the address's failures.
-    let (status, _) = sign_in(&base, &valid.plaintext).await;
-    assert_eq!(status, reqwest::StatusCode::OK);
-    for _ in 0..4 {
-        assert_eq!(
-            sign_in(&base, "sk-wrong").await.0,
-            reqwest::StatusCode::UNAUTHORIZED
-        );
-    }
+    // A valid key still signs in, and its success leaves the address's
+    // failures where they are: one more wrong key reaches the limit.
     assert_eq!(
         sign_in(&base, &valid.plaintext).await.0,
         reqwest::StatusCode::OK
     );
+    assert_eq!(
+        sign_in(&base, "sk-wrong").await.0,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    // A blocked address is refused before its key is judged, even for a
+    // valid key, and the refusal names its reason.
+    let (status, body) = sign_in(&base, &valid.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(
+        body,
+        json!({"error":{"message":"too many key login attempts","code":"key_login_blocked"}})
+    );
+}
 
+#[tokio::test]
+async fn the_limit_is_the_administrator_s_setting_and_is_validated() {
+    let (_directory, base, store, _database) = harness().await;
+    let valid = store
+        .create_client_key_with_mcp(key("valid", &["m"]), None, None)
+        .await
+        .unwrap();
     store
         .set_setting("key_login_max_failed", &json!(2))
         .await
@@ -336,14 +349,9 @@ async fn failed_sign_ins_are_limited_per_address_until_a_sign_in_succeeds() {
             reqwest::StatusCode::UNAUTHORIZED
         );
     }
-    // A blocked address is refused before its key is judged, even for a
-    // valid key, and the refusal names its reason.
     let (status, body) = sign_in(&base, &valid.plaintext).await;
     assert_eq!(status, reqwest::StatusCode::TOO_MANY_REQUESTS, "{body}");
-    assert_eq!(
-        body,
-        json!({"error":{"message":"too many key login attempts","code":"key_login_blocked"}})
-    );
+    assert_eq!(body["error"]["code"], "key_login_blocked");
 
     // The limit is validated where every workspace setting is.
     for rejected in [json!(0), json!(101), json!("many")] {
@@ -354,10 +362,16 @@ async fn failed_sign_ins_are_limited_per_address_until_a_sign_in_succeeds() {
                 .is_err()
         );
     }
+    // A raised limit admits the address again without waiting for its
+    // failures to age out.
     store
         .set_setting("key_login_max_failed", &json!(100))
         .await
         .unwrap();
+    assert_eq!(
+        sign_in(&base, &valid.plaintext).await.0,
+        reqwest::StatusCode::OK
+    );
 }
 
 #[tokio::test]
