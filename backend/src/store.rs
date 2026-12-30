@@ -1846,6 +1846,31 @@ impl Store {
         }
         // Reconcile addresses first so a removed key cannot be replaced and a
         // newly inserted duplicate is visible in the same transaction.
+        // The replacement checks and the model scopes below read one copy of
+        // the provider's keys, each decrypted once: replacing many keys no
+        // longer rescans and decrypts the whole address for every one of
+        // them while the write transaction is open.
+        let mut stored: Vec<(i64, i64, Zeroizing<String>)> = Vec::new();
+        if !replacements.is_empty() || !key_scopes.is_empty() {
+            let rows = sqlx::query(
+                "SELECT id, endpoint_id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
+            )
+            .bind(id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            for row in rows {
+                let endpoint_id: Option<i64> = row.get("endpoint_id");
+                stored.push((
+                    row.get("id"),
+                    endpoint_id.unwrap_or(0),
+                    key_store.decrypt(
+                        &row.get::<String, _>("nonce"),
+                        &row.get::<String, _>("ciphertext"),
+                    )?,
+                ));
+            }
+        }
         let mut replaced = HashSet::new();
         for change in replacements {
             let secret = change.secret.trim();
@@ -1855,45 +1880,39 @@ impl Store {
             {
                 return Err("invalid provider key replacement".into());
             }
-            let rows = sqlx::query("SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND COALESCE(endpoint_id, 0) = (SELECT COALESCE(endpoint_id, 0) FROM provider_keys WHERE id = ? AND provider_id = ?)")
-                .bind(id).bind(change.key_id).bind(id).fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
-            if rows.is_empty() {
-                return Err("provider key address was removed".into());
-            }
-            for row in rows {
-                if row.get::<i64, _>("id") != change.key_id
-                    && key_store
-                        .decrypt(row.get("nonce"), row.get("ciphertext"))?
-                        .as_str()
-                        == secret
-                {
-                    return Err("duplicate provider key on this address".into());
-                }
+            let address = match stored
+                .iter()
+                .find(|(key_id, _, _)| *key_id == change.key_id)
+            {
+                Some((_, address, _)) => *address,
+                None => return Err("provider key address was removed".into()),
+            };
+            if stored.iter().any(|(key_id, endpoint_id, existing)| {
+                *key_id != change.key_id && *endpoint_id == address && existing.as_str() == secret
+            }) {
+                return Err("duplicate provider key on this address".into());
             }
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
             sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
                 .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut tx).await.map_err(|e| e.to_string())?;
+            if let Some((_, _, existing)) = stored
+                .iter_mut()
+                .find(|(key_id, _, _)| *key_id == change.key_id)
+            {
+                *existing = Zeroizing::new(secret.to_string());
+            }
         }
         if !key_scopes.is_empty() {
-            let keys = sqlx::query(
-                "SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
-            )
-            .bind(id)
-            .fetch_all(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            for row in keys {
-                let secret = key_store.decrypt(
-                    &row.get::<String, _>("nonce"),
-                    &row.get::<String, _>("ciphertext"),
-                )?;
-                if let Some((_, models)) = key_scopes
-                    .iter()
-                    .find(|(key, _)| key.as_str() == secret.as_str())
-                {
+            // The first scope listed for a secret is the one that applies.
+            let mut scopes = std::collections::HashMap::with_capacity(key_scopes.len());
+            for (secret, models) in key_scopes {
+                scopes.entry(secret.as_str()).or_insert(models.as_slice());
+            }
+            for (key_id, _, secret) in &stored {
+                if let Some(models) = scopes.get(secret.as_str()) {
                     sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ?")
                         .bind(serde_json::to_string(models).map_err(|e| e.to_string())?)
-                        .bind(row.get::<i64, _>("id"))
+                        .bind(*key_id)
                         .execute(&mut tx)
                         .await
                         .map_err(|e| e.to_string())?;
