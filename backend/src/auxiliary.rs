@@ -98,6 +98,72 @@ struct TaskRow {
     endpoint: Option<String>,
 }
 
+#[derive(Debug)]
+enum BoundedBodyError {
+    Read,
+    TooLarge,
+}
+
+struct TaskBindingGuard {
+    store: Store,
+    task_id: String,
+    armed: bool,
+}
+
+impl TaskBindingGuard {
+    fn new(store: Store, task_id: String) -> Self {
+        Self {
+            store,
+            task_id,
+            armed: true,
+        }
+    }
+
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+
+    async fn rollback(&mut self) {
+        let _ = sqlx::query("DELETE FROM auxiliary_tasks WHERE task_id = ?")
+            .bind(&self.task_id)
+            .execute(&self.store.pool)
+            .await;
+        self.armed = false;
+    }
+}
+
+impl Drop for TaskBindingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pool = self.store.pool.clone();
+        let task_id = self.task_id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = sqlx::query("DELETE FROM auxiliary_tasks WHERE task_id = ?")
+                    .bind(task_id)
+                    .execute(&pool)
+                    .await;
+            });
+        }
+    }
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| BoundedBodyError::Read)? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(BoundedBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 async fn json_body(body: Bytes) -> Result<Value, Box<Response>> {
     serde_json::from_slice(&body)
         .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body")))
@@ -520,20 +586,20 @@ async fn insert_task(
     Ok(task_id)
 }
 fn extract_task_id(value: &Value) -> Option<String> {
-    let candidate = value
-        .get("id")
-        .or_else(|| value.get("task_id"))
-        .or_else(|| value.get("data"));
-    match candidate {
-        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
-        Some(data) => data
-            .get("task_id")
-            .or_else(|| data.get("id"))
+    let valid = |value: Option<&Value>| {
+        value
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
-            .map(str::to_owned),
-        _ => None,
-    }
+            .map(str::to_owned)
+    };
+    valid(value.get("id"))
+        .or_else(|| valid(value.get("task_id")))
+        .or_else(|| {
+            let data = value.get("data")?;
+            valid(Some(data))
+                .or_else(|| valid(data.get("task_id")))
+                .or_else(|| valid(data.get("id")))
+        })
 }
 
 // Treat the upstream identifier as one opaque segment, never as URL syntax.
@@ -657,6 +723,20 @@ fn passthrough(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -
     response
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response unavailable"))
+}
+async fn binary_passthrough(
+    status: StatusCode,
+    content_type: Option<&str>,
+    response: reqwest::Response,
+) -> Response {
+    let mut builder = Response::builder().status(status);
+    if let Some(content_type) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, content_type);
+    }
+    match builder.body(axum::body::Body::from_stream(response.bytes_stream())) {
+        Ok(response) => response,
+        Err(_) => error(StatusCode::BAD_GATEWAY, "upstream response unavailable"),
+    }
 }
 fn build_request(
     client: &reqwest::Client,
@@ -1232,16 +1312,44 @@ async fn forward(
                             .and_then(|value| value.parse::<u64>().ok())
                             .unwrap_or(0)
                             .min(snapshot.retry_after_cap_seconds);
-                        let bytes = response.bytes().await.unwrap_or_default().to_vec();
-                        // 407 is retryable only through a pool entry (proxy-auth
-                        // fault → rotate nodes); a direct upstream's 407 keeps
-                        // passing through verbatim.
                         let retry = matches!(
                             status.as_u16(),
                             429 | 408 | 500 | 502 | 503 | 504 | 401 | 403
                         ) || (selection.entry_id.is_some() && status.as_u16() == 407);
                         let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
-                        let error = crate::relay::http_attempt_error(
+                        if !retry && !endpoint_unsupported {
+                            let error = crate::relay::http_attempt_error(
+                                status,
+                                &prepared.path,
+                                None,
+                                [&secret, &token],
+                            );
+                            record_attempt(
+                                &state,
+                                crate::observability::NewAttempt {
+                                    request_id: &request_id,
+                                    provider_id: Some(provider.id),
+                                    provider_key_id: Some(key_id),
+                                    model,
+                                    status: "failed",
+                                    error: Some(&error),
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                },
+                            )
+                            .await;
+                            let _ = guard.complete("failed", 0, 0, None).await;
+                            return binary_passthrough(status, content_type.as_deref(), response)
+                                .await;
+                        }
+                        let bytes = crate::relay::read_http_error_body(response)
+                            .await
+                            .unwrap_or_default();
+                        // 407 is retryable only through a pool entry (proxy-auth
+                        // fault → rotate nodes); a direct upstream's 407 keeps
+                        // passing through verbatim.
+                        let diagnostic = crate::relay::http_attempt_error(
                             status,
                             &prepared.path,
                             snapshot.log_bodies.then_some(bytes.as_slice()),
@@ -1259,7 +1367,7 @@ async fn forward(
                                 } else {
                                     "failed"
                                 },
-                                error: Some(&error),
+                                error: Some(&diagnostic),
                                 input_tokens: 0,
                                 output_tokens: 0,
                                 latency_ms: attempt_started.elapsed().as_millis() as i64,
@@ -1293,15 +1401,95 @@ async fn forward(
                         if endpoint_unsupported {
                             continue 'addresses;
                         }
-                        // Terminal upstream errors pass through verbatim so clients
-                        // see the provider's own status and error body.
                         let _ = guard.complete("failed", 0, 0, None).await;
-                        return passthrough(status, content_type.as_deref(), bytes);
+                        return error(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream error response unavailable",
+                        );
                     }
-                    let bytes = match response.bytes().await {
-                        Ok(bytes) => bytes.to_vec(),
-                        Err(_) => {
-                            retryable_failure = true;
+                    if prepared.task_kind.is_none()
+                        && !content_type
+                            .as_deref()
+                            .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
+                    {
+                        if let Some(route) = route {
+                            state.routing_stats.record(
+                                route.id,
+                                provider.id,
+                                model,
+                                true,
+                                first_byte_ms,
+                            );
+                        }
+                        record_attempt(
+                            &state,
+                            crate::observability::NewAttempt {
+                                request_id: &request_id,
+                                provider_id: Some(provider.id),
+                                provider_key_id: Some(key_id),
+                                model,
+                                status: "success",
+                                error: None,
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                latency_ms: attempt_started.elapsed().as_millis() as i64,
+                            },
+                        )
+                        .await;
+                        if guard.complete("success", 0, 0, Some(0)).await.is_err() {
+                            return error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "request settlement unavailable",
+                            );
+                        }
+                        return binary_passthrough(
+                            StatusCode::OK,
+                            content_type.as_deref(),
+                            response,
+                        )
+                        .await;
+                    }
+                    let bytes = match read_bounded_body(
+                        response,
+                        crate::stream_capture::RESPONSE_LIMIT,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(cause) => {
+                            if prepared.task_kind.is_some() {
+                                let reason = match cause {
+                                    BoundedBodyError::Read => {
+                                        "upstream task response body was interrupted; task may already exist"
+                                    }
+                                    BoundedBodyError::TooLarge => {
+                                        "upstream task response exceeded the size limit; task may already exist"
+                                    }
+                                };
+                                record_attempt(
+                                    &state,
+                                    crate::observability::NewAttempt {
+                                        request_id: &request_id,
+                                        provider_id: Some(provider.id),
+                                        provider_key_id: Some(key_id),
+                                        model,
+                                        status: "failed",
+                                        error: Some(reason),
+                                        input_tokens: 0,
+                                        output_tokens: 0,
+                                        latency_ms: attempt_started.elapsed().as_millis() as i64,
+                                    },
+                                )
+                                .await;
+                                let _ = guard.complete("failed", 0, 0, None).await;
+                                return error(StatusCode::BAD_GATEWAY, reason);
+                            }
+                            let reason = match cause {
+                                BoundedBodyError::Read => "upstream response body was interrupted",
+                                BoundedBodyError::TooLarge => {
+                                    "upstream response exceeded the size limit"
+                                }
+                            };
                             if let Some(route) = route {
                                 state.routing_stats.record(
                                     route.id,
@@ -1318,20 +1506,22 @@ async fn forward(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
-                                    status: "retry",
-                                    error: Some("upstream body unavailable"),
+                                    status: "failed",
+                                    error: Some(reason),
                                     input_tokens: 0,
                                     output_tokens: 0,
                                     latency_ms: attempt_started.elapsed().as_millis() as i64,
                                 },
                             )
                             .await;
-                            continue 'addresses;
+                            let _ = guard.complete("failed", 0, 0, None).await;
+                            return error(StatusCode::BAD_GATEWAY, reason);
                         }
                     };
                     let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
                     // The upstream may already have started a billable job. A
                     // binding error is terminal and must never resubmit it.
+                    let mut binding_guard = None;
                     let mut binding = if let Some(kind) = prepared.task_kind {
                         match value.as_ref().and_then(extract_task_id) {
                             None => Err((
@@ -1352,7 +1542,13 @@ async fn forward(
                                 model,
                             )
                             .await
-                            .map(|task_id| Some((id, task_id)))
+                            .map(|task_id| {
+                                binding_guard = Some(TaskBindingGuard::new(
+                                    state.store.clone(),
+                                    task_id.clone(),
+                                ));
+                                Some((id, task_id))
+                            })
                             .map_err(|cause| {
                                 eprintln!("task binding failed for {request_id}: {cause}");
                                 (
@@ -1423,6 +1619,9 @@ async fn forward(
                         .await
                         .is_err()
                     {
+                        if let Some(binding_guard) = binding_guard.as_mut() {
+                            binding_guard.rollback().await;
+                        }
                         return error(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "request settlement unavailable",
@@ -1430,7 +1629,12 @@ async fn forward(
                     }
                     let mapping = match binding {
                         Ok(mapping) => mapping,
-                        Err((status, message)) => return error(status, message),
+                        Err((status, message)) => {
+                            if let Some(binding_guard) = binding_guard.as_mut() {
+                                binding_guard.rollback().await;
+                            }
+                            return error(status, message);
+                        }
                     };
                     let bytes = if let Some(mapping) = mapping {
                         let value = value.as_mut().expect("task response JSON");
@@ -1462,6 +1666,9 @@ async fn forward(
                                 &crate::relay::capped_body(&String::from_utf8_lossy(&bytes)),
                             )
                             .await;
+                    }
+                    if let Some(binding_guard) = binding_guard.as_mut() {
+                        binding_guard.keep();
                     }
                     return passthrough(StatusCode::OK, content_type.as_deref(), bytes);
                 }

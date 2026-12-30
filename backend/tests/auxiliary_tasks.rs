@@ -392,6 +392,32 @@ async fn task_binding_write_failure_is_not_a_successful_submit() {
 }
 
 #[tokio::test]
+async fn invalid_usage_rolls_back_an_inserted_task_binding() {
+    let gateway = Gateway::new().await;
+    let address = serve(Router::new().fallback(any(|| async {
+        axum::Json(
+            json!({"id":"task-invalid-usage","usage":{"prompt_tokens":-1,"completion_tokens":2}}),
+        )
+    })))
+    .await;
+    gateway.provider(address, "video-a").await;
+    let response = gateway
+        .client
+        .post(format!("{}/v1/videos", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"video-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auxiliary_tasks")
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap();
+    assert_eq!(tasks, 0);
+}
+
+#[tokio::test]
 async fn invalid_async_task_identifier_charges_usage_but_records_failure() {
     let gateway = Gateway::new().await;
     let address = serve(Router::new().fallback(any(|| async {
