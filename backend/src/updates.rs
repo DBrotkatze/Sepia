@@ -111,6 +111,27 @@ pub(crate) fn validate_provider_endpoint(
 }
 
 impl Store {
+    /// `group` names a channel group a provider can be on: a built-in one, or
+    /// one saved in the console. Read in the caller's transaction, so a group
+    /// deleted meanwhile is not assigned either.
+    pub(crate) async fn ensure_channel_group_tx(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        group: &str,
+    ) -> Result<(), String> {
+        if crate::policy::is_builtin_channel_group(group) {
+            return Ok(());
+        }
+        let saved = sqlx::query("SELECT id FROM channel_groups WHERE id = ?")
+            .bind(group)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if saved.is_none() {
+            return Err("channel group not found".into());
+        }
+        Ok(())
+    }
+
     pub async fn update_provider(&self, input: ProviderUpdate<'_>) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
@@ -135,6 +156,17 @@ impl Store {
             rewrite,
         } = input;
         validate_provider_fields(name, endpoint, models, plugin_id, mode)?;
+        // A provider moves only onto a channel group that exists. One on a
+        // group that is gone stays on it through an edit that keeps it there.
+        let stored_group: Option<String> =
+            sqlx::query_scalar("SELECT group_id FROM providers WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if stored_group.as_deref() != Some(group) {
+            Self::ensure_channel_group_tx(tx, group).await?;
+        }
         sqlx::query(
             "UPDATE providers SET name = ?, protocol = ?, endpoint = ?, group_id = ?, enabled = ?, plugin_id = ?, mode = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ?, proxy_pool_id = ? WHERE id = ?",
         )

@@ -1251,6 +1251,7 @@ impl Store {
             .execute(&mut *transaction)
             .await
             .map_err(|e| e.to_string())?;
+        Self::ensure_channel_group_tx(transaction, group).await?;
         let endpoint = input.endpoint.trim_end_matches('/');
         let headers_json =
             serde_json::to_string(&input.rewrite.headers).map_err(|e| e.to_string())?;
