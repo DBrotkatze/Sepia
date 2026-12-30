@@ -40,6 +40,8 @@ const draft = (overrides = {}) => ({
   keepWeekly: '4',
   keepMonthly: '12',
   capGiB: '10',
+  originalMaxBytes: 10 * 1024 ** 3,
+  capEdited: false,
   ...overrides,
 })
 
@@ -80,10 +82,33 @@ test('schedule draft serializes to the gateway wire shape', () => {
     keepWeekly: '8',
     keepMonthly: '24',
     capGiB: '5',
+    originalMaxBytes: 5 * 1024 ** 3,
+    capEdited: false,
   })
   assert.deepEqual(backupConfigRequest(draft({ dailyTime: ' 02:00 ' })), {
     request: { enabled: true, daily_time: '02:00', include_bodies: false, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, max_bytes: 10 * 1024 ** 3 },
   })
+})
+
+for (const gib of [1.25, 0.5]) {
+  test(`changing only the backup time preserves the exact ${gib} GiB cap`, () => {
+    const { config } = parseBackupStatus({ config: { max_bytes: gib * 1024 ** 3 } })
+    const schedule = scheduleDraft(config)
+    assert.equal(schedule.capGiB, '1')
+    assert.deepEqual(backupConfigRequest({ ...schedule, dailyTime: '03:15' }), {
+      request: { ...config, daily_time: '03:15' },
+    })
+  })
+}
+
+test('editing the backup cap replaces the original bytes even when re-entering the displayed value', () => {
+  const { config } = parseBackupStatus({ config: { max_bytes: 1.25 * 1024 ** 3 } })
+  const schedule = scheduleDraft(config)
+  for (const capGiB of ['2', '1']) {
+    assert.deepEqual(backupConfigRequest({ ...schedule, capGiB, capEdited: true }), {
+      request: { ...config, max_bytes: Number(capGiB) * 1024 ** 3 },
+    })
+  }
 })
 
 test('schedule draft rejects impossible time, retention and capacity', () => {
@@ -92,9 +117,9 @@ test('schedule draft rejects impossible time, retention and capacity', () => {
   assert.deepEqual(backupConfigRequest(draft({ keepDaily: '367' })), { issue: 'backupRetentionInvalid' })
   assert.deepEqual(backupConfigRequest(draft({ keepWeekly: '105' })), { issue: 'backupRetentionInvalid' })
   assert.deepEqual(backupConfigRequest(draft({ keepMonthly: '121' })), { issue: 'backupRetentionInvalid' })
-  assert.deepEqual(backupConfigRequest(draft({ capGiB: '0' })), { issue: 'backupCapInvalid' })
-  assert.deepEqual(backupConfigRequest(draft({ capGiB: '1.5' })), { issue: 'backupCapInvalid' })
-  assert.deepEqual(backupConfigRequest(draft({ capGiB: '' })), { issue: 'backupCapInvalid' })
+  for (const capGiB of ['0', '1.5', '']) {
+    assert.deepEqual(backupConfigRequest(draft({ capGiB, capEdited: true })), { issue: 'backupCapInvalid' })
+  }
   // A blank, negative or non-numeric count is reported here, never sent as
   // a value the gateway can only reject.
   for (const field of ['keepDaily', 'keepWeekly', 'keepMonthly']) {

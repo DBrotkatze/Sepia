@@ -119,6 +119,8 @@ export type BackupScheduleDraft = {
   keepWeekly: string
   keepMonthly: string
   capGiB: string
+  originalMaxBytes: number
+  capEdited: boolean
 }
 
 /** A destination being edited. Credentials and usernames stay empty on an
@@ -323,6 +325,8 @@ export function scheduleDraft(config: BackupConfig): BackupScheduleDraft {
     keepWeekly: String(config.keep_weekly),
     keepMonthly: String(config.keep_monthly),
     capGiB: String(Math.max(1, Math.round(config.max_bytes / GIB))),
+    originalMaxBytes: config.max_bytes,
+    capEdited: false,
   }
 }
 
@@ -345,8 +349,13 @@ export function backupConfigRequest(
   ) {
     return { issue: 'backupRetentionInvalid' }
   }
-  const capGiB = wholeNumber(draft.capGiB)
-  if (capGiB === null || capGiB < 1 || capGiB > 1024) return { issue: 'backupCapInvalid' }
+  // The whole-GiB field can only approximate an existing byte limit.
+  let maxBytes = draft.originalMaxBytes
+  if (draft.capEdited) {
+    const capGiB = wholeNumber(draft.capGiB)
+    if (capGiB === null || capGiB < 1 || capGiB > 1024) return { issue: 'backupCapInvalid' }
+    maxBytes = capGiB * GIB
+  }
   return {
     request: {
       enabled: draft.enabled,
@@ -355,7 +364,7 @@ export function backupConfigRequest(
       keep_daily: keepDaily,
       keep_weekly: keepWeekly,
       keep_monthly: keepMonthly,
-      max_bytes: capGiB * GIB,
+      max_bytes: maxBytes,
     },
   }
 }

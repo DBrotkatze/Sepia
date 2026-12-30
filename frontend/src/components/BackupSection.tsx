@@ -435,7 +435,7 @@ export function BackupSection() {
                 value={draft.capGiB}
                 hint={t('backupCapHint')}
                 autoComplete="off"
-                onChange={(next) => setDraft({ ...draft, capGiB: next })}
+                onChange={(next) => setDraft({ ...draft, capGiB: next, capEdited: true })}
               />
               <Field label={t('backupKeepDaily')} value={draft.keepDaily} autoComplete="off" onChange={(next) => setDraft({ ...draft, keepDaily: next })} />
               <Field label={t('backupKeepWeekly')} value={draft.keepWeekly} autoComplete="off" onChange={(next) => setDraft({ ...draft, keepWeekly: next })} />
