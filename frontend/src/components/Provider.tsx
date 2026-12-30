@@ -75,7 +75,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   // request and the dialog reads the job's progress until it ends.
   const [modelSyncJob, setModelSyncJob] = useState<ModelSyncJob | null>(null)
   const [modelDraft, setModelDraft] = useState('')
-  const [modelSettingsOpen, setModelSettingsOpen] = useState(false)
+  // null closes the dialog. Expanding a row only reveals its checkboxes:
+  // the saved scope changes on a detection result or an explicit edit.
+  const [expandedScopes, setExpandedScopes] = useState<number[] | null>(null)
+  const modelSettingsOpen = expandedScopes !== null
   const [fetchOpen, setFetchOpen] = useState(false)
   const [fetchQuery, setFetchQuery] = useState('')
   const [fetchResults, setFetchResults] = useState<KeyDetection[]>([])
@@ -92,7 +95,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   useLayoutEffect(() => {
     setRuns([])
     setFetchOpen(false)
-    setModelSettingsOpen(false)
+    setExpandedScopes(null)
     if (!open) return
     const nextType = provider ? protocolOf(provider) : 'openai'
     const drafts = initialDrafts(provider)
@@ -188,17 +191,17 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const detectKeyScope = (key: KeyDraft) => probes.run(key.id, provider?.id ?? null, [key], detectModels, (result) => {
     const scope = result.models && detectedKeyScope(models, result.models)
     setKeyDrafts((current) => current.map((item) => {
-      if (item.id !== key.id || item.models === null) return item
+      if (item.id !== key.id) return item
       if (!scope) return { ...item, error: result.error }
       return { ...item, models: scope, error: scope.length ? null : t('keyScopeNoMatch') }
     }))
   })
   const closeModelSettings = () => {
     for (const { kind } of runs) if (typeof kind === 'number') probes.cancel(kind)
-    setModelSettingsOpen(false)
+    setExpandedScopes(null)
   }
   const limitKeyModels = (key: KeyDraft) => {
-    setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: [], error: null } : item))
+    setExpandedScopes((current) => current && [...current, key.id])
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
     if (canDiscover && (pluginId || address.trim())) void detectKeyScope(key)
   }
@@ -418,6 +421,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const clearKeyScope = (id: number) => {
     probes.cancel(id)
+    setExpandedScopes((current) => current && current.filter((item) => item !== id))
     setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, error: null } : key))
   }
   const submit = async (event: React.FormEvent) => {
@@ -502,7 +506,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       {key.configured && key.value.trim() && <small className="field-hint">{t('keyReplacesStored')}</small>}
       {key.models === null
         ? <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
-        : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setModelSettingsOpen(true)}>{t('keyModelsEdit')}</button></small>}
+        : <small className="field-hint">{t('keyScopeCount', { count: key.models.length })} · <button type="button" className="button text-button key-scope-edit" onClick={() => setExpandedScopes([])}>{t('keyModelsEdit')}</button></small>}
       {key.error && !key.check && <small className="key-scope-error">{key.error}</small>}
     </div>)}</div>
   }
@@ -666,7 +670,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
           <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
           <button type="button" className="button secondary" disabled={busy || !canDiscover} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
-          <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setModelSettingsOpen(true)}><Settings2 size={13} />{t('keyModelScope')}</button>
+          <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setExpandedScopes([])}><Settings2 size={13} />{t('keyModelScope')}</button>
         </div>
         <div className={`model-chip-list ${models.length ? '' : 'is-empty'}`}>
           {models.map((model) => <span className="model-chip" key={model}><code title={model}>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
@@ -792,7 +796,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         return <section className="key-scope-section" key={key.id}>
         <div className="key-scope-section-head"><strong>{mode === 'unified' ? `${t('endpointNumber', { number: addressIndex + 1 })} · ${t('apiKeyNumber', { number: index + 1 })}` : t('apiKeyNumber', { number: index + 1 })}</strong></div>
         {key.error && <small className="key-scope-error">{key.error}</small>}
-        {key.models === null
+        {key.models === null && !expandedScopes?.includes(key.id)
           ? <div className="key-scope-all-row">
             <small className="field-hint">{key.configured && !key.value.trim() ? t('keyScopeStored') : t('keyScopeAll')}</small>
             {!!models.length && <button type="button" className="button text-button" disabled={detecting} onClick={() => limitKeyModels(key)}>{t('keyScopeLimit')}</button>}

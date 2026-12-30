@@ -152,3 +152,15 @@ test('dropping an endpoint in single mode removes its stored keys once', () => {
   const explicit = planProviderKeySave([storedKey, secondKey], endpointDraftsWithSecond, 'single', [12], true)
   assert.deepEqual(explicit.removed, [12])
 })
+
+test('saving an unchanged unrestricted scope omits the update, an explicit empty selection does not', () => {
+  const provider = mapProvider(remoteProvider)
+  const save = (models) => {
+    const draft = { ...storedKey, storedId: 12, models }
+    const plan = planProviderKeySave([draft], endpointDrafts, 'single', [], true)
+    return providerInput(provider, plan.wireKeys, plan.removed).key_updates
+  }
+  assert.deepEqual(save(null), [])
+  assert.deepEqual(save([]), [{ id: 12, models: [] }])
+  assert.deepEqual(save(['m']), [{ id: 12, models: ['m'] }])
+})
