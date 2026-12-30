@@ -671,23 +671,19 @@ async fn rollup_range(
     .into_iter()
     .map(|row| row.get::<String, _>("hour"))
     .collect();
-    let remember = match kind {
-        DatabaseKind::MySql => "INSERT IGNORE INTO usage_hourly_dirty (hour) VALUES (?)",
-        _ => "INSERT INTO usage_hourly_dirty (hour) VALUES (?) ON CONFLICT (hour) DO NOTHING",
-    };
-    for key in open {
-        sqlx::query(remember)
-            .bind(&key)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    // Replace the markers atomically with the aggregates. Only hours
+    // still holding in-flight requests need another refresh after commit.
+    sqlx::query("DELETE FROM usage_hourly_dirty WHERE hour >= ? AND hour < ?")
+        .bind(&from_key)
+        .bind(&to_key)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| error.to_string())?;
+    remember_dirty_hours(transaction, kind, open).await
 }
 
-/// Remembers whole hours for re-aggregation inside the maintained coverage,
-/// for rows that arrive after their hour was rolled (a replica's backfilled
-/// requests). Callers pass the hours in `hour_key` form.
+/// Marks hours affected by in-flight requests, backfills or history
+/// rewrites for re-aggregation. Callers pass hours in `hour_key` form.
 pub(crate) async fn remember_dirty_hours(
     transaction: &mut DatabaseTransaction<'_>,
     kind: DatabaseKind,
@@ -827,11 +823,6 @@ impl Store {
                 continue;
             }
             rollup_range(&mut transaction, kind, start, start + Duration::hours(1)).await?;
-            sqlx::query("DELETE FROM usage_hourly_dirty WHERE hour = ?")
-                .bind(&key)
-                .execute(&mut transaction)
-                .await
-                .map_err(|error| error.to_string())?;
             transaction
                 .commit()
                 .await
@@ -1170,8 +1161,8 @@ impl Store {
         if hours.is_empty() {
             return Ok(());
         }
-        // The background task may hold the lock: the rows stay as they are
-        // until the next roll of that hour.
+        // Each detach batch persisted its hours, so a read can repair them
+        // if the background task holds the lock too long.
         let Ok(_serial) = tokio::time::timeout(ROLLUP_LOCK_WAIT, self.rollup_lock.lock()).await
         else {
             return Ok(());
@@ -1267,4 +1258,95 @@ pub(crate) async fn clear_usage_rollup(
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod detach_tests {
+    use super::*;
+
+    async fn rolled_request() -> (tempfile::TempDir, Store, DateTime<Utc>) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("detach.db"))
+            .await
+            .unwrap();
+        let hour = floor_hour(Utc::now()) - Duration::hours(2);
+        sqlx::query("INSERT INTO client_keys (id, token_hash, name, models, token_limit, max_amount_micros, rpm, tpm) VALUES (11, '', 'client', '[]', 0, 0, 0, 0)")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO providers (id, name, protocol, endpoint) VALUES (22, 'channel', 'openai', '')")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES ('r', 11, 'openai', 'm', 'success', ?)")
+            .bind(bound(hour)).execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO attempts (request_id, provider_id, model, status, created_at) VALUES ('r', 22, 'm', 'success', ?)")
+            .bind(bound(hour)).execute(&store.pool).await.unwrap();
+        while store.maintain_usage_rollup_step().await.unwrap() {}
+        (directory, store, hour)
+    }
+
+    async fn assert_groups(
+        store: &Store,
+        hour: DateTime<Utc>,
+        dimensions: &[&'static str],
+        expected: &str,
+    ) {
+        let rows = store
+            .rollup_window(
+                dimensions,
+                Some(&bound(hour)),
+                Some(&bound(hour + Duration::hours(1))),
+                Bucket::None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), dimensions.len());
+        for dimension in dimensions {
+            let row = rows.iter().find(|row| row.dimension == *dimension).unwrap();
+            assert_eq!(row.group, expected, "{dimension}");
+        }
+    }
+
+    #[tokio::test]
+    async fn detach_key_survives_a_rollup_lock_timeout() {
+        let (_directory, store, hour) = rolled_request().await;
+        assert_groups(&store, hour, &[KEY], "11").await;
+        let lock = store.rollup_lock.lock().await;
+        assert!(store.delete_client_key(11).await.unwrap());
+        drop(lock);
+        assert_groups(&store, hour, &[KEY], "").await;
+    }
+
+    #[tokio::test]
+    async fn detach_provider_survives_a_rollup_lock_timeout() {
+        let (_directory, store, hour) = rolled_request().await;
+        let dimensions = &[PROVIDER, SERVED_PROVIDER_DIM];
+        assert_groups(&store, hour, dimensions, "22").await;
+        let lock = store.rollup_lock.lock().await;
+        assert!(store.delete_provider(22).await.unwrap());
+        drop(lock);
+        assert_groups(&store, hour, dimensions, "").await;
+    }
+
+    #[tokio::test]
+    async fn detach_refresh_only_clears_settled_hours() {
+        let (_directory, store, hour) = rolled_request().await;
+        let dirty = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_hourly_dirty WHERE hour = ?")
+                .bind(hour_key(hour))
+                .fetch_one(&store.pool)
+                .await
+                .unwrap()
+        };
+        assert!(store.delete_client_key(11).await.unwrap());
+        assert_eq!(dirty().await, 0);
+        sqlx::query("INSERT INTO requests (id, protocol, model, status, created_at) VALUES ('open', 'openai', 'm', 'pending', ?)")
+            .bind(bound(hour)).execute(&store.pool).await.unwrap();
+        assert!(store.delete_provider(22).await.unwrap());
+        assert_eq!(dirty().await, 1);
+        store
+            .finish_request("open", "success", 1, 1, 1)
+            .await
+            .unwrap();
+        assert_groups(&store, hour, &[PROVIDER, SERVED_PROVIDER_DIM], "").await;
+        assert_eq!(dirty().await, 0);
+    }
 }
