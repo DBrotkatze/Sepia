@@ -8,7 +8,7 @@ import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
-import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
+import { detectedKeyScope, planProviderKeySave, providerTestTargets, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 import { copyText } from '../clipboard'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
@@ -154,6 +154,9 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
+  const visibleEndpoints = mode === 'unified' ? endpointDrafts : [firstEndpoint]
+  const visibleKeys = mode === 'unified' ? keyDrafts : firstKeys
+  const testDrafts = providerTestTargets(visibleKeys, visibleEndpoints, !!pluginId)
   const pluginAdapters = plugins.filter((item) => item.enabled && item.events.includes('provider.fetch'))
   const selectedPlugin = pluginAdapters.find((item) => item.id === pluginId)
   const bindingChanged = Boolean(provider && (provider.pluginId || '') !== pluginId)
@@ -337,15 +340,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const toggleSelected = (model: string) => setSelectedModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model])
   const testKeys = async () => {
-    if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
-    if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
-    setKeyDrafts((current) => clearKeyResults(current, 'check'))
-    await probes.run('check', provider?.id ?? null, keyDrafts,
+    if (!testDrafts.length) return
+    setKeyDrafts((current) => clearKeyResults(current, 'check', testDrafts))
+    await probes.run('check', provider?.id ?? null, testDrafts,
       async (key, signal) => {
-        const address = endpointDrafts.find((entry) => entry.id === key.endpointId)
+        const address = visibleEndpoints.find((entry) => entry.id === key.endpointId)
         const started = Date.now()
         try {
-          const discovered = await discoverKey(key, address?.endpoint || endpoint, signal)
+          const discovered = await discoverKey(key, address?.endpoint ?? '', signal)
           const check: KeyCheck = { ok: discovered.length > 0, models: discovered, latency_ms: Date.now() - started, error: discovered.length ? null : t('keyTestNoModels') }
           return { id: key.id, check }
         } catch (cause) {
@@ -386,7 +388,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const reviseKey = (id: number) => {
     probes.revise(id)
     // Cancelling a partial run must not turn its successful subset into a pass.
-    if (testing?.ids.has(id)) setKeyDrafts((current) => clearKeyResults(current, 'check'))
+    if (testing?.ids.has(id)) setKeyDrafts((current) => clearKeyResults(current, 'check', testDrafts))
     if (probing?.ids.has(id)) setKeyDrafts((current) => clearKeyResults(current, 'probe'))
     setFetchResults([])
   }
@@ -430,7 +432,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
     if (!name.trim()) { notify(t('channelNameRequired')); return }
-    if (!provider && !keyDrafts.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
+    if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
     if (mode === 'unified' && endpointDrafts.some((entry) => !entry.endpoint.trim())) { notify(t('endpointRequired')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
@@ -481,7 +483,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         ? t('providerModelSyncCancelledStatus')
         : t('providerModelSyncPartialStatus', { answered: syncStatus.answered, total: syncStatus.total, keys: syncStatus.failed.join(', ') }))
     : (modelSyncRun ? '' : provider?.modelSyncLastError || '')
-  const checks = keyProgress(keyDrafts, 'check', testing)
+  const checks = keyProgress(testDrafts, 'check', testing)
   const inferences = keyProgress(firstKeys, 'probe', probing)
   const { models: fetchUnion, showUnion, failed } = catalogProgress(fetchResults, fetching)
   const visibleUnion = filterModels(fetchUnion, fetchQuery)
@@ -519,12 +521,11 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <InfoTip text={`${t('multipleKeysHint')} ${t('keyScopeHint')}`} />
     </span>
   )
-  const testDrafts = mode === 'single' ? keyDrafts : firstKeys
   const testButton = (
     <button
       type="button"
       className="button text-button"
-      disabled={busy || !canDiscover || (!pluginId && !endpoint.trim()) || (!provider && !testDrafts.some((key) => key.value.trim()))}
+      disabled={busy || !canDiscover || !testDrafts.length}
       onClick={testKeys}
     >
       <Play size={13} />{testing ? t('keyTesting') : t('testKeys')}
@@ -593,7 +594,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
             </div>
           </div>
         )}
-        {(mode === 'unified' ? endpointDrafts : [firstEndpoint]).map((entry, addressIndex) => (
+        {visibleEndpoints.map((entry, addressIndex) => (
           <div className={mode === 'unified' ? 'unified-endpoint-card' : undefined} key={entry.id}>
             {mode === 'unified' && (
               <div className="unified-endpoint-head">
@@ -792,7 +793,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   </Modal>
   <Modal open={modelSettingsOpen} onClose={closeModelSettings} title={t('keyModelsTitle')} description={t('keyModelsSubtitle')} size="nested-dialog model-settings-dialog">
     <div className="model-settings-body">
-      <div className="key-scope-sections">{keyDrafts.map((key) => {
+      <div className="key-scope-sections">{visibleKeys.map((key) => {
         const addressIndex = endpointDrafts.findIndex((entry) => entry.id === key.endpointId)
         const index = keyDrafts.filter((item) => item.endpointId === key.endpointId).findIndex((item) => item.id === key.id)
         const detecting = runs.some((run) => run.kind === key.id)

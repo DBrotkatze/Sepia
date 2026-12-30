@@ -22,6 +22,17 @@ export type ProviderKeyWireDraft = {
   endpointId: number
 }
 
+// Only test rows with a usable address and a stored or newly entered key.
+// A blank secondary address must never fall back to the first address.
+export function providerTestTargets<Key extends ProviderKeyDraftState>(
+  keys: Key[],
+  visibleEndpoints: { id: number; endpoint: string }[],
+  viaPlugin: boolean,
+): Key[] {
+  const ids = new Set(visibleEndpoints.filter((entry) => viaPlugin || entry.endpoint.trim()).map((entry) => entry.id))
+  return keys.filter((key) => ids.has(key.endpointId) && (key.storedId !== null || key.value.trim()))
+}
+
 // Typing into a key field only changes the value: a stored key's detected
 // model scope survives both editing and clearing the input back to blank.
 export function updateProviderKeyValue<Check, Probe>(

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { mapProvider, providerInput } from './api.ts'
-import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue } from './key-drafts.ts'
+import { detectedKeyScope, planProviderKeySave, providerTestTargets, updateProviderKeyValue } from './key-drafts.ts'
 
 const remoteProvider = {
   id: 7,
@@ -163,4 +163,17 @@ test('saving an unchanged unrestricted scope omits the update, an explicit empty
   assert.deepEqual(save(null), [])
   assert.deepEqual(save([]), [{ id: 12, models: [] }])
   assert.deepEqual(save(['m']), [{ id: 12, models: ['m'] }])
+})
+
+test('batch tests use visible addresses and skip empty new rows and unbound addresses', () => {
+  const second = { ...addedKey, id: 3, endpointId: 200 }
+  const blank = { ...addedKey, id: 4, value: '  ' }
+  const rows = [storedKey, addedKey, second, blank]
+  const targets = (visible, plugin = false) => providerTestTargets(rows, visible, plugin).map((row) => row.id)
+  assert.deepEqual(targets(endpointDraftsWithSecond), [1, 2, 3])
+  assert.deepEqual(targets(endpointDrafts), [1, 2])
+  assert.deepEqual(providerTestTargets([second, blank], endpointDrafts, false), [])
+  const incomplete = [...endpointDrafts, { id: 200, endpoint: '  ' }]
+  assert.deepEqual(targets(incomplete), [1, 2])
+  assert.deepEqual(targets(incomplete, true), [1, 2, 3])
 })
