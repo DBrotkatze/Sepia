@@ -538,6 +538,79 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
     assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
 }
 
+#[tokio::test]
+async fn startup_recovery_closes_orphaned_realtime_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("orphaned-realtime.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = external_pool(directory.path(), "orphaned-realtime.db").await;
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "realtime recovery".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap();
+    let request = store
+        .begin_request(key.id, ProviderProtocol::OpenAI, "realtime")
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO realtime_sessions (id, request_id, transport, protocol, model, status, started_at) VALUES ('connecting-session', ?, 'websocket', 'generic', 'realtime', 'connecting', '2026-12-30T00:00:00Z'), ('open-session', ?, 'websocket', 'generic', 'realtime', 'open', '2026-12-30T00:00:00Z'), ('closed-session', ?, 'websocket', 'generic', 'realtime', 'success', '2026-12-30T00:00:00Z')")
+        .bind(&request)
+        .bind(&request)
+        .bind(&request)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let restarted = Store::connect(&path).await.unwrap();
+    assert_eq!(
+        restarted
+            .recover_orphaned_realtime_sessions()
+            .await
+            .unwrap(),
+        2
+    );
+    let rows =
+        sqlx::query("SELECT id, status, close_reason, ended_at FROM realtime_sessions ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let statuses: std::collections::HashMap<String, (String, Option<String>, Option<String>)> =
+        rows.iter()
+            .map(|row| {
+                (
+                    row.get("id"),
+                    (
+                        row.get("status"),
+                        row.get("close_reason"),
+                        row.get("ended_at"),
+                    ),
+                )
+            })
+            .collect();
+    for id in ["connecting-session", "open-session"] {
+        let (status, reason, ended_at) = statuses.get(id).unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(reason.as_deref(), Some("gateway_restarted"));
+        assert!(ended_at.is_some());
+    }
+    assert_eq!(statuses["closed-session"].0, "success");
+    assert_eq!(
+        restarted
+            .recover_orphaned_realtime_sessions()
+            .await
+            .unwrap(),
+        0
+    );
+}
+
 /// A sweep re-reads the retention setting between batches (issue #27): after
 /// the operator switches the history back to "keep forever", a running sweep
 /// stops at its next batch instead of finishing the old cutoff's work.

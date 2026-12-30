@@ -226,6 +226,10 @@ async fn start_gateway(
         .await
         .map_err(|_| "orphaned request recovery failed")?;
     store
+        .recover_orphaned_realtime_sessions()
+        .await
+        .map_err(|_| "orphaned realtime session recovery failed")?;
+    store
         .recover_orphaned_responses()
         .await
         .map_err(|_| "orphaned response recovery failed")?;
