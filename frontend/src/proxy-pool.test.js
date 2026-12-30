@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  createProxySubscriptionLoader,
   emptyProxyEntryDraft,
   emptyProxyPoolDraft,
   mapProxyEntry,
@@ -161,6 +162,64 @@ test('subscription refresh jobs follow the wire shape and name the running phase
   // itself: that is the old synchronous success, already ended.
   assert.deepEqual(mapProxySubscriptionRefreshAnswer(subscription), { subscriptionId: 4, poolId: 1, startedAt: null, phase: 'done', bytesDone: 0, bytesTotal: 0, result: subscription, error: '' })
 })
+
+test('a delayed failure snapshot cannot replace the successful retry', async () => {
+  const job = mapProxySubscriptionRefresh({ subscription_id: 12, pool_id: 2, phase: 'failed', error: 'HTTP 503' })
+  const old = Promise.withResolvers()
+  const updates = []
+  const notices = []
+  let reads = 0
+  const loader = createProxySubscriptionLoader(
+    async () => ++reads === 1 ? old.promise : [{ last_imported: 8, last_error: '' }],
+    (poolId, [row]) => updates.push([poolId, row.lastImported, row.lastError]),
+  )
+  loader.reportFailure(job, (error) => notices.push(error))
+  assert.deepEqual(notices, ['HTTP 503'])
+  assert.equal(reads, 1)
+  await loader.load(2)
+  old.resolve([{ last_imported: 0, last_error: 'HTTP 503' }])
+  await new Promise(setImmediate)
+  assert.deepEqual(updates, [[2, 8, '']])
+})
+
+for (const error of ['HTTP 503', '']) {
+  for (const unavailable of ['subscriptions', 'entries']) {
+    test(`failed job keeps ${error || 'fallback'} when ${unavailable} would return 502`, async () => {
+      const requests = []
+      const notices = []
+      const updates = []
+      const loader = createProxySubscriptionLoader(async (path) => {
+        requests.push(path)
+        if (path.endsWith('/' + unavailable)) throw new Error('HTTP 502')
+        return [{ last_imported: 0, last_skipped: 0 }]
+      }, (poolId, [row]) => updates.push([poolId, row.lastImported, row.lastSkipped]))
+      const job = mapProxySubscriptionRefresh({ subscription_id: 12, pool_id: 2, phase: 'failed', error })
+      loader.reportFailure(job, (message) => notices.push(message || 'fallback'))
+      await new Promise(setImmediate)
+      assert.deepEqual(requests, ['/api/v1/proxy-pools/2/subscriptions'])
+      assert.deepEqual(notices, [error || 'fallback'])
+      assert.deepEqual(updates, unavailable === 'entries' ? [[2, 0, 0]] : [])
+    })
+  }
+}
+
+test('subscription reads ignore superseded errors only within the same pool', async () => {
+  const old = Promise.withResolvers()
+  const other = Promise.withResolvers()
+  const current = Promise.withResolvers()
+  const pending = [old, other, current]
+  const loader = createProxySubscriptionLoader(() => pending.shift().promise, () => {})
+  const first = loader.load(2)
+  const independent = loader.load(3)
+  const next = loader.load(2)
+  old.reject(new Error('stale'))
+  await first
+  other.reject(new Error('other pool'))
+  await assert.rejects(independent, /other pool/)
+  current.reject(new Error('current'))
+  await assert.rejects(next, /current/)
+})
+
 test('import body validation only requires non-empty pasted links', () => {
   assert.equal(validateProxyImportBody('   ').key, 'proxyImportBodyRequired')
   assert.equal(validateProxyImportBody('').key, 'proxyImportBodyRequired')

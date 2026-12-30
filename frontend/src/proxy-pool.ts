@@ -196,6 +196,33 @@ export function mapProxySubscriptionRefreshAnswer(raw: ApiProxyRefreshJob | ApiP
 // A refresh is still running until its nodes were merged, a failure was recorded, or it was cancelled.
 export const proxySubscriptionRefreshRunning = (job: ProxySubscriptionRefresh) => job.phase === 'downloading' || job.phase === 'parsing' || job.phase === 'merging'
 
+export function createProxySubscriptionLoader(
+  read: (path: string) => Promise<ApiProxySubscription[]>,
+  apply: (poolId: number, rows: ProxySubscription[]) => void,
+) {
+  // Full pool reads and failed-job snapshots compete for the same rows.
+  const latest = new Map<number, number>()
+  const load = async (poolId: number) => {
+    const sequence = (latest.get(poolId) ?? 0) + 1
+    latest.set(poolId, sequence)
+    try {
+      const rows = await read(`/api/v1/proxy-pools/${poolId}/subscriptions`)
+      if (latest.get(poolId) === sequence) apply(poolId, rows.map(mapProxySubscription))
+    } catch (cause) {
+      if (latest.get(poolId) === sequence) throw cause
+    }
+  }
+  return {
+    load,
+    reportFailure(job: ProxySubscriptionRefresh, report: (error: string) => void) {
+      // The gateway updated the row. Never delay retry or replace the job error
+      // with an error from this best-effort read.
+      if (job.phase === 'failed') void load(job.poolId).catch(() => {})
+      report(job.error)
+    },
+  }
+}
+
 // What the subscription row shows while a refresh runs: the phase, with the
 // download percentage once the feed announced its size.
 export function proxySubscriptionRefreshProgress(job: ProxySubscriptionRefresh): { key: TranslationKey; percent?: number } {
