@@ -4,7 +4,7 @@
 // apps/web/src/shared/types/dashboard*.ts), MIT License — see
 // frontend/THIRD_PARTY_NOTICES.md. Pure: no React, no DOM.
 import { customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
-import { clientFamily, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
+import { clientFamily, formatCostMicros, formatUsdCents, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
 import type { ApiAnalyticsTotals, ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
 import type { TranslationKey } from './i18n'
@@ -211,11 +211,14 @@ export function formatPercent(value: number | null): string {
   return `${(value * 100).toFixed(value >= 0.9995 ? 0 : 1)}%`
 }
 
+/** Keep extra precision for small charges and match the receipt for larger totals. */
+export function formatOverviewCost(micros: number): string {
+  return micros > 0 && micros < 1_000_000 ? formatCostMicros(micros) : formatUsdCents(micros)
+}
+
 /** Dollars with two decimals for a per-request average; a positive figure never prints as `$0.00`. */
 export function formatPerRequest(micros: number): string {
-  const dollars = micros / 1_000_000
-  if (!(dollars > 0)) return '$0.00'
-  return dollars < 0.005 ? '<$0.01' : `$${dollars.toFixed(2)}`
+  return micros > 0 && micros < 5_000 ? '<$0.01' : formatUsdCents(micros)
 }
 
 /** The exact count behind a compact reading, for titles and accessible names. */
@@ -241,7 +244,7 @@ export function costCaption(costMicros: number, requests: number, priced?: numbe
   const covered = priced !== null && priced !== undefined
   if (covered && priced === 0) return { kind: 'unpriced' }
   if (covered && priced < requests) return { kind: 'partial', priced, total: requests }
-  if (costMicros <= 0) return covered ? { kind: 'per_request', perRequestMicros: 0, priced, total: requests } : { kind: 'unpriced' }
+  if (!covered && costMicros === 0) return { kind: 'unpriced' }
   return {
     kind: 'per_request',
     perRequestMicros: costMicros / (covered ? priced : requests),

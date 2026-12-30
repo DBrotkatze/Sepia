@@ -5,6 +5,7 @@
 // MIT License, Copyright (c) 2026 JUNZE — see frontend/THIRD_PARTY_NOTICES.md.
 
 import type { TranslationKey } from './i18n'
+import { formatUsdCents } from './usage.ts'
 
 /** One already-folded line: a key with its nested models, or a bare model. */
 export type ReceiptItem = {
@@ -89,13 +90,8 @@ const REPOSITORY = 'lingyuins/Sepia'
 
 const COUNT = new Intl.NumberFormat('en')
 const TOKEN_COUNT = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
-const MONEY = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
 
 const DASH = '—'
-
-function money(micros: number): string {
-  return MONEY.format(micros / 1e6)
-}
 
 function tokenCount(value: number): string {
   return TOKEN_COUNT.format(value)
@@ -169,7 +165,7 @@ export function buildReceiptSheet(
     }
   }
   if (input.costPerRequestMicros !== null) {
-    summary.push({ label: t('dashReceiptPerRequest'), value: money(input.costPerRequestMicros) })
+    summary.push({ label: t('dashReceiptPerRequest'), value: formatUsdCents(input.costPerRequestMicros) })
   }
   if (input.pricedRequests !== null && input.pricedRequests !== undefined && input.requests > 0) {
     summary.push({
@@ -186,7 +182,7 @@ export function buildReceiptSheet(
     detail: item.detail,
     model: item.model,
     requests: COUNT.format(item.requests),
-    amount: money(item.costMicros),
+    amount: formatUsdCents(item.costMicros),
     isMuted: item.isMuted,
     models: item.models?.map(line),
   })
@@ -214,7 +210,7 @@ export function buildReceiptSheet(
     tagline: t('dashReceiptTagline'),
     meta,
     totalLabel: t('dashReceiptTotal'),
-    total: money(input.costMicros),
+    total: formatUsdCents(input.costMicros),
     totalNote: t('dashReceiptPriceBasis', { currency: 'USD' }),
     summary,
     itemsHeader: [t('dashReceiptItemsName'), t('dashReceiptItemsQty'), t('dashReceiptItemsAmount')],

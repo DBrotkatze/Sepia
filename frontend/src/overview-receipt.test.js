@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { costCaption, formatOverviewCost, formatPerRequest } from './overview-dashboard.ts'
 import { RECEIPT_CSS, buildReceiptSheet } from './overview-receipt.ts'
 
 // A stand-in translator: the key, plus every substitution it was handed, so a
@@ -53,6 +54,30 @@ test('prints the headline money and per-request figures at two decimals', () => 
   assert.equal(row(sheet.summary, 'dashReceiptFailures').value, '8')
   assert.equal(sheet.totalLabel, 'dashReceiptTotal')
   assert.equal(sheet.totalNote, 'dashReceiptPriceBasis:currency=USD')
+})
+
+test('receipt and dashboard agree on zero, signed amounts and half cents for one priced request', () => {
+  for (const [costMicros, expected] of [
+    [0, '$0.00'],
+    [-1_005_000, '-$1.01'],
+    [1_004_999, '$1.00'],
+    [1_005_000, '$1.01'],
+    [2_675_000, '$2.68'],
+    [12_345_675_000, '$12,345.68'],
+  ]) {
+    const caption = costCaption(costMicros, 1, 1)
+    assert.equal(caption.kind, 'per_request')
+    const sheet = sheetOf({
+      requests: 1, successful: 1, failed: 0, pricedRequests: 1, costMicros,
+      costPerRequestMicros: caption.perRequestMicros,
+      keys: [{ label: 'A', requests: 1, costMicros }],
+    })
+    assert.equal(sheet.total, expected)
+    assert.equal(sheet.keys[0].amount, expected)
+    assert.equal(row(sheet.summary, 'dashReceiptPerRequest').value, expected)
+    assert.equal(formatOverviewCost(costMicros), expected)
+    assert.equal(formatPerRequest(caption.perRequestMicros), expected)
+  }
 })
 
 test('a real zero still prints as $0.00, never as $0', () => {
