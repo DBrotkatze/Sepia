@@ -151,7 +151,7 @@ jobs:
         with:
           pattern: native-*
           path: dist/
-          merge-multiple: true
+          merge-multiple: false
       - &verify-native
         name: Verify all native archive checksums
         id: verified
@@ -165,23 +165,31 @@ jobs:
           set -euo pipefail
           shopt -s dotglob nullglob
           platforms=("$WINDOWS_X64" "$LINUX_X64" "$LINUX_ARM64")
-          entries=(*)
-          [[ ${#entries[@]} -eq $((2 * ${#platforms[@]})) ]]
+          # Keep each matrix upload separate so duplicate names cannot overwrite one another.
+          sources=(*)
+          [[ ${#sources[@]} -eq ${#platforms[@]} ]]
           [[ "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
 
           files=()
           for platform in "${platforms[@]}"; do
+            source_dir="native-$platform"
+            [[ -d "$source_dir" && ! -L "$source_dir" ]]
             archive="sepia-$PACKAGE_VERSION-$platform.tar.gz"
             checksum="$archive.sha256"
-            [[ -f "$archive" && ! -L "$archive" && -f "$checksum" && ! -L "$checksum" ]]
+            (
+              cd -- "$source_dir"
+              entries=(*)
+              [[ ${#entries[@]} -eq 2 ]]
+              [[ -f "$archive" && ! -L "$archive" && -f "$checksum" && ! -L "$checksum" ]]
 
-            # Compare the entire manifest, including its single terminating newline.
-            IFS= read -r line < "$checksum"
-            digest=${line:0:64}
-            [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]]
-            printf '%s  %s\n' "$digest" "$archive" | cmp - "$checksum"
-            sha256sum -c -- "$checksum"
-            files+=("dist/$archive" "dist/$checksum")
+              # Compare the entire manifest, including its single terminating newline.
+              IFS= read -r line < "$checksum"
+              digest=${line:0:64}
+              [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]]
+              printf '%s  %s\n' "$digest" "$archive" | cmp - "$checksum"
+              sha256sum -c -- "$checksum"
+            )
+            files+=("dist/$source_dir/$archive" "dist/$source_dir/$checksum")
           done
           {
             echo 'files<<EOF'
@@ -453,7 +461,7 @@ jobs:
         with:
           pattern: native-*
           path: dist/
-          merge-multiple: true
+          merge-multiple: false
       - *verify-native
       - uses: softprops/action-gh-release@v3
         with:
