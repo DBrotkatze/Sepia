@@ -6,13 +6,13 @@ import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import {
+  createProxySubscriptionLoader,
   emptyProxyEntryDraft,
   emptyProxyPoolDraft,
   emptyProxySubscriptionDraft,
   mapProxyEntry,
   mapProxyHealth,
   mapProxyPool,
-  mapProxySubscription,
   mapProxySubscriptionRefresh,
   mapProxySubscriptionRefreshAnswer,
   proxyAddress,
@@ -172,6 +172,9 @@ export function ProxyPoolSection() {
   const [entries, setEntries] = useState<Record<number, ProxyEntry[]>>({})
   const [health, setHealth] = useState<Record<number, Record<string, ProxyHealth>>>({})
   const [subscriptions, setSubscriptions] = useState<Record<number, ProxySubscription[]>>({})
+  const [subscriptionLoader] = useState(() => createProxySubscriptionLoader(api, (poolId, rows) => {
+    setSubscriptions((current) => ({ ...current, [poolId]: rows }))
+  }))
   const [poolEditing, setPoolEditing] = useState<ProxyPool | null>(null)
   const [poolFormOpen, setPoolFormOpen] = useState(false)
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
@@ -188,14 +191,13 @@ export function ProxyPoolSection() {
   }
   const loadEntries = async (poolId: number) => {
     try {
-      const [list, healthMap, subs] = await Promise.all([
+      const [list, healthMap] = await Promise.all([
         api<ApiProxyEntry[]>(`/api/v1/proxy-pools/${poolId}/entries`),
         api<Record<string, ApiProxyHealth>>(`/api/v1/proxy-pools/${poolId}/health`),
-        api<ApiProxySubscription[]>(`/api/v1/proxy-pools/${poolId}/subscriptions`),
+        subscriptionLoader.load(poolId),
       ])
       setEntries((current) => ({ ...current, [poolId]: list.map(mapProxyEntry) }))
       setHealth((current) => ({ ...current, [poolId]: Object.fromEntries(Object.entries(healthMap).map(([id, value]) => [id, mapProxyHealth(value)])) }))
-      setSubscriptions((current) => ({ ...current, [poolId]: subs.map(mapProxySubscription) }))
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   // Reload when a refresh touched the providers domain (SSE pushes included),
@@ -253,7 +255,7 @@ export function ProxyPoolSection() {
         await loadEntries(job.poolId)
         notify(t('proxySubscriptionRefreshCancelled'))
       } else if (job.phase !== 'done' || !job.result) {
-        notify(job.error || t('proxySubscriptionRefreshFailed'))
+        subscriptionLoader.reportFailure(job, (error) => notify(error || t('proxySubscriptionRefreshFailed')))
       } else {
         await loadEntries(job.poolId)
         await load()
