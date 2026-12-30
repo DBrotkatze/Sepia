@@ -134,6 +134,11 @@ export function indexedDbStorage(factory: IDBFactory | undefined = globalThis.in
 
 export class ReadCache {
   private readonly memory = new Map<string, CacheEntry>()
+  private readonly latest = new Map<string, number>()
+  private readonly lookups = new Map<string, Promise<unknown>>()
+  private sequence = 0
+  private generation = 0
+  private clearing = false
   private readonly storage: CacheStorage
   private readonly now: () => number
 
@@ -147,17 +152,40 @@ export class ReadCache {
     return this.memory.get(url) as CacheEntry<Value> | undefined
   }
 
+  /** Capture request order before awaiting either the cache or the network. */
+  beginRequest(url: string) {
+    const generation = this.generation
+    const id = ++this.sequence
+    this.latest.set(url, id)
+    const current = () => generation === this.generation && this.latest.get(url) === id
+    return {
+      current,
+      remember: (value: unknown, persist = false) => {
+        if (current()) this.remember(url, value, persist)
+      },
+      finish: () => {
+        if (current()) this.latest.delete(url)
+      },
+    }
+  }
+
   /** Memory first, then the persisted store. */
   async get<Value>(url: string): Promise<CacheEntry<Value> | undefined> {
     const held = this.peek<Value>(url)
-    if (held) return held
-    const stored = await this.storage.get<Value>(url).catch(() => undefined)
+    if (held || this.clearing) return held
+    const lookup = this.storage.get<Value>(url).catch(() => undefined)
+    this.lookups.set(url, lookup)
+    const stored = await lookup
+    // A newer lookup, a fresh answer, or clear() invalidates this read.
+    if (this.lookups.get(url) !== lookup) return
+    this.lookups.delete(url)
     if (stored) this.memory.set(url, stored as CacheEntry)
     return stored
   }
 
   /** Keeps one answer; `persist` also stores it durably when it is an aggregate. */
   remember<Value>(url: string, value: Value, persist = false): void {
+    this.lookups.delete(url)
     const entry: CacheEntry<Value> = { url, value, at: this.now() }
     this.memory.delete(url)
     this.memory.set(url, entry as CacheEntry)
@@ -174,8 +202,13 @@ export class ReadCache {
   }
 
   async clear(): Promise<void> {
+    const generation = ++this.generation
+    this.latest.clear()
+    this.lookups.clear()
     this.memory.clear()
+    this.clearing = true
     await this.storage.clear().catch(() => {})
+    if (generation === this.generation) this.clearing = false
   }
 }
 

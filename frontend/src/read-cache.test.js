@@ -39,6 +39,92 @@ test('a remembered answer is served from memory and, when persisted, from the st
   assert.deepEqual(cache.peek('/api/v1/requests'), { url: '/api/v1/requests', value: [{ id: 'r1' }], at: 42 })
 })
 
+test('a slower storage read cannot replace a newer answer or refill a cleared cache', async () => {
+  const url = '/api/v1/usage'
+  for (const clear of [false, true]) {
+    const pending = Promise.withResolvers()
+    const storage = memoryStorage()
+    const cache = new ReadCache({ ...storage, get: () => pending.promise })
+    const read = cache.get(url)
+    if (clear) await cache.clear()
+    else cache.remember(url, 31, true)
+    pending.resolve({ url, value: 8, at: 1 })
+    assert.equal(await read, undefined)
+    assert.equal(cache.peek(url)?.value, clear ? undefined : 31)
+    assert.equal((await storage.get(url))?.value, clear ? undefined : 31)
+  }
+})
+
+test('reads started during clear cannot see the previous store contents', async () => {
+  const url = '/api/v1/usage'
+  const gate = Promise.withResolvers()
+  const storage = memoryStorage()
+  await storage.put({ url, value: 8, at: 1 })
+  const cache = new ReadCache({ ...storage, clear: async () => {
+    await gate.promise
+    await storage.clear()
+  } })
+  const pending = cache.clear()
+  assert.equal(await cache.get(url), undefined)
+  gate.resolve()
+  await pending
+  assert.equal(cache.peek(url), undefined)
+  await storage.put({ url, value: 31, at: 2 })
+  assert.equal((await cache.get(url)).value, 31)
+})
+
+test('cached API responses only populate the latest request for each URL', async (t) => {
+  const requests = []
+  t.mock.method(globalThis, 'fetch', () => {
+    const pending = Promise.withResolvers()
+    requests.push((value) => pending.resolve(Response.json(value)))
+    return pending.promise
+  })
+  // The API client captures fetch at module initialization.
+  const { cachedApi } = await import('./api.ts?ordered')
+  t.after(() => readCache.clear())
+  const url = '/api/v1/usage?group_by=model'
+  const other = '/api/v1/usage?group_by=key'
+  const a = cachedApi(url)
+  await tick()
+  const b = cachedApi(url)
+  const independent = cachedApi(other)
+  await tick()
+  requests[1](31)
+  requests[2](12)
+  assert.equal(await b, 31)
+  assert.equal(await independent, 12)
+  requests[0](8)
+  assert.equal(await a, 8)
+  assert.equal(readCache.peek(other).value, 12)
+  const shown = []
+  const c = cachedApi(url, (value) => shown.push(value))
+  await tick()
+  assert.deepEqual(shown, [31])
+  await readCache.clear()
+  requests[3](42)
+  assert.equal(await c, 42)
+  assert.equal(await readCache.get(url), undefined)
+})
+
+test('clear and superseding requests suppress already queued cached callbacks', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json(31))
+  const { cachedApi } = await import('./api.ts?queued')
+  t.after(() => readCache.clear())
+  const url = '/api/v1/usage'
+  const shown = []
+  readCache.remember(url, 8)
+  const first = cachedApi(url, () => shown.push('first'))
+  const second = cachedApi(url, () => shown.push('second'))
+  await Promise.all([first, second])
+  assert.deepEqual(shown, ['second'])
+  const last = cachedApi(url, () => shown.push('last'))
+  await readCache.clear()
+  await last
+  assert.deepEqual(shown, ['second'])
+  assert.equal(await readCache.get(url), undefined)
+})
+
 test('an oversized answer stays in memory only and clear empties both layers', async () => {
   const storage = memoryStorage()
   const cache = new ReadCache(storage)

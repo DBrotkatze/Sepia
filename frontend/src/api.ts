@@ -139,11 +139,16 @@ export const api = apiClient()
  * `onCached` at once, then the fresh answer is returned and remembered.
  */
 export async function cachedApi<Value>(url: string, onCached?: (value: Value) => void): Promise<Value> {
-  const cached = await readCache.get<Value>(url)
-  if (cached) onCached?.(cached.value)
-  const fresh = await api<Value>(url)
-  readCache.remember(url, fresh, true)
-  return fresh
+  const request = readCache.beginRequest(url)
+  try {
+    const cached = await readCache.get<Value>(url)
+    if (cached && request.current()) onCached?.(cached.value)
+    const fresh = await api<Value>(url)
+    request.remember(fresh, true)
+    return fresh
+  } finally {
+    request.finish()
+  }
 }
 const color = ['#dcf1d2', '#e8cdb7', '#c5d9ef', '#c8c5ee']
 // The gateway derives this shape from the status sentence it stores; an absent

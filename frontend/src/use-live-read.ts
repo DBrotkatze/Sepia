@@ -37,14 +37,17 @@ export function useLiveRead<Value>(url: string | null, revision: unknown, delay 
       setLoading(true)
       do {
         pending = false
+        const request = readCache.beginRequest(url)
         try {
           const data = await api<Value>(url, { signal })
           if (!signal.aborted) {
-            readCache.remember(url, data, persist)
+            request.remember(data, persist)
             setResult({ url, data, failed: false, stale: false })
           }
         } catch {
           if (!signal.aborted) setResult((last) => ({ url, data: last?.url === url ? last.data : undefined, failed: true, stale: false }))
+        } finally {
+          request.finish()
         }
       } while (pending && !signal.aborted)
       running = false
