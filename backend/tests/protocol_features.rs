@@ -493,6 +493,30 @@ fn file_data_urls_normalize_payload_and_roundtrip_across_protocols() {
 }
 
 #[test]
+fn gemini_files_default_only_missing_or_empty_mime_types() {
+    const DEFAULT_MIME: &str = "application/octet-stream";
+    let request = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"alias","max_tokens":64,"messages":[{"role":"user","content":[
+            {"type":"document","source":{"type":"url","url":"https://example.test/file"}},
+            {"type":"document","source":{"type":"base64","data":"YQ=="}},
+            {"type":"document","source":{"type":"base64","data":"Yg==","media_type":""}},
+            {"type":"document","source":{"type":"url","url":"https://example.test/doc","media_type":"application/pdf"}}
+        ]}]}),
+        None,
+    )
+    .unwrap();
+    let gemini = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+    let parts = &gemini["contents"][0]["parts"];
+    assert_eq!(parts[0]["fileData"]["fileUri"], "https://example.test/file");
+    assert_eq!(parts[0]["fileData"]["mimeType"], DEFAULT_MIME);
+    assert_eq!(parts[1]["inlineData"]["data"], "YQ==");
+    assert_eq!(parts[1]["inlineData"]["mimeType"], DEFAULT_MIME);
+    assert_eq!(parts[2]["inlineData"]["mimeType"], DEFAULT_MIME);
+    assert_eq!(parts[3]["fileData"]["mimeType"], "application/pdf");
+}
+
+#[test]
 fn anthropic_text_documents_encode_real_base64_without_changing_bytes() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     for original in ["Plain text document", "aGVsbG8=", "文档📝", ""] {

@@ -904,6 +904,54 @@ async fn duplicate_conversation_item_ids_resolve_to_one_public_position() {
 }
 
 #[tokio::test]
+async fn previous_response_uses_only_current_instructions() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(mut body): Json<Value>| {
+            tx.send(body["messages"].take()).unwrap();
+            async { reply("ok") }
+        }),
+    );
+    let (address, _, key, _directory) = gateway(upstream).await;
+    let client = reqwest::Client::new();
+    let mut previous = None;
+    for (turn, instructions) in [Some("A"), Some("B"), None].into_iter().enumerate() {
+        let mut body = json!({"model":"chat","input":format!("turn {turn}")});
+        if let Some(id) = previous {
+            body["previous_response_id"] = id;
+        }
+        if let Some(text) = instructions {
+            body["instructions"] = text.into();
+        }
+        let response = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response: Value = response.json().await.unwrap();
+        assert_eq!(response["instructions"], json!(instructions));
+        previous = Some(response["id"].clone());
+
+        let messages = rx.try_recv().unwrap();
+        let messages = messages.as_array().unwrap();
+        let system: Vec<_> = messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(system, instructions.as_slice());
+        assert_eq!(
+            messages.iter().filter(|m| m["role"] == "user").count(),
+            turn + 1
+        );
+    }
+}
+
+#[tokio::test]
 async fn third_previous_response_retains_ancestors_but_lists_only_current_input() {
     let (address, _store, key, _directory) = gateway(Router::new().route(
         "/v1/chat/completions",

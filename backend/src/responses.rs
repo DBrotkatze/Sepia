@@ -99,9 +99,6 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
     if previous_response_id.is_some() && conversation.is_some() {
         return Err("previous_response_id and conversation are mutually exclusive".into());
     }
-    if previous_response_id.is_some() && root.get("instructions").is_some() {
-        return Err("instructions cannot be inherited through previous_response_id".into());
-    }
     let background = root
         .get("background")
         .and_then(Value::as_bool)

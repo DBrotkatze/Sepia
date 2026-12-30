@@ -295,6 +295,10 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             filename,
             ..
         } => {
+            let media_type = media_type
+                .as_deref()
+                .filter(|mime| !mime.trim().is_empty())
+                .unwrap_or("application/octet-stream");
             if let Some(url) = url {
                 json!({"fileData":{"mimeType":media_type,"fileUri":url,"displayName":filename}})
             } else {
