@@ -3,10 +3,10 @@
 //! upstream; the policy warns, blocks, or replaces each span with a
 //! request-scoped placeholder that the reply restores.
 //!
-//! Detection covers the shared `ChatRequest` text only: system text, message
-//! text, tool-call arguments and tool results. Opaque continuation data
-//! (`Message::responses_reasoning`, thinking blocks, plaintext reasoning) is
-//! protocol state the upstream signs or decrypts, so it is never inspected.
+//! Ordinary requests use shared `ChatRequest` text: system text, message text,
+//! tool-call arguments and tool results. Persistent Responses instead inspect
+//! the assembled native payload, including replayed items and tool schemas.
+//! Opaque continuation data must never be rewritten.
 //!
 //! A placeholder is derived from the gateway master key, so one value keeps
 //! one placeholder across turns and restarts. The plaintext↔placeholder map
@@ -1031,29 +1031,216 @@ fn inspect_text(
     true
 }
 
+/// A single inspection shares counts and placeholder allocation across the
+/// fields of the request representation that will actually be sent.
+struct Inspection<'a> {
+    policy: &'a Policy,
+    allocator: Allocator<'a>,
+    outcome: Outcome,
+}
+
+impl<'a> Inspection<'a> {
+    fn new(policy: &'a Policy, key: &'a [u8; 32]) -> Self {
+        Self {
+            policy,
+            allocator: Allocator {
+                key,
+                issued: HashMap::new(),
+            },
+            outcome: Outcome {
+                decision: Decision::Allow,
+                counts: BTreeMap::new(),
+                redactions: Vec::new(),
+            },
+        }
+    }
+
+    fn text(&mut self, text: &mut String) -> bool {
+        inspect_text(
+            self.policy,
+            self.policy.action == Action::Redact,
+            &mut self.allocator,
+            &mut self.outcome.counts,
+            &mut self.outcome.redactions,
+            text,
+        )
+    }
+
+    // A placeholder in a JSON key, number or opaque payload would break
+    // the schema or corrupt continuation data. Fail closed on a match.
+    fn cannot_rewrite(&mut self, kind: Kind) {
+        *self.outcome.counts.entry(kind).or_default() += 1;
+        if self.policy.action == Action::Redact {
+            self.outcome.decision = Decision::Block;
+        }
+    }
+
+    fn protected(&mut self, text: &str) {
+        for finding in detect(self.policy, text) {
+            self.cannot_rewrite(finding.kind);
+        }
+    }
+
+    // Check the logical text before rewriting individual parts. A match
+    // spanning multiple parts cannot be replaced safely in any one of them.
+    fn check_text_parts(&mut self, items: &[Value]) {
+        let mut parts = items.iter().filter_map(|item| item["text"].as_str());
+        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let mut joined = first.to_owned();
+        let mut boundaries = Vec::new();
+        for part in std::iter::once(second).chain(parts) {
+            boundaries.push(joined.len());
+            joined.push_str(part);
+        }
+        for finding in detect(self.policy, &joined) {
+            let next = boundaries.partition_point(|&end| end <= finding.start);
+            if boundaries.get(next).is_some_and(|&end| end < finding.end) {
+                self.cannot_rewrite(finding.kind);
+            }
+        }
+    }
+
+    fn native_string(&mut self, text: &mut String) -> bool {
+        // A data URI is opaque regardless of the field carrying it.
+        if text
+            .trim_start()
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            self.protected(text);
+            return false;
+        }
+        self.text(text) && self.policy.action == Action::Redact
+    }
+
+    fn arguments(&mut self, raw: &mut String) {
+        // Validate the document first. Read scalars with their original byte
+        // offsets so replacing a string never rounds numbers, collapses
+        // duplicate keys or changes the rest of the JSON.
+        if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+            self.protected(raw);
+            return;
+        }
+        let before = self.outcome.counts.values().sum::<usize>();
+        let mut rest = raw.as_str();
+        let mut rewritten = String::new();
+        let mut copied = 0;
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches([' ', '\t', '\r', '\n', '{', '}', '[', ']', ':', ',']);
+            if rest.is_empty() {
+                break;
+            }
+            // IgnoredAny also accepts numbers outside the f64 range. A
+            // large number must not hide later escaped keys or values.
+            let mut values =
+                serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+            let Some(Ok(_)) = values.next() else {
+                self.protected(raw);
+                return;
+            };
+            let start = raw.len() - rest.len();
+            let (literal, tail) = rest.split_at(values.byte_offset());
+            rest = tail;
+            match serde_json::from_str::<Value>(literal) {
+                Ok(Value::String(key)) if rest.trim_start().starts_with(':') => {
+                    self.protected(&key)
+                }
+                Ok(Value::Number(_)) | Err(_) => self.protected(literal),
+                Ok(Value::String(mut text)) => {
+                    if self.native_string(&mut text) {
+                        rewritten.push_str(&raw[copied..start]);
+                        rewritten.push_str(&Value::String(text).to_string());
+                        copied = start + literal.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+        if copied != 0 && self.outcome.decision != Decision::Block {
+            rewritten.push_str(&raw[copied..]);
+            *raw = rewritten;
+        }
+        // Some rules need the assignment context (a key and its value).
+        // Never splice a cross-field match into the serialized JSON.
+        if self.outcome.counts.values().sum::<usize>() == before
+            || (self.policy.action == Action::Redact && self.outcome.decision != Decision::Block)
+        {
+            self.protected(raw);
+        }
+    }
+
+    fn native(&mut self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                self.native_string(text);
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.native(item);
+                }
+            }
+            Value::Object(fields) => {
+                let function_call = fields
+                    .get("type")
+                    .is_some_and(|kind| kind == "function_call");
+                for (name, field) in fields {
+                    self.protected(name);
+                    if matches!(name.as_str(), "output" | "content" | "summary")
+                        && let Value::Array(parts) = field
+                    {
+                        self.check_text_parts(parts);
+                    }
+                    if function_call
+                        && name == "arguments"
+                        && let Value::String(raw) = field
+                    {
+                        self.arguments(raw);
+                    } else if matches!(
+                        name.as_str(),
+                        "encrypted_content" | "file_data" | "data" | "model"
+                    ) && let Value::String(data) = field
+                    {
+                        self.protected(data);
+                    } else {
+                        self.native(field);
+                    }
+                }
+            }
+            Value::Number(number) => self.protected(&number.to_string()),
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Outcome {
+        if !self.outcome.counts.is_empty() && self.outcome.decision == Decision::Allow {
+            self.outcome.decision = match self.policy.action {
+                Action::Warn => Decision::Warn,
+                Action::Block => Decision::Block,
+                Action::Redact => Decision::Redact,
+            };
+        }
+        if !self.policy.restore || self.outcome.decision != Decision::Redact {
+            self.outcome.redactions.clear();
+        }
+        self.outcome
+    }
+}
+
+pub(crate) fn apply_persistent(policy: &Policy, key: &[u8; 32], body: &mut Value) -> Outcome {
+    let mut inspection = Inspection::new(policy, key);
+    inspection.native(body);
+    inspection.finish()
+}
+
 /// Inspects a decoded request. With `redact` the request is rewritten in
 /// place before it is encoded for any upstream; the other actions leave it
 /// untouched.
 pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outcome {
-    let mut outcome = Outcome {
-        decision: Decision::Allow,
-        counts: BTreeMap::new(),
-        redactions: Vec::new(),
-    };
-    let mut allocator = Allocator {
-        key,
-        issued: HashMap::new(),
-    };
-    let redact = policy.action == Action::Redact;
+    let mut inspection = Inspection::new(policy, key);
     if let Some(system) = request.system.as_mut() {
-        inspect_text(
-            policy,
-            redact,
-            &mut allocator,
-            &mut outcome.counts,
-            &mut outcome.redactions,
-            system,
-        );
+        inspection.text(system);
     }
     for message in &mut request.messages {
         let mut changed = false;
@@ -1069,14 +1256,7 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
             let Some(text) = text else {
                 continue;
             };
-            changed |= inspect_text(
-                policy,
-                redact,
-                &mut allocator,
-                &mut outcome.counts,
-                &mut outcome.redactions,
-                text,
-            );
+            changed |= inspection.text(text);
         }
         if changed {
             message.text = message
@@ -1086,17 +1266,7 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
                 .collect();
         }
     }
-    if !outcome.counts.is_empty() {
-        outcome.decision = match policy.action {
-            Action::Warn => Decision::Warn,
-            Action::Block => Decision::Block,
-            Action::Redact => Decision::Redact,
-        };
-    }
-    if !policy.restore {
-        outcome.redactions.clear();
-    }
-    outcome
+    inspection.finish()
 }
 
 /// A dry run over one text: the categories and spans it would hit, plus the
@@ -1131,7 +1301,7 @@ pub fn restore_text(text: &str, redactions: &[Redaction]) -> String {
 }
 
 // String fields of a native Responses output item that carry model text.
-const NATIVE_TEXT_FIELDS: [&str; 2] = ["text", "arguments"];
+const NATIVE_TEXT_FIELDS: [&str; 5] = ["text", "arguments", "refusal", "input", "output"];
 
 fn restore_native_item(value: &mut Value, redactions: &[Redaction]) {
     match value {
@@ -1163,7 +1333,9 @@ pub fn restore_response(response: &mut ChatResponse, redactions: &[Redaction]) {
     }
     for block in &mut response.content {
         match block {
-            ContentBlock::Text(text) => *text = restore_text(text, redactions),
+            ContentBlock::Text(text) | ContentBlock::OpenAIReasoning(text) => {
+                *text = restore_text(text, redactions)
+            }
             ContentBlock::ToolCall { arguments, .. } => {
                 *arguments = restore_text(arguments, redactions)
             }
@@ -1227,6 +1399,7 @@ pub struct Restorer {
     longest: usize,
     redactions: Vec<Redaction>,
     pending_text: String,
+    pending_reasoning: String,
     /// Tool-call argument tails, per tool-call index. Arguments are a JSON
     /// document assembled from deltas, so a tail is released before the
     /// call's closing event.
@@ -1247,6 +1420,7 @@ impl Restorer {
                 .unwrap_or(0),
             redactions: redactions.to_vec(),
             pending_text: String::new(),
+            pending_reasoning: String::new(),
             pending_arguments: BTreeMap::new(),
         })
     }
@@ -1292,6 +1466,15 @@ impl Restorer {
             .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
             .into_iter()
             .collect(),
+            StreamEvent::Content(ContentBlock::OpenAIReasoning(text)) => push(
+                &self.redactions,
+                self.longest,
+                &mut self.pending_reasoning,
+                &text,
+            )
+            .into_event(|text| StreamEvent::Content(ContentBlock::OpenAIReasoning(text)))
+            .into_iter()
+            .collect(),
             StreamEvent::ToolCallDelta { index, arguments } => self
                 .restore_arguments(index, &arguments)
                 .into_iter()
@@ -1325,6 +1508,15 @@ impl Restorer {
         let restored = replace_all(&self.redactions, std::mem::take(&mut self.pending_text));
         if !restored.is_empty() {
             events.push(StreamEvent::Delta(restored));
+        }
+        let reasoning = replace_all(
+            &self.redactions,
+            std::mem::take(&mut self.pending_reasoning),
+        );
+        if !reasoning.is_empty() {
+            events.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
+                reasoning,
+            )));
         }
         for (index, tail) in std::mem::take(&mut self.pending_arguments) {
             let restored = replace_all(&self.redactions, tail);
@@ -1729,6 +1921,98 @@ mod tests {
     }
 
     #[test]
+    fn persistent_privacy_protects_native_only_fields_even_without_restoration() {
+        let mut policy = policy_with(Action::Redact);
+        policy.restore = false;
+        let mut body = serde_json::json!({
+            "input":[{"type":"reasoning","encrypted_content":"sealed"}],
+            "tools":[{"type":"clock","note":"a@b.com"}],
+            "user":"a@b.com"
+        });
+        let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(outcome.counts[&Kind::Email], 2);
+        assert!(outcome.redactions.is_empty());
+        assert_eq!(body["input"][0]["encrypted_content"], "sealed");
+        assert_eq!(body["user"], body["tools"][0]["note"]);
+        assert!(body["user"].as_str().unwrap().starts_with("<email_"));
+    }
+
+    #[test]
+    fn persistent_privacy_blocks_matches_that_cannot_be_rewritten_safely() {
+        let policy = policy_with(Action::Redact);
+        for mut body in [
+            serde_json::json!({"input":[{"type":"reasoning","encrypted_content":"a@b.com"}]}),
+            serde_json::json!({"tools":[{"parameters":{"properties":{"a@b.com":{}}}}]}),
+            serde_json::json!({"input":[{"number":13800138000_i64}]}),
+            serde_json::json!({"input":[{"type":"function_call_output","call_id":"c",
+                "output":[{"type":"input_text","text":"a@"},{"type":"input_text","text":"b.com"}]}]}),
+        ] {
+            let original = body.clone();
+            let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+            assert_eq!(outcome.decision, Decision::Block);
+            assert_eq!(body, original);
+        }
+    }
+
+    #[test]
+    fn persistent_privacy_checks_decoded_arguments_and_preserves_json_literals() {
+        use serde_json::json;
+        let policy = policy_with(Action::Redact);
+        let raw = r#"{ "items": [1e400,"a\u0040b.com",true,null,1.2300], "n":42, "n":43 }"#;
+        let mut body = json!({"type":"function_call","arguments":raw});
+        let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(outcome.counts, BTreeMap::from([(Kind::Email, 1)]));
+        let replacement = &outcome.redactions[0].placeholder;
+        assert_eq!(body["arguments"], raw.replace(r"a\u0040b.com", replacement));
+        serde_json::from_str::<serde::de::IgnoredAny>(body["arguments"].as_str().unwrap()).unwrap();
+
+        for raw in [
+            r#"{"nested":[{"a\u0040b.com":1}]}"#,
+            r#"{"n":13800138000}"#,
+            r#"{"to":"a@b.com""#,
+            r#"{"url":" DATA:text/plain,a@b.com"}"#,
+        ] {
+            let mut body = json!({"type":"function_call","arguments":raw});
+            let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+            assert_eq!(outcome.decision, Decision::Block);
+            assert_eq!(body["arguments"], raw);
+            assert!(outcome.redactions.is_empty());
+        }
+    }
+
+    #[test]
+    fn restores_responses_reasoning_separately_from_answer_text() {
+        let mut request = request_with("a@b.com");
+        let redactions = apply(&policy_with(Action::Redact), &[7; 32], &mut request).redactions;
+        let (head, tail) = redactions[0].placeholder.split_at(5);
+        let reasoning =
+            |text: &str| StreamEvent::Content(ContentBlock::OpenAIReasoning(text.into()));
+        let mut restorer = Restorer::new(&redactions).unwrap();
+        assert!(restorer.restore_event(reasoning(head)).is_empty());
+        assert_eq!(
+            restorer.restore_event(StreamEvent::Delta("answer".into())),
+            vec![StreamEvent::Delta("answer".into())],
+        );
+        assert_eq!(
+            restorer.restore_event(reasoning(tail)),
+            vec![reasoning("a@b.com")]
+        );
+        assert!(restorer.restore_event(reasoning(head)).is_empty());
+        assert_eq!(restorer.finish(), vec![reasoning(head)]);
+
+        // A complete placeholder shorter than another mapping can be held
+        // until the terminal frame too.
+        let mut request = request_with("a@b.com 10.0.0.1");
+        let redactions = apply(&policy_with(Action::Redact), &[7; 32], &mut request).redactions;
+        let mut restorer = Restorer::new(&redactions).unwrap();
+        let mut events = restorer.restore_event(reasoning(&redactions[0].placeholder));
+        events.extend(restorer.finish());
+        assert_eq!(events, vec![reasoning("a@b.com")]);
+    }
+
+    #[test]
     fn restorer_releases_argument_tails_before_the_call_ends() {
         let policy = policy_with(Action::Redact);
         let key = placeholder_key(&[7; 32]);
@@ -1815,6 +2099,7 @@ mod tests {
                     name: "send".into(),
                     arguments: "{\"to\":\"<email_0123456789abcdef>\"}".into(),
                 },
+                ContentBlock::OpenAIReasoning("think <email_0123456789abcdef>".into()),
             ],
             crate::protocol::FinishReason::ToolUse,
             1,
@@ -1822,7 +2107,10 @@ mod tests {
         );
         response.native_responses_output = Some(vec![serde_json::json!({
             "type": "message",
-            "content": [{"type": "output_text", "text": "hi <email_0123456789abcdef>"}]
+            "content": [
+                {"type": "output_text", "text": "hi <email_0123456789abcdef>"},
+                {"type": "refusal", "refusal": "no <email_0123456789abcdef>"}
+            ]
         })]);
         restore_response(&mut response, &redactions);
         assert_eq!(response.text, "reply a@b.com");
@@ -1831,8 +2119,11 @@ mod tests {
         };
         assert_eq!(arguments, "{\"to\":\"a@b.com\"}");
         assert_eq!(
-            response.native_responses_output.unwrap()[0]["content"][0]["text"],
-            "hi a@b.com"
+            response.content[2],
+            ContentBlock::OpenAIReasoning("think a@b.com".into())
         );
+        let items = response.native_responses_output.unwrap();
+        assert_eq!(items[0]["content"][0]["text"], "hi a@b.com");
+        assert_eq!(items[0]["content"][1]["refusal"], "no a@b.com");
     }
 }

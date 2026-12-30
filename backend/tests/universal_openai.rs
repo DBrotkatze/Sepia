@@ -308,6 +308,233 @@ async fn persistent_reasoning_polls_native_background_and_replays_native_output(
 }
 
 #[tokio::test]
+async fn persistent_privacy_redacts_the_logged_and_sent_input_and_rechecks_history() {
+    use axum::Json;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let captured = sent.clone();
+    let upstream = serve(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let mut captured = captured.lock().unwrap();
+        let text = body["input"].clone();
+        captured.push(body);
+        let attempt = captured.len();
+        async move {
+            if attempt == 1 {
+                return axum::http::StatusCode::UNAUTHORIZED.into_response();
+            }
+            let output = if attempt == 2 {
+                json!([
+                    {"type":"reasoning_deadline","deadline":"2030-01-01T00:00:00Z"},
+                    {"type":"reasoning","summary":[{"type":"summary_text","text":text}],"encrypted_content":"sealed"},
+                    {"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":text}]}
+                ])
+            } else {
+                json!([])
+            };
+            Json(json!({"id":"resp_test","status":"completed","output":output,"usage":{"input_tokens":2,"output_tokens":1}})).into_response()
+        }
+    }))).await;
+    let (store, key, _directory) = store_with_route(
+        "persistent-privacy.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let provider = store.providers().await.unwrap().remove(0);
+    store
+        .add_provider_key(
+            provider.id,
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+            None,
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    store
+        .set_setting("privacy_enabled", &json!(true))
+        .await
+        .unwrap();
+    store.set_setting("log_bodies", &json!(true)).await.unwrap();
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let post = |body: Value| {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&body)
+    };
+    let email = "alice@example.com";
+    let first: Value = post(json!({
+        "model":"chat", "input":email, "tools":[{"type":"clock"}],
+        "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+    }))
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let record = &store.requests().await.unwrap()[0];
+    assert_eq!(
+        record.privacy,
+        Some(json!({"decision":"redact","findings":{"email":1}}))
+    );
+    let (logged, _) = store.request_bodies(&record.id).await.unwrap().unwrap();
+    assert!(logged.contains("<email_") && !logged.contains(email));
+    let submitted = sent.lock().unwrap()[0].clone();
+    assert_eq!(sent.lock().unwrap()[1], submitted);
+    assert!(
+        !submitted.to_string().contains(email),
+        "redacted log, plaintext upstream"
+    );
+    let placeholder = submitted["input"].as_str().unwrap();
+    assert!(placeholder.starts_with("<email_") && logged.contains(placeholder));
+    assert_eq!(first["output"][1]["summary"][0]["text"], email);
+    assert_eq!(first["output"][2]["content"][0]["text"], email);
+
+    // The replayed deadline alone selects the native path on the next turn.
+    post(json!({
+        "model":"chat", "previous_response_id":first["id"],
+        "input":[
+            {"type":"function_call","call_id":"c","name":"send","arguments":json!({"to":email}).to_string()},
+            {"type":"function_call_output","call_id":"c","output":[{"type":"input_text","text":email}]}
+        ],
+        "tools":[{"type":"clock"},{"type":"function","name":"send","description":email,
+                  "parameters":{"type":"object","description":email},"strict":true}],
+        "tool_choice":{"type":"function","name":"send","note":email},
+        "reasoning":{"summary":"auto","note":email}, "include":[email], "user":email
+    })).send().await.unwrap().error_for_status().unwrap();
+    let replay = &sent.lock().unwrap()[2];
+    assert!(!replay.to_string().contains(email));
+    assert_eq!(replay["input"][0]["content"][0]["text"], placeholder);
+    assert_eq!(replay["input"][1]["type"], "reasoning_deadline");
+    assert_eq!(replay["input"][2]["encrypted_content"], "sealed");
+    assert_eq!(replay["input"][2]["summary"][0]["text"], placeholder);
+    assert_eq!(replay["input"][3]["phase"], "final_answer");
+    assert_eq!(
+        replay["input"][4]["arguments"],
+        json!({"to":placeholder}).to_string()
+    );
+    assert_eq!(replay["input"][5]["output"][0]["text"], placeholder);
+    assert_eq!(replay["tools"][0]["type"], "clock");
+    assert_eq!(replay["tools"][1]["strict"], true);
+    assert_eq!(replay["tools"][1]["parameters"]["description"], placeholder);
+    assert_eq!(replay["tool_choice"]["note"], placeholder);
+    assert_eq!(replay["reasoning"]["note"], placeholder);
+    assert_eq!(
+        replay["include"],
+        json!([placeholder, "reasoning.encrypted_content"])
+    );
+    assert_eq!(replay["user"], placeholder);
+}
+
+#[tokio::test]
+async fn persistent_privacy_blocks_native_only_findings_before_submission() {
+    let (upstream, hits) = dual_upstream("/responses").await;
+    let (store, key, _directory) = store_with_route(
+        "persistent-block.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    store
+        .set_setting("privacy_enabled", &json!(true))
+        .await
+        .unwrap();
+    store
+        .set_setting("privacy_action", &json!("block"))
+        .await
+        .unwrap();
+    let address = gateway(&store).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(key)
+        .json(&json!({
+            "model":"chat","input":[{"type":"reasoning_deadline","note":"alice@example.com"}],
+            "tools":[{"type":"clock"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(hits.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn persistent_privacy_blocks_split_summary_unsafe_arguments_and_data_uri_before_upstream() {
+    let (upstream, hits) = dual_upstream("/responses").await;
+    let (store, key, _directory) = store_with_route(
+        "persistent-unsafe.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    store
+        .set_setting("privacy_enabled", &json!(true))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    // Valid 1x1 PNG with a private ancillary chunk whose Base64 matches CnMobile.
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADXBySXYA/13800138000/AAAktXmbAAAAAxJREFUeJxjYGBgAAAABAAB9hc4VQAAAABJRU5ErkJggg==";
+    for action in ["redact", "block"] {
+        store
+            .set_setting("privacy_action", &json!(action))
+            .await
+            .unwrap();
+        let address = gateway(&store).await;
+        for (case, item, kind) in [
+            (
+                "split summary",
+                json!({"type":"reasoning","summary":[
+                    {"type":"summary_text","text":"alice@"},{"type":"summary_text","text":"example.com"}
+                ]}),
+                "email",
+            ),
+            (
+                "number",
+                json!({"type":"function_call","call_id":"c","name":"send",
+                "arguments":r#"{"n":13800138000}"#}),
+                "cn_mobile",
+            ),
+            (
+                "object key",
+                json!({"type":"function_call","call_id":"c","name":"send",
+                "arguments":r#"{"alice@example.com":1}"#}),
+                "email",
+            ),
+            (
+                "data URI",
+                json!({"role":"user","content":[
+                    {"type":"input_image","image_url":image}
+                ]}),
+                "cn_mobile",
+            ),
+        ] {
+            let response = client
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({
+                    "model":"chat", "input":[item], "tools":[{"type":"clock"}],
+                    "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400, "{action} {case}");
+            let error: Value = response.json().await.unwrap();
+            assert_eq!(
+                error["error"]["message"],
+                format!("request blocked by the privacy policy: {kind} (1)"),
+                "{action} {case}"
+            );
+            assert!(hits.0.lock().unwrap().is_empty(), "{action} {case}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn persistent_reasoning_never_reaches_dual_endpoint_channels() {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) = store_with_route(
