@@ -143,7 +143,7 @@ async function checkManualRoute(page, providerId, routeId) {
   await dialog.waitFor({ state: 'hidden' })
   console.log('Cleared wildcard and manual candidates survived sync and reload')
 }
-async function checkKeySignsInAlone(secret) {
+async function checkKeySignsInAlone(base, secret) {
   // The console session cookie belongs to the browser, not to a tab: a tab
   // that signs in with a client key ends it, whichever tab signed in.
   const signedIn = await fetch(base + '/api/v1/auth/login', {
@@ -238,7 +238,7 @@ try {
     name: 'Group', slug: 'smoke', description: '', patterns: ['smoke-*'], candidates: [[provider.id, 'smoke-model'], [provider.id, 'smoke-old']],
   })
   const key = await management(page, 'keys', { name: 'Quota', models: ['smoke-model'], token_limit: 10000, secret })
-  await checkKeySignsInAlone(secret)
+  await checkKeySignsInAlone(base, secret)
   await management(page, 'users', { username: 'viewer', password, role: 'viewer' })
   await page.reload()
   await page.locator('.nav-item').first().waitFor()
