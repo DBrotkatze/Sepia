@@ -7,6 +7,7 @@
 //! `priority` keeps the saved order (and any plugin `relay.strategy` output).
 
 use rand::Rng;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -308,6 +309,38 @@ pub struct OrderContext<'a> {
     pub estimated_tokens: i64,
 }
 
+/// Plugin output identifies candidates only by provider and model. Match
+/// equal entries in saved order and give extra copies the default weight.
+pub(crate) fn candidate_weights<'a>(
+    saved: &[(i64, String)],
+    weights: &'a [i64],
+    candidates: &[(i64, String)],
+) -> Cow<'a, [i64]> {
+    if candidates == saved {
+        return Cow::Borrowed(weights);
+    }
+    let mut remaining: HashMap<_, Vec<i64>> = HashMap::new();
+    for (candidate, &weight) in saved.iter().zip(weights).rev() {
+        remaining.entry(candidate).or_default().push(weight);
+    }
+    Cow::Owned(
+        candidates
+            .iter()
+            .map(|candidate| remaining.get_mut(candidate).and_then(Vec::pop).unwrap_or(1))
+            .collect(),
+    )
+}
+
+fn weighted_position(pool: &[(usize, i64)], mut draw: i64) -> usize {
+    for (position, (_, weight)) in pool.iter().enumerate() {
+        if draw < *weight {
+            return position;
+        }
+        draw -= weight;
+    }
+    pool.len() - 1
+}
+
 /// Reorders `candidates` per the route's strategy. Unknown strategy strings
 /// behave as `priority` (saved order). Weights are parallel to candidates.
 pub fn order(
@@ -363,15 +396,7 @@ fn order_with(
             ordered.clear();
             while !pool.is_empty() {
                 let total: i64 = pool.iter().map(|(_, weight)| weight).sum();
-                let mut draw = rng.random_range(0..total);
-                let mut picked = pool.len() - 1;
-                for (position, (_, weight)) in pool.iter().enumerate() {
-                    if draw < *weight {
-                        picked = position;
-                        break;
-                    }
-                    draw -= weight;
-                }
+                let picked = weighted_position(&pool, rng.random_range(0..total));
                 let (index, _) = pool.remove(picked);
                 ordered.push(candidates[index].clone());
             }
@@ -552,6 +577,32 @@ mod tests {
                 assert_eq!(ordered, candidates());
             }
         }
+    }
+
+    #[test]
+    fn weighted_duplicate_candidates_preserve_first_choice_distribution() {
+        let saved = [(1, "a".into()), (1, "a".into()), (2, "b".into())];
+        let weights = candidate_weights(&saved, &[1, 100, 100], &saved);
+        let pool: Vec<_> = weights.iter().copied().enumerate().collect();
+        // Enumerate the exact first draw, including both slots for A.
+        let mut picks = [0; 3];
+        for draw in 0..weights.iter().sum::<i64>() {
+            picks[weighted_position(&pool, draw)] += 1;
+        }
+        assert_eq!((picks[0] + picks[1], picks[2]), (101, 100));
+        assert_eq!(picks, [1, 100, 100]);
+        assert_eq!(weights.as_ref(), [1, 100, 100]);
+    }
+
+    #[test]
+    fn weighted_duplicate_candidates_follow_reordered_survivors() {
+        let a = (1, "a".to_owned());
+        let b = (1, "b".to_owned());
+        let saved = [a.clone(), b.clone(), (2, "a".into()), a.clone()];
+        // The plugin drops provider 2, moves B first and adds a third A.
+        let survivors = [b, a.clone(), a.clone(), a];
+        let weights = candidate_weights(&saved, &[2, 30, 6, 75], &survivors);
+        assert_eq!(weights.as_ref(), [30, 2, 75, 1]);
     }
 
     #[test]
