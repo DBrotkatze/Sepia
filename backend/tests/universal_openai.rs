@@ -462,8 +462,7 @@ async fn persistent_privacy_blocks_native_only_findings_before_submission() {
     assert!(hits.0.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn persistent_privacy_blocks_split_summary_unsafe_arguments_and_data_uri_before_upstream() {
+async fn assert_persistent_privacy_blocks(cases: &[(&str, Value, &str)]) {
     let (upstream, hits) = dual_upstream("/responses").await;
     let (store, key, _directory) = store_with_route(
         "persistent-unsafe.db",
@@ -476,42 +475,13 @@ async fn persistent_privacy_blocks_split_summary_unsafe_arguments_and_data_uri_b
         .await
         .unwrap();
     let client = reqwest::Client::new();
-    // Valid 1x1 PNG with a private ancillary chunk whose Base64 matches CnMobile.
-    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADXBySXYA/13800138000/AAAktXmbAAAAAxJREFUeJxjYGBgAAAABAAB9hc4VQAAAABJRU5ErkJggg==";
     for action in ["redact", "block"] {
         store
             .set_setting("privacy_action", &json!(action))
             .await
             .unwrap();
         let address = gateway(&store).await;
-        for (case, item, kind) in [
-            (
-                "split summary",
-                json!({"type":"reasoning","summary":[
-                    {"type":"summary_text","text":"alice@"},{"type":"summary_text","text":"example.com"}
-                ]}),
-                "email",
-            ),
-            (
-                "number",
-                json!({"type":"function_call","call_id":"c","name":"send",
-                "arguments":r#"{"n":13800138000}"#}),
-                "cn_mobile",
-            ),
-            (
-                "object key",
-                json!({"type":"function_call","call_id":"c","name":"send",
-                "arguments":r#"{"alice@example.com":1}"#}),
-                "email",
-            ),
-            (
-                "data URI",
-                json!({"role":"user","content":[
-                    {"type":"input_image","image_url":image}
-                ]}),
-                "cn_mobile",
-            ),
-        ] {
+        for (case, item, reason) in cases {
             let response = client
                 .post(format!("http://{address}/v1/responses"))
                 .bearer_auth(&key)
@@ -526,12 +496,68 @@ async fn persistent_privacy_blocks_split_summary_unsafe_arguments_and_data_uri_b
             let error: Value = response.json().await.unwrap();
             assert_eq!(
                 error["error"]["message"],
-                format!("request blocked by the privacy policy: {kind} (1)"),
+                format!("request blocked by the privacy policy: {reason}"),
                 "{action} {case}"
             );
             assert!(hits.0.lock().unwrap().is_empty(), "{action} {case}");
         }
     }
+}
+
+#[tokio::test]
+async fn persistent_privacy_blocks_split_summary_unsafe_arguments_and_data_uri_before_upstream() {
+    // Valid 1x1 PNG with a private ancillary chunk whose Base64 matches CnMobile.
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADXBySXYA/13800138000/AAAktXmbAAAAAxJREFUeJxjYGBgAAAABAAB9hc4VQAAAABJRU5ErkJggg==";
+    assert_persistent_privacy_blocks(&[
+        (
+            "split summary",
+            json!({"type":"reasoning","summary":[
+                {"type":"summary_text","text":"alice@"},{"type":"summary_text","text":"example.com"}
+            ]}),
+            "email (1)",
+        ),
+        (
+            "number",
+            json!({"type":"function_call","call_id":"c","name":"send",
+                "arguments":r#"{"n":13800138000}"#}),
+            "cn_mobile (1)",
+        ),
+        (
+            "object key",
+            json!({"type":"function_call","call_id":"c","name":"send",
+                "arguments":r#"{"alice@example.com":1}"#}),
+            "email (1)",
+        ),
+        (
+            "data URI",
+            json!({"role":"user","content":[
+                {"type":"input_image","image_url":image}
+            ]}),
+            "cn_mobile (1)",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn persistent_privacy_rejects_malformed_escaped_arguments_before_upstream() {
+    let cases = [
+        ("truncated object", r#"{"to":"alice\u0040example.com""#),
+        (
+            "unpaired surrogate",
+            r#"{"to":"alice\u0040example.com\uD800"}"#,
+        ),
+        ("invalid key", r#"{"\uD800":true}"#),
+        ("no visible finding", "[] trailing"),
+    ]
+    .map(|(case, raw)| {
+        (
+            case,
+            json!({"type":"function_call","call_id":"c","name":"send","arguments":raw}),
+            "invalid function call arguments",
+        )
+    });
+    assert_persistent_privacy_blocks(&cases).await;
 }
 
 #[tokio::test]

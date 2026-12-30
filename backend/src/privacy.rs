@@ -896,6 +896,9 @@ pub struct Outcome {
 impl Outcome {
     /// Error text for a blocked request: categories and counts, no values.
     pub fn block_message(&self) -> String {
+        if self.counts.is_empty() {
+            return "request blocked by the privacy policy: invalid function call arguments".into();
+        }
         let categories = self
             .counts
             .iter()
@@ -1154,13 +1157,20 @@ impl<'a> Inspection<'a> {
         self.text(text) && self.policy.action == Action::Redact
     }
 
+    fn invalid_arguments(&mut self, raw: &str) {
+        // A raw scan cannot see values hidden behind JSON escapes.
+        match self.policy.action {
+            Action::Warn => self.protected(raw),
+            Action::Block | Action::Redact => self.outcome.decision = Decision::Block,
+        }
+    }
+
     fn arguments(&mut self, raw: &mut String) {
         // Validate the document first. Read scalars with their original byte
         // offsets so replacing a string never rounds numbers, collapses
         // duplicate keys or changes the rest of the JSON.
         if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
-            self.protected(raw);
-            return;
+            return self.invalid_arguments(raw);
         }
         let before = self.outcome.counts.values().sum::<usize>();
         let mut rest = raw.as_str();
@@ -1176,25 +1186,28 @@ impl<'a> Inspection<'a> {
             let mut values =
                 serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
             let Some(Ok(_)) = values.next() else {
-                self.protected(raw);
-                return;
+                return self.invalid_arguments(raw);
             };
             let start = raw.len() - rest.len();
             let (literal, tail) = rest.split_at(values.byte_offset());
             rest = tail;
-            match serde_json::from_str::<Value>(literal) {
-                Ok(Value::String(key)) if rest.trim_start().starts_with(':') => {
-                    self.protected(&key)
+            // Only strings need decoding. Inspect numbers in their original
+            // spelling, including valid literals outside the f64 range.
+            if !literal.starts_with('"') {
+                if !matches!(literal, "true" | "false" | "null") {
+                    self.protected(literal);
                 }
-                Ok(Value::Number(_)) | Err(_) => self.protected(literal),
-                Ok(Value::String(mut text)) => {
-                    if self.native_string(&mut text) {
-                        rewritten.push_str(&raw[copied..start]);
-                        rewritten.push_str(&Value::String(text).to_string());
-                        copied = start + literal.len();
-                    }
-                }
-                _ => {}
+                continue;
+            }
+            let Ok(mut text) = serde_json::from_str::<String>(literal) else {
+                return self.invalid_arguments(raw);
+            };
+            if rest.trim_start().starts_with(':') {
+                self.protected(&text);
+            } else if self.native_string(&mut text) {
+                rewritten.push_str(&raw[copied..start]);
+                rewritten.push_str(&Value::String(text).to_string());
+                copied = start + literal.len();
             }
         }
         if copied != 0 && self.outcome.decision != Decision::Block {
