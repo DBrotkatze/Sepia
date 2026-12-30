@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, type ApiSharedTheme } from './api'
 import { readCache } from './read-cache.ts'
 import { LiveRefreshCoalescer, parseLiveEvent, type LiveRefreshDomains } from './live-refresh'
@@ -38,6 +38,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [initialization, setInitialization] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [session, setSession] = useState<ConsoleSession | null>(null)
+  // A role write can outlive its tab. Only a logout or account change
+  // should retire its callback, not another read of the same session.
+  const loginScope = useMemo(() => ({ active: false }), [session?.username])
+  useLayoutEffect(() => {
+    loginScope.active = true
+    return () => { loginScope.active = false }
+  }, [loginScope])
   const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
   const [data, setData] = useState<WorkspaceData>(() => ({
     providers: [],
@@ -356,6 +363,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setChannelGroups,
     refresh,
     checkGateway,
+    recheckSession: async () => {
+      if (session && loginScope.active) await checkGateway()
+    },
     run,
     login,
     loginWithPasskey,
@@ -378,6 +388,7 @@ export interface GatewayWorkspace extends WorkspaceData {
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
   refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>
   checkGateway: () => Promise<GatewayStatus>
+  recheckSession: () => Promise<void>
   run: <Value>(operation: () => Promise<Value>, domains?: readonly WorkspaceDomain[]) => Promise<Value>
   login: (username: string, password: string) => Promise<void>
   loginWithPasskey: (credential: Record<string, unknown>, challenge: string) => Promise<void>

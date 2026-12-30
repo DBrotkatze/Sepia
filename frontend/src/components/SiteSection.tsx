@@ -28,7 +28,7 @@ import { DialogActions, Field, InfoTip, Modal, StatusText } from './UI'
  * administrator-only; every role sees the status.
  */
 export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
-  const { notify, checkGateway, refresh } = useWorkspace()
+  const { notify, recheckSession, refresh } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
   const [state, setState] = useState<SiteState | null>(null)
@@ -122,13 +122,9 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     }
   }
 
-  const finishPairing = async (result: PairResult) => {
-    setConfirming(null)
-    setToken('')
-    if (result.sync_error) notify(`${t('sitePairedSyncFailed')} ${syncErrorText(result.sync_error)}`)
-    else notify(t('sitePaired'))
-    // The session carries the new role and the workspace the new configuration.
-    await Promise.all([site.refresh(), checkGateway()])
+  const refreshRole = async () => {
+    // The session carries the new role even after leaving the site tab.
+    await Promise.all([mounted.current && site.refresh(), recheckSession()])
   }
 
   const pair = async (confirm: boolean) => {
@@ -148,9 +144,17 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
         method: 'POST',
         body: JSON.stringify({ primary_url: address, token: pairing, confirm }),
       })
-      if (!mounted.current) return
-      if (result.status === 'confirm') setConfirming(result)
-      else await finishPairing(result)
+      if (result.status !== 'paired') {
+        if (mounted.current && result.status === 'confirm') setConfirming(result)
+        return
+      }
+      if (mounted.current) {
+        setConfirming(null)
+        setToken('')
+        if (result.sync_error) notify(`${t('sitePairedSyncFailed')} ${syncErrorText(result.sync_error)}`)
+        else notify(t('sitePaired'))
+      }
+      await refreshRole()
     } catch (cause) {
       if (mounted.current) notify(describe(cause))
     } finally {
@@ -206,10 +210,11 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     setBusy(true)
     try {
       await api('/api/v1/site', { method: 'PUT', body: '{}' })
-      if (!mounted.current) return
-      setPromoteOpen(false)
-      notify(t('sitePromoted'))
-      await Promise.all([site.refresh(), checkGateway()])
+      if (mounted.current) {
+        setPromoteOpen(false)
+        notify(t('sitePromoted'))
+      }
+      await refreshRole()
     } catch (cause) {
       if (mounted.current) notify(describe(cause))
     } finally {
