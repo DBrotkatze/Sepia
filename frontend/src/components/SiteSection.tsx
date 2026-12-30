@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Copy, LoaderCircle, RefreshCw } from 'lucide-react'
 import { api, ApiError } from '../api'
+import { createPoll } from '../polling'
 import { formatRequestDateTime } from '../analytics'
 import { useLocale, useWorkspace, useTranslation } from '../workspace'
 import {
@@ -43,41 +44,28 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
   const [copied, setCopied] = useState(false)
   // The stage of the manual sync job the console is following, if any.
   const [syncPhase, setSyncPhase] = useState<SiteSyncPhase | null>(null)
-  // Polls, action refreshes and manual sync results all update the same role.
-  const stateRequest = useRef(0)
   const mounted = useRef(true)
+  const [site] = useState(() => createPoll<SiteState>(
+    (options) => api('/api/v1/site', options),
+    (next) => {
+      setState(next)
+      setLoadError('')
+    },
+    (cause) => setLoadError(cause instanceof Error ? cause.message : String(cause)),
+  ))
+
   useEffect(() => {
     mounted.current = true
+    void site.poll()
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void site.poll()
+    }, 5000)
     return () => {
       mounted.current = false
-      stateRequest.current++
+      site.invalidate()
+      window.clearInterval(timer)
     }
-  }, [])
-
-  const applyState = useCallback((request: number, next: SiteState) => {
-    if (request !== stateRequest.current) return
-    setState(next)
-    setLoadError('')
-  }, [])
-
-  const load = useCallback(async () => {
-    const request = ++stateRequest.current
-    try {
-      applyState(request, await api<SiteState>('/api/v1/site'))
-    } catch (cause) {
-      if (request !== stateRequest.current) return
-      setLoadError(cause instanceof Error ? cause.message : String(cause))
-    }
-  }, [applyState])
-
-  useEffect(() => {
-    void load()
-    // A replica's link changes in the background; keep the shown status fresh.
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void load()
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [load])
+  }, [site])
 
   // Gateway status codes become the console language; anything else is shown
   // as the gateway wrote it.
@@ -105,15 +93,16 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
         method: 'POST',
         body: JSON.stringify({ name }),
       })
+      if (!mounted.current) return
       setIssued({ name: created.name, token: created.token })
       setPairingName('')
       setCopied(false)
       notify(t('sitePairingCreatedNotice'))
-      await load()
+      await site.refresh()
     } catch (cause) {
-      notify(describe(cause))
+      if (mounted.current) notify(describe(cause))
     } finally {
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
@@ -122,13 +111,14 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     setBusy(true)
     try {
       await api(`/api/v1/site/pairings/${revoking.id}`, { method: 'DELETE' })
+      if (!mounted.current) return
       notify(t('sitePairingRevoked'))
       setRevoking(null)
-      await load()
+      await site.refresh()
     } catch (cause) {
-      notify(describe(cause))
+      if (mounted.current) notify(describe(cause))
     } finally {
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
@@ -138,8 +128,7 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     if (result.sync_error) notify(`${t('sitePairedSyncFailed')} ${syncErrorText(result.sync_error)}`)
     else notify(t('sitePaired'))
     // The session carries the new role and the workspace the new configuration.
-    await checkGateway()
-    await load()
+    await Promise.all([site.refresh(), checkGateway()])
   }
 
   const pair = async (confirm: boolean) => {
@@ -159,53 +148,57 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
         method: 'POST',
         body: JSON.stringify({ primary_url: address, token: pairing, confirm }),
       })
+      if (!mounted.current) return
       if (result.status === 'confirm') setConfirming(result)
       else await finishPairing(result)
     } catch (cause) {
-      notify(describe(cause))
+      if (mounted.current) notify(describe(cause))
     } finally {
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
   const syncNow = async () => {
-    const request = ++stateRequest.current
     setBusy(true)
     try {
       // The sync runs as a job; the console follows its stage until it ended.
       // (An older gateway answers the site value directly.)
-      const answer = await api<SiteState | SiteSyncJob>('/api/v1/site/sync', { method: 'POST', body: '{}' })
-      let next: SiteState
-      if (isSiteSyncJob(answer)) {
-        let job = answer
-        while (job.phase !== 'done' && job.phase !== 'failed') {
-          setSyncPhase(job.phase)
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 1500))
-          if (!mounted.current) return
-          job = await api<SiteSyncJob>('/api/v1/site/sync')
-        }
-        setSyncPhase(null)
-        if (!job.result) {
-          notify(`${t('siteSyncFailed')} ${syncErrorText(job.error ?? '')}`.trim())
-          return
-        }
-        next = job.result
-      } else {
-        next = answer
+      let answer = await api<SiteState | SiteSyncJob>('/api/v1/site/sync', { method: 'POST', body: '{}' })
+      if (!mounted.current) return
+      while (isSiteSyncJob(answer) && answer.phase !== 'done' && answer.phase !== 'failed') {
+        setSyncPhase(answer.phase)
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 1500))
+        if (!mounted.current) return
+        answer = await api<SiteSyncJob>('/api/v1/site/sync')
+        if (!mounted.current) return
       }
-      applyState(request, next)
-      if (next.ok) {
+      setSyncPhase(null)
+      // Retire even snapshots taken mid-job. While the fresh GET runs, show
+      // the result only for an unchanged site or a newer version of the same link.
+      void site.refresh()
+      const next = isSiteSyncJob(answer) ? answer.result : answer
+      if (next) {
+        setState((current) => {
+          if (current === state) return next
+          if (current?.role !== 'replica' || !current.link || !next.link) return current
+          return current.link.pairing_id === next.link.pairing_id &&
+            next.link.last_sync_version > current.link.last_sync_version ? next : current
+        })
+      }
+      if (next?.ok) {
         notify(t('siteSyncDone'))
         // The mirrored configuration may have changed: every panel re-reads it.
         await refresh()
       } else {
-        notify(`${t('siteSyncFailed')} ${syncErrorText(next.link?.last_sync_error ?? '')}`.trim())
+        const error = next?.link?.last_sync_error ?? (isSiteSyncJob(answer) ? answer.error : null)
+        notify(`${t('siteSyncFailed')} ${syncErrorText(error ?? '')}`.trim())
       }
     } catch (cause) {
+      if (!mounted.current) return
       setSyncPhase(null)
       notify(describe(cause))
     } finally {
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
@@ -213,14 +206,14 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     setBusy(true)
     try {
       await api('/api/v1/site', { method: 'PUT', body: '{}' })
+      if (!mounted.current) return
       setPromoteOpen(false)
       notify(t('sitePromoted'))
-      await checkGateway()
-      await load()
+      await Promise.all([site.refresh(), checkGateway()])
     } catch (cause) {
-      notify(describe(cause))
+      if (mounted.current) notify(describe(cause))
     } finally {
-      setBusy(false)
+      if (mounted.current) setBusy(false)
     }
   }
 
@@ -228,10 +221,11 @@ export function SiteSection({ isAdmin }: { isAdmin: boolean }) {
     if (!issued) return
     try {
       await navigator.clipboard.writeText(issued.token)
+      if (!mounted.current) return
       setCopied(true)
       notify(t('siteTokenCopied'))
     } catch {
-      notify(t('clipboardUnavailable'))
+      if (mounted.current) notify(t('clipboardUnavailable'))
     }
   }
 

@@ -98,7 +98,7 @@ export class ApiError extends Error {
 }
 
 export function apiClient(fetcher: typeof fetch = fetch) {
-  return async <T>(url: string, options: RequestInit = {}): Promise<T> => {
+  const request = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
     const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData
     const response = await fetcher(url, {
       credentials: 'same-origin',
@@ -130,6 +130,20 @@ export function apiClient(fetcher: typeof fetch = fetch) {
       )
     }
     return body as T
+  }
+
+  // Only plain GETs opt in. Each poller owns its map so a refresh can detach
+  // earlier reads without sharing data between components or sessions.
+  return <T>(url: string, options: RequestInit | { inFlight: Map<string, Promise<T>> } = {}): Promise<T> => {
+    if (!('inFlight' in options)) return request<T>(url, options)
+    const { inFlight } = options
+    const pending = inFlight.get(url)
+    if (pending) return pending
+    const read = request<T>(url).finally(() => {
+      if (inFlight.get(url) === read) inFlight.delete(url)
+    })
+    inFlight.set(url, read)
+    return read
   }
 }
 export const api = apiClient()
