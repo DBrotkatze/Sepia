@@ -203,8 +203,7 @@ impl RoutingStats {
         }
     }
 
-    /// Remembers the candidate that just served `conversation`, if the route
-    /// keeps a conversation memory and the attempt succeeded.
+    /// Remembers the last successful candidate until it fails or is replaced.
     pub fn record_conversation(
         &self,
         conversation: Option<Conversation>,
@@ -215,10 +214,17 @@ impl RoutingStats {
         let Some(conversation) = conversation else {
             return;
         };
+        let mut inner = self.inner.lock().unwrap();
         if !success {
+            // A late failure must not evict another candidate that took over.
+            if let Some(((last_provider, last_model), _)) = inner.conversations.get(&conversation)
+                && *last_provider == provider_id
+                && last_model == model
+            {
+                inner.conversations.remove(&conversation);
+            }
             return;
         }
-        let mut inner = self.inner.lock().unwrap();
         if inner.conversations.len() >= MAX_CONVERSATIONS
             && !inner.conversations.contains_key(&conversation)
         {
@@ -716,8 +722,8 @@ mod tests {
             candidates()
         );
 
-        // A failure alone never moves a conversation; the success does, and
-        // only within its own key and conversation.
+        // A failure cannot establish a preference. A success does so only
+        // within its own key and conversation.
         stats.record_conversation(Some(talk), 1, "a", false);
         assert_eq!(
             order_with(
@@ -775,6 +781,42 @@ mod tests {
             &mut StdRng::seed_from_u64(0),
         );
         assert_eq!(ordered[0], (2, "b".to_string()));
+    }
+
+    #[test]
+    fn conversation_sticky_only_forgets_the_matching_failed_candidate() {
+        let stats = RoutingStats::default();
+        let talk = Conversation {
+            client_key_id: 1,
+            route_id: 7,
+            first_message: 1,
+        };
+        let other = Conversation {
+            first_message: 2,
+            ..talk
+        };
+        let scoped = OrderContext {
+            conversation: Some(talk),
+            ..context()
+        };
+        let ordered = || run(Strategy::ConversationSticky, &stats, &scoped, 0);
+
+        stats.record_conversation(Some(talk), 1, "a", true);
+        assert_eq!(ordered(), candidates());
+        stats.record_conversation(Some(talk), 2, "b", true);
+        assert_eq!(ordered()[0], (2, "b".into()));
+
+        // A late failure from the previous candidate must not evict B,
+        // even when the failed candidate shares B's provider or model.
+        for (provider, model) in [(1, "a"), (2, "a"), (1, "b")] {
+            stats.record_conversation(Some(talk), provider, model, false);
+            assert_eq!(ordered()[0], (2, "b".into()));
+        }
+
+        stats.record_conversation(Some(other), 2, "b", true);
+        stats.record_conversation(Some(talk), 2, "b", false);
+        assert_eq!(ordered(), candidates());
+        assert_eq!(stats.conversation_good(other), Some((2, "b".into())));
     }
 
     #[test]
