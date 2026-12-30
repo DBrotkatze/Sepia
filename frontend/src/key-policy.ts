@@ -52,12 +52,21 @@ export function splitExcludedProviders(
   }
   return { valid, missing }
 }
+
+function roundsToUnlimited(value: string, rounded: number) {
+  // Zero means unlimited. Check the digits before any exponent because
+  // Number() can already have rounded a positive value like 1e-400 to zero.
+  return rounded === 0 && /[1-9]/.test(value.split(/[eE]/, 1)[0])
+}
+
 export function parseTokenLimit(value: string) {
   const normalized = value.trim().toLowerCase().replace(/,/g, '')
   if (!normalized) return null
   const match = normalized.match(/^(\d+(?:\.\d+)?)(w|万|亿)?$/)
   if (!match) throw new Error('Invalid Token limit')
-  return Math.round(Number(match[1]) * (match[2] === '亿' ? 100000000 : match[2] ? 10000 : 1))
+  const tokens = Math.round(Number(match[1]) * (match[2] === '亿' ? 100000000 : match[2] ? 10000 : 1))
+  if (roundsToUnlimited(match[1], tokens)) throw new Error('Invalid Token limit')
+  return tokens
 }
 
 function nonNegative(value: string, label: string) {
@@ -102,13 +111,15 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   const customValue = draft.customValue.trim()
   if (!validCustomKey(customValue)) throw new Error('Invalid custom key')
   if (draft.expiresAt && !Number.isFinite(Date.parse(draft.expiresAt))) throw new Error('Invalid expiration date')
+  const maxAmount = draft.maxAmount.trim() ? nonNegative(draft.maxAmount, 'maximum amount') : null
+  if (maxAmount !== null && roundsToUnlimited(draft.maxAmount, Math.round(maxAmount * 1000000))) throw new Error('Invalid maximum amount')
   const mcpEnabled = draft.mcpEnabled === true
   return {
     ...rest,
     models: [...new Set([...routeModels, ...providerModels])],
     name: draft.name.trim(),
     customValue,
-    maxAmount: draft.maxAmount.trim() ? nonNegative(draft.maxAmount, 'maximum amount') : null,
+    maxAmount,
     tokenLimit: parseTokenLimit(draft.tokenLimit),
     rpm: nonNegative(draft.rpm, 'RPM'),
     tpm: nonNegative(draft.tpm, 'TPM'),

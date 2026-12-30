@@ -138,6 +138,36 @@ test('zero budgets and missing policy fields prefill as unlimited/empty', () => 
   assert.equal(wire.expires_at, null)
 })
 
+test('rejects a positive amount that would round to zero micros', () => {
+  const draft = keyEditDraft(stored, ['smart-route'])
+  assert.throws(() => parseKeyPolicy({ ...draft, maxAmount: '0.0000004' }), /maximum amount/)
+  assert.throws(() => parseKeyPolicy({ ...draft, maxAmount: '1e-400' }), /maximum amount/)
+})
+
+test('rejects positive token limits that round to zero after unit conversion', () => {
+  const draft = keyEditDraft(stored, ['smart-route'])
+  assert.throws(() => parseKeyPolicy({ ...draft, tokenLimit: '0.4' }), /Token/)
+  assert.throws(() => parseKeyPolicy({ ...draft, tokenLimit: '0.00004w' }), /Token/)
+  assert.throws(() => parseKeyPolicy({ ...draft, tokenLimit: '0.' + '0'.repeat(400) + '1' }), /Token/)
+})
+
+test('keeps unlimited and minimum key limits on create and edit', () => {
+  const draft = keyEditDraft(stored, ['smart-route'])
+  for (const [maxAmount, tokenLimit, expected] of [
+    ['', '', 0],
+    ['0', '0', 0],
+    ['0e-400', '0万', 0],
+    ['0.0000005', '0.5', 1],
+    ['0.000001', '0.0001w', 1],
+  ]) {
+    const policy = parseKeyPolicy({ ...draft, maxAmount, tokenLimit })
+    for (const wire of [keyInput(policy, stored, providers), keyCreateInput(policy, providers)]) {
+      assert.equal(wire.max_amount_micros, expected)
+      assert.equal(wire.token_limit, expected)
+    }
+  }
+})
+
 test('unrelated edits preserve the exact expired wire timestamp', () => {
   const expired = { ...stored, expires_at: '2020-01-01T09:12:37.123Z' }
   const draft = keyEditDraft(expired, ['smart-route'])
