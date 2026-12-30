@@ -161,29 +161,17 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if let Some(n) = request.top_p {
         map.insert("top_p".into(), n.into());
     }
-    if !request.tools.is_empty() {
-        map.insert(
-            "tools".into(),
-            Value::Array(
-                request
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters})
-                    })
-                    .collect(),
-            ),
-        );
+    let tools = request.non_gemini_tools()
+        .map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters}))
+        .collect::<Vec<_>>();
+    if !tools.is_empty() {
+        map.insert("tools".into(), Value::Array(tools));
     }
-    if request.tool_choice != ToolChoice::Auto || !request.allowed_tools.is_empty() {
+    if let Some(mode) = request.non_gemini_tool_mode("required") {
         let choice = if request.allowed_tools.len() == 1 {
             json!({"type":"function","name":request.allowed_tools[0]})
         } else {
-            json!(match request.tool_choice {
-                ToolChoice::Auto => "auto",
-                ToolChoice::None => "none",
-                ToolChoice::Required => "required",
-            })
+            json!(mode)
         };
         map.insert("tool_choice".into(), choice);
     }

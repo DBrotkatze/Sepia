@@ -305,14 +305,15 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         map.insert("stop_sequences".into(), json!(request.stop));
     }
-    if !request.tools.is_empty() {
-        map.insert("tools".into(), Value::Array(request.tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters})).collect()));
+    let tools = request.non_gemini_tools().map(|tool| json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters})).collect::<Vec<_>>();
+    if !tools.is_empty() {
+        map.insert("tools".into(), Value::Array(tools));
     }
-    if request.tool_choice != ToolChoice::Auto || !request.allowed_tools.is_empty() {
+    if let Some(mode) = request.non_gemini_tool_mode("any") {
         let choice = if let Some(name) = request.allowed_tools.first() {
             json!({"type":"tool","name":name})
         } else {
-            json!({"type":match request.tool_choice { ToolChoice::Auto => "auto", ToolChoice::None => "none", ToolChoice::Required => "any" }})
+            json!({"type":mode})
         };
         map.insert("tool_choice".into(), choice);
     }
