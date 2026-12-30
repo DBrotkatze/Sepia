@@ -1327,13 +1327,18 @@ async fn backend_contract(backend: Backend) {
     .execute(&side)
     .await
     .unwrap();
-    assert!(
-        store
-            .maintain_usage_rollup_step()
-            .await
-            .expect("the rollup must write a closed hour on this engine"),
-        "the history pass rolls the closed hour"
-    );
+    // The history walk commits one hour per step (PR #258), so run it until
+    // the hour holding the backdated request has been rolled.
+    let mut steps = 0;
+    while store
+        .maintain_usage_rollup_step()
+        .await
+        .expect("the rollup must write closed hours on this engine")
+    {
+        steps += 1;
+        assert!(steps < 8, "the history walk must reach the first request");
+    }
+    assert!(steps > 0, "the history pass rolls the closed hour");
     let hour = two_hours_ago.format("%Y-%m-%dT%H:00:00Z").to_string();
     let rolled: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM usage_hourly WHERE hour = {} AND dimension = 'total'",
