@@ -1454,18 +1454,6 @@ async fn backup_download(
     let Ok(file) = tokio::fs::File::open(path).await else {
         return error(StatusCode::NOT_FOUND, "backup not found");
     };
-    let stream = async_stream::stream! {
-        use tokio::io::AsyncReadExt;
-        let mut file = file;
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            match file.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(n) => yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n])),
-                Err(_) => break,
-            }
-        }
-    };
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
@@ -1474,10 +1462,27 @@ async fn backup_download(
                 "attachment; filename=\"sepia-backup.sepia\"",
             ),
         ],
-        Body::from_stream(stream),
+        Body::from_stream(backup_download_stream(file)),
     )
         .into_response()
 }
+
+fn backup_download_stream(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+) -> impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> {
+    async_stream::try_stream! {
+        use tokio::io::AsyncReadExt;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            yield bytes::Bytes::copy_from_slice(&buffer[..n]);
+        }
+    }
+}
+
 async fn backup_restore_check(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -5032,6 +5037,57 @@ async fn cancel_proxy_subscription_refresh(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod backup_download_tests {
+    use super::backup_download_stream;
+    use futures_util::{StreamExt, TryStreamExt};
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+    struct ReadFailure;
+
+    impl AsyncRead for ReadFailure {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("read failed")))
+        }
+    }
+
+    #[tokio::test]
+    async fn download_reports_a_read_error_once_after_the_first_chunk() {
+        let reader = b"first".as_slice().chain(ReadFailure);
+        let stream = backup_download_stream(reader);
+        tokio::pin!(stream);
+        assert_eq!(stream.next().await.unwrap().unwrap(), &b"first"[..]);
+        assert!(matches!(stream.next().await, Some(Err(_))));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_download_ends_without_a_chunk() {
+        let stream = backup_download_stream(b"".as_slice());
+        tokio::pin!(stream);
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn download_delivers_all_bytes_across_chunks() {
+        let data = vec![42; 64 * 1024 + 1];
+        let chunks = backup_download_stream(data.as_slice())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(chunks.concat(), data);
     }
 }
 
