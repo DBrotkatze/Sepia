@@ -385,11 +385,12 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
             FinishReason::Stop
         });
     let (input_tokens, output_tokens) = usage(root, "promptTokenCount", "candidatesTokenCount")?;
-    let (cached_tokens, cache_write_tokens, reasoning_tokens) = root
-        .get("usageMetadata")
-        .map(usage_details)
-        .transpose()?
-        .unwrap_or((0, 0, 0));
+    let metadata = root.get("usageMetadata").unwrap_or(&Value::Null);
+    let (cached_tokens, cache_write_tokens, reasoning_tokens) = usage_details(metadata)?;
+    // Cached content is already in the prompt count. Tool prompts are separate.
+    let input_tokens = input_tokens
+        .checked_add(usage_token(metadata, "toolUsePromptTokenCount")?)
+        .ok_or("upstream input usage exceeds the gateway token limit")?;
     let output_tokens = output_tokens
         .checked_add(reasoning_tokens)
         .ok_or("upstream output usage exceeds the gateway token limit")?;
