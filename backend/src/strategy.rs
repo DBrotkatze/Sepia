@@ -401,12 +401,9 @@ fn order_with(
             ordered.sort_by_key(|(provider_id, _)| stats.inflight(*provider_id));
         }
         Strategy::CostOptimized => {
-            ordered.sort_by_key(|candidate| {
-                context
-                    .prices
-                    .get(candidate)
-                    .map(|(input, output)| input.saturating_add(*output))
-                    .unwrap_or(i64::MAX)
+            ordered.sort_by_key(|candidate| match context.prices.get(candidate) {
+                Some(&(input, output)) => (false, i128::from(input) + i128::from(output)),
+                None => (true, 0),
             });
         }
         Strategy::Latency => {
@@ -610,6 +607,24 @@ mod tests {
         // Unpriced candidates keep relative saved order behind priced ones.
         assert_eq!(ordered[2].0, 2);
         assert_eq!(ordered[3].0, 4);
+    }
+
+    #[test]
+    fn cost_optimized_orders_extreme_prices_before_unpriced() {
+        let stats = RoutingStats::default();
+        // Candidate 1 is unpriced. The other totals are 2*MAX, MAX+1 and MAX.
+        let prices = HashMap::from([
+            ((2, "b".to_string()), (i64::MAX, i64::MAX)),
+            ((3, "c".to_string()), (i64::MAX, 1)),
+            ((4, "d".to_string()), (i64::MAX - 1, 1)),
+        ]);
+        let context = OrderContext {
+            prices: &prices,
+            ..context()
+        };
+        let ordered = run(Strategy::CostOptimized, &stats, &context, 0);
+        let ids: Vec<_> = ordered.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [4, 3, 2, 1]);
     }
 
     #[test]
