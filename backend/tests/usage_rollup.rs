@@ -720,6 +720,87 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
     assert_eq!(meta, 0);
 }
 
+#[tokio::test]
+async fn the_history_walk_rolls_one_hour_per_step() {
+    use chrono::{DateTime, Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("walk.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store.create_client_key(key_input("walk")).await.unwrap();
+    let now = Utc::now().duration_trunc(Duration::hours(1)).unwrap();
+    for hours_back in 1..=3 {
+        backdated(
+            &pool,
+            &hours_back.to_string(),
+            key.id,
+            "success",
+            now - Duration::hours(hours_back) + Duration::minutes(5),
+        )
+        .await;
+    }
+    let hour_key = |hour: DateTime<Utc>| hour.format("%Y-%m-%dT%H:00:00Z").to_string();
+    let parse = |key: &str| {
+        DateTime::parse_from_rfc3339(key)
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+    let mut walked: Vec<DateTime<Utc>> = Vec::new();
+    let mut previous_rolled: Option<DateTime<Utc>> = None;
+    while store.maintain_usage_rollup_step().await.unwrap() {
+        let (history, rolled): (String, String) = sqlx::query_as(
+            "SELECT (SELECT value FROM usage_rollup_meta WHERE key = 'history_through'),
+                    (SELECT value FROM usage_rollup_meta WHERE key = 'rolled_through')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let (history, rolled) = (parse(&history), parse(&rolled));
+        if previous_rolled.is_some_and(|before| rolled > before) {
+            // The clock crossed an hour boundary during the test: the step
+            // was a forward one and left the walk where it was.
+            previous_rolled = Some(rolled);
+            continue;
+        }
+        previous_rolled = Some(rolled);
+        // The walk starts where the forward watermark is first written, and
+        // each hour is walked from the one the step before rolled.
+        let upper = walked.last().copied().unwrap_or(rolled);
+        assert_eq!(
+            upper - history,
+            Duration::hours(1),
+            "one hour per step: {walked:?} then {history}"
+        );
+        let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE hour < ?")
+            .bind(hour_key(history))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(below, 0, "a step never rolls past its hour");
+        walked.push(history);
+    }
+    assert_eq!(
+        walked.last().copied(),
+        Some(now - Duration::hours(3)),
+        "the walk ends at the first request's hour"
+    );
+    let hours: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT hour, requests FROM usage_hourly WHERE dimension = 'total' AND requests > 0 ORDER BY hour",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        hours,
+        (1..=3)
+            .rev()
+            .map(|back| (hour_key(now - Duration::hours(back)), 1))
+            .collect::<Vec<(String, i64)>>(),
+        "each closed hour is rolled once, with its request"
+    );
+}
+
 /// Hours that closed after the history walk's watermark are rolled forward
 /// by the background pass and by reads, and a read never takes an hour it
 /// has not rolled for rolled. The forward watermark used to stay unwritten,

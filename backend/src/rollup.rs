@@ -97,13 +97,14 @@ const ATTEMPT_COLUMNS: [&str; 5] = [
 const ROLLED_THROUGH: &str = "rolled_through";
 const HISTORY_THROUGH: &str = "history_through";
 
-/// Pause between two one-hour background writes, long enough for inference
-/// and management writes to take the database's write lock in between.
+/// Pause between two background steps, long enough for inference and
+/// management writes to take the database's write lock in between.
 const ROLLUP_STEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
-/// How far one background step walks: each hour inside it is still written
-/// in its own transaction (`rollup_hours`), and the step ends with
-/// `ROLLUP_STEP_PAUSE` before the next piece starts.
-const BACKFILL_PIECE: Duration = Duration::hours(6);
+/// How far one forward step reaches: each hour inside it is written in its
+/// own transaction (`rollup_hours`). A step into the history rolls one hour
+/// in one transaction, so a long history never holds the write lock over
+/// several hours' aggregation.
+const FORWARD_STEP: Duration = Duration::hours(6);
 /// Grace before the background task writes anything: first-run setup,
 /// logins and the console's first reads must not race it. A deferred
 /// transaction that read before another writer committed is failed by
@@ -1103,10 +1104,10 @@ impl Store {
                 .or_else(|| history_stored.clone())
                 .unwrap_or_else(|| hour_key(current)),
         )?;
-        // Closed hours the reads did not maintain themselves: one piece of
-        // short per-hour writes.
+        // Closed hours the reads did not maintain themselves: one forward
+        // step of short per-hour writes.
         if rolled_at < current {
-            let to = (rolled_at + BACKFILL_PIECE).min(current);
+            let to = (rolled_at + FORWARD_STEP).min(current);
             self.rollup_hours(kind, rolled_at, to).await?;
             self.set_meta(ROLLED_THROUGH, &hour_key(to)).await?;
             return Ok(true);
@@ -1128,8 +1129,12 @@ impl Store {
         if history_at <= first {
             return Ok(false);
         }
+        // The newest hour not yet walked, alone: its rows and the watermark
+        // below it commit together, and the step ends with the pause before
+        // the next hour starts. `history_at` and `first` are both hour
+        // floors, so the hour never reaches below `first`.
         let to = history_at;
-        let from = (history_at - BACKFILL_PIECE).max(first);
+        let from = history_at - Duration::hours(1);
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -1194,11 +1199,11 @@ impl Store {
         Ok(())
     }
 
-    /// Aggregates in the background, one piece of short per-hour writes at a
-    /// time with a pause between two pieces: the history below
-    /// `history_through` (until the first request, so no read pays for it)
-    /// and the closed hours since
-    /// `rolled_through` (so a read after a quiet period finds them rolled).
+    /// Aggregates in the background, one short write at a time with a pause
+    /// between two steps: the history below `history_through` (until the
+    /// first request, so no read pays for it), one hour per step, and the
+    /// closed hours since `rolled_through` (so a read after a quiet period
+    /// finds them rolled).
     /// Starts after [`ROLLUP_START_DELAY`] so first-run setup and the first
     /// logins never race its writes. Runs until the process stops; a failing
     /// step is logged and retried on the next pass.

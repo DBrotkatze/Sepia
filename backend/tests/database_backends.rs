@@ -1325,13 +1325,13 @@ async fn backend_contract(backend: Backend) {
     .execute(&side)
     .await
     .unwrap();
-    assert!(
-        store
-            .maintain_usage_rollup_step()
-            .await
-            .expect("the rollup must write a closed hour on this engine"),
-        "the history pass rolls the closed hour"
-    );
+    // The history pass rolls one closed hour per step, newest first, until
+    // it reaches the first request.
+    while store
+        .maintain_usage_rollup_step()
+        .await
+        .expect("the rollup must write a closed hour on this engine")
+    {}
     let hour = two_hours_ago.format("%Y-%m-%dT%H:00:00Z").to_string();
     let rolled: i64 = sqlx::query_scalar(&format!(
         "SELECT COUNT(*) FROM usage_hourly WHERE hour = {} AND dimension = 'total'",
