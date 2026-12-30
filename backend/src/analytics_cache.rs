@@ -18,9 +18,33 @@ pub struct AllTimeCache {
 
 #[derive(Clone)]
 struct Cached {
-    value: Value,
+    // A cold refresh has no result yet. It must miss both reads.
+    value: Option<Value>,
     at: Instant,
     refreshing: bool,
+}
+
+/// Owns the refresh claim across the await, including cancellation and unwinding.
+pub(crate) struct RefreshGuard<'a> {
+    cache: &'a AllTimeCache,
+    key: &'a str,
+    armed: bool,
+}
+
+impl RefreshGuard<'_> {
+    pub(crate) fn store(mut self, value: Value) {
+        self.cache.store(self.key, value);
+        // The store released this claim. A new reader may already own the next one.
+        self.armed = false;
+    }
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.end_refresh(self.key);
+        }
+    }
 }
 
 impl Default for AllTimeCache {
@@ -48,17 +72,22 @@ impl AllTimeCache {
         entries
             .get(key)
             .filter(|entry| entry.at.elapsed() < self.ttl)
-            .map(|entry| entry.value.clone())
+            .and_then(|entry| entry.value.clone())
     }
 
     /// The stored value regardless of age; `None` while the very first read of
-    /// the key is still running (its placeholder is null).
+    /// the key is still running.
     pub fn stale(&self, key: &str) -> Option<Value> {
         let entries = self.inner.lock().unwrap();
-        entries
-            .get(key)
-            .filter(|entry| !entry.value.is_null())
-            .map(|entry| entry.value.clone())
+        entries.get(key).and_then(|entry| entry.value.clone())
+    }
+
+    pub(crate) fn try_refresh<'a>(&'a self, key: &'a str) -> Option<RefreshGuard<'a>> {
+        self.begin_refresh(key).then(|| RefreshGuard {
+            cache: self,
+            key,
+            armed: true,
+        })
     }
 
     /// Claims the refresh for `key`; `false` when another reader already holds it.
@@ -74,7 +103,7 @@ impl AllTimeCache {
                 entries.insert(
                     key.to_string(),
                     Cached {
-                        value: Value::Null,
+                        value: None,
                         at: Instant::now(),
                         refreshing: true,
                     },
@@ -89,7 +118,7 @@ impl AllTimeCache {
         entries.insert(
             key.to_string(),
             Cached {
-                value,
+                value: Some(value),
                 at: Instant::now(),
                 refreshing: false,
             },
@@ -98,8 +127,13 @@ impl AllTimeCache {
 
     /// Releases a failed refresh; the previous value is kept.
     pub fn end_refresh(&self, key: &str) {
-        if let Some(entry) = self.inner.lock().unwrap().get_mut(key) {
-            entry.refreshing = false;
+        let mut entries = self.inner.lock().unwrap();
+        if let Some(entry) = entries.get_mut(key) {
+            if entry.value.is_some() {
+                entry.refreshing = false;
+            } else {
+                entries.remove(key);
+            }
         }
     }
 }
@@ -122,6 +156,8 @@ mod tests {
         assert_eq!(cache.fresh("k"), Some(json!({"requests": 1})));
         std::thread::sleep(Duration::from_millis(60));
         assert!(cache.fresh("k").is_none());
+        assert!(cache.begin_refresh("k"));
+        assert!(!cache.begin_refresh("k"));
         assert_eq!(cache.stale("k"), Some(json!({"requests": 1})));
     }
 
@@ -131,10 +167,20 @@ mod tests {
         assert!(cache.begin_refresh("k"));
         assert!(!cache.begin_refresh("k"));
         // Nothing was computed yet: a concurrent reader gets no value and must compute.
+        assert!(cache.fresh("k").is_none());
         assert!(cache.stale("k").is_none());
         cache.store("k", json!({"requests": 1}));
         assert!(cache.begin_refresh("k"));
         assert_eq!(cache.stale("k"), Some(json!({"requests": 1})));
+    }
+
+    #[test]
+    fn a_failed_first_read_leaves_no_entry_and_can_retry() {
+        let cache = AllTimeCache::default();
+        assert!(cache.begin_refresh("k"));
+        cache.end_refresh("k");
+        assert!(!cache.inner.lock().unwrap().contains_key("k"));
+        assert!(cache.begin_refresh("k"));
     }
 
     #[test]

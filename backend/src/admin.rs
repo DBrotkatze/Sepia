@@ -2860,6 +2860,8 @@ async fn usage_series(
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage-series|{group_by}|{}", scope_key(key_id)),
+            (from, to),
+            Some(group_by),
             compute,
         )
         .await
@@ -3717,31 +3719,32 @@ async fn settings(State(state): State<AppState>) -> Response {
 async fn all_time_aggregate<F, Fut>(
     cache: &crate::analytics_cache::AllTimeCache,
     key: String,
+    (from, to): (Option<&str>, Option<&str>),
+    group_by: Option<&str>,
     compute: F,
 ) -> Result<serde_json::Value, String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<serde_json::Value, String>>,
 {
+    // Cache hits skip the store, so enforce the same window and grouping
+    // rules before reading or claiming an entry.
+    crate::settings::period_window("all", from, to)?;
+    if let Some(group_by) = group_by {
+        crate::settings::usage_group(group_by)?;
+    }
     if let Some(value) = cache.fresh(&key) {
         return Ok(value);
     }
-    if !cache.begin_refresh(&key) {
+    let Some(refresh) = cache.try_refresh(&key) else {
         if let Some(value) = cache.stale(&key) {
             return Ok(value);
         }
         return compute().await;
-    }
-    match compute().await {
-        Ok(value) => {
-            cache.store(&key, value.clone());
-            Ok(value)
-        }
-        Err(message) => {
-            cache.end_refresh(&key);
-            Err(message)
-        }
-    }
+    };
+    let value = compute().await?;
+    refresh.store(value.clone());
+    Ok(value)
 }
 /// The `key_id` scope as a cache-key fragment; `-` is the unscoped read.
 fn scope_key(key_id: Option<i64>) -> String {
@@ -3775,6 +3778,8 @@ async fn analytics(
         all_time_aggregate(
             &state.all_time_cache,
             format!("analytics|{}|{}", scope_key(key_id), sections.key()),
+            (from, to),
+            None,
             compute,
         )
         .await
@@ -3810,6 +3815,8 @@ async fn usage(
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage|{group_by}|{}", scope_key(key_id)),
+            (from, to),
+            Some(group_by),
             compute,
         )
         .await
@@ -5004,6 +5011,116 @@ async fn cancel_proxy_subscription_refresh(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod all_time_tests {
+    use super::*;
+    use crate::analytics_cache::AllTimeCache;
+    use futures_util::FutureExt;
+    use std::time::Duration;
+
+    fn cancel_refresh(cache: &AllTimeCache) {
+        let refresh =
+            all_time_aggregate(cache, "k".into(), (None, None), None, std::future::pending);
+        // Poll through the claim, then drop the pending computation.
+        assert!(refresh.now_or_never().is_none());
+    }
+
+    async fn assert_retry_is_cached(cache: &AllTimeCache) {
+        let read = |requests| {
+            all_time_aggregate(cache, "k".into(), (None, None), None, move || async move {
+                Ok(json!({"requests": requests}))
+            })
+        };
+        assert_eq!(read(1).await.unwrap(), json!({"requests": 1}));
+        assert_eq!(cache.fresh("k"), Some(json!({"requests": 1})));
+        assert_eq!(read(2).await.unwrap(), json!({"requests": 1}));
+    }
+
+    #[tokio::test]
+    async fn cancelled_cold_refresh_allows_retry() {
+        let cache = AllTimeCache::default();
+        cancel_refresh(&cache);
+        assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_stale_refresh_keeps_value_and_allows_retry() {
+        let ttl = Duration::from_millis(100);
+        let cache = AllTimeCache::shared(ttl);
+        cache.store("k", json!({"requests": 0}));
+        tokio::time::sleep(ttl).await;
+        cancel_refresh(&cache);
+        assert_eq!(cache.stale("k"), Some(json!({"requests": 0})));
+        assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn panicking_refresh_allows_retry() {
+        let cache = AllTimeCache::default();
+        let refresh = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+            panic!("computation failed")
+        });
+        assert!(refresh.catch_unwind().await.is_err());
+        assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_all_time_usage_returns_objects_on_a_cold_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("usage.db"))
+            .await
+            .unwrap();
+        let mut state = AppState::for_testing(store.clone()).await;
+        state.all_time_cache = Default::default();
+        let key = store
+            .create_client_key(UpsertClientKey {
+                name: "usage".into(),
+                models: vec!["*".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap();
+        let id = store
+            .begin_request(key.id, crate::ProviderProtocol::OpenAI, "demo")
+            .await
+            .unwrap();
+        store
+            .finish_request(&id, "success", 1, 1, 10)
+            .await
+            .unwrap();
+
+        // Hold every connection until both handlers have polled once. The
+        // first cannot finish its query before the second checks the cache.
+        let pool = store.pool.raw();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let read = || {
+            let query = [
+                ("period".into(), "all".into()),
+                ("group_by".into(), "key".into()),
+            ];
+            usage(State(state.clone()), Query(query.into()))
+        };
+        let (first, second, ()) = tokio::join!(biased; read(), read(), async { drop(held) });
+        for response in [first, second, read().await] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert!(value.is_object(), "{value}");
+            assert_eq!(value["totals"]["requests"], 1);
+        }
     }
 }
 
