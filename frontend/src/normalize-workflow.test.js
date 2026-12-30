@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { compileNormalizeRules, createModelNormalizer, normalizeModelName } from './model-normalize.ts'
 import { buildModelNamesExport, candidateCoverage, modelChannelsFilename, parseRulesFile } from './normalize-workflow.ts'
 
 test('export deduplicates, trims and sorts model names', () => {
@@ -49,6 +50,23 @@ test('rules file normalizes separators, lowercases canonicals and deduplicates',
       { variant: 'gpt-y', canonical: 'gpt-x' },
     ],
   })
+})
+
+test('import preview compiles mappings once and keeps every normalized name', () => {
+  const names = ['dmxapi-atlas-cc', 'atlas', 'atlas-v2', 'other-free', 'Other']
+  const rules = { explicitMappings: [{ variant: 'atlas', canonical: 'atlas-v2' }] }
+  const expected = names.map((name) => normalizeModelName(name, compileNormalizeRules(rules)))
+  // Each compilation iterates the mappings once to build both lookup tables.
+  let passes = 0
+  const normalize = createModelNormalizer({
+    get explicitMappings() {
+      passes++
+      return rules.explicitMappings
+    },
+  })
+  assert.deepEqual(names.map(normalize), expected)
+  assert.deepEqual(candidateCoverage(names, normalize), { input: 5, canonical: 2, merged: 3 })
+  assert.equal(passes, 1)
 })
 
 test('candidate coverage counts inputs, canonical names and merged variants', () => {
