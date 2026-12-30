@@ -189,6 +189,12 @@ export function filterModels(models: string[], query: string): string[] {
   return models.filter((model) => model.toLowerCase().includes(needle))
 }
 
+/** Show matches as they arrive, but defer all empty states until the batch ends. */
+export function searchCatalog(models: string[], query: string, fetching: boolean) {
+  const visible = filterModels(models, query)
+  return { visible, showEmpty: !fetching && !visible.length }
+}
+
 /** Merge a selection into the configured list without duplicates, keeping order. */
 export function addSelectedModels(current: string[], selected: string[]): string[] {
   const merged = [...current]

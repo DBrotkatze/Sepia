@@ -4,7 +4,7 @@ import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import { api, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
-import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, filterModels, keyProgress, mergeDetectedModels, type KeyDetection, type ProbeRun } from '../fetch-models'
+import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
@@ -486,7 +486,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const checks = keyProgress(testDrafts, 'check', testing)
   const inferences = keyProgress(firstKeys, 'probe', probing)
   const { models: fetchUnion, showUnion, failed } = catalogProgress(fetchResults, fetching)
-  const visibleUnion = filterModels(fetchUnion, fetchQuery)
+  const { visible: visibleUnion, showEmpty: showEmptyUnion } = searchCatalog(fetchUnion, fetchQuery, fetching)
   // A completed fetch that found nothing must not leave a SAVED provider's
   // model list looking freshly verified — it is labeled prior configuration.
   // A brand-new channel has no saved configuration, so the note never applies.
@@ -770,21 +770,21 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         <div className="fetch-models-section-head"><strong>{t('allModels')}</strong><small>{t('modelsCount', { count: fetchUnion.length })}</small>{!!visibleUnion.length && <button type="button" className="button text-button" disabled={fetching} onClick={() => setSelectedModels(visibleUnion.every((model) => selectedModels.includes(model)) ? selectedModels.filter((model) => !visibleUnion.includes(model)) : [...new Set([...selectedModels, ...visibleUnion])])}>{visibleUnion.every((model) => selectedModels.includes(model)) ? t('clearSelection') : t('selectAll')}</button>}</div>
         <div className="fetch-models-list">
           {visibleUnion.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code>{models.includes(model) && <small>{t('alreadyConfigured')}</small>}</label>)}
-          {!visibleUnion.length && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
+          {showEmptyUnion && <span className="fetch-models-empty">{fetchUnion.length ? t('noMatchingModels') : t('noModelsDetected')}</span>}
         </div>
         {fetchFailed && models.length > 0 && <p className="setting-note fetch-saved-note"><AlertCircle size={13} />{t('savedModelsNote')}</p>}
       </section>}
       {firstKeys.map((key, index) => {
         const result = fetchResults.find((item) => item.keyId === key.id)
         if (!result && !fetching) return null
-        const visible = filterModels(result?.models || [], fetchQuery)
+        const { visible, showEmpty } = searchCatalog(result?.models || [], fetchQuery, fetching)
         return <section className="fetch-models-section" key={key.id}>
           <div className="fetch-models-section-head"><strong>{t('apiKeyNumber', { number: index + 1 })}</strong><small>{key.value.trim() ? maskKey(key.value.trim()) : t('notStored')}</small></div>
           {result?.error && <p className="key-scope-error">{result.error}</p>}
           <div className="fetch-models-list">
             {visible.map((model) => <label className={`fetch-model-item ${selectedModels.includes(model) ? 'selected' : ''}`} key={model}><input type="checkbox" checked={selectedModels.includes(model)} disabled={fetching} onChange={() => toggleSelected(model)} /><code>{model}</code></label>)}
-            {!visible.length && !result && <span className="fetch-models-empty">{t('fetchingModels')}</span>}
-            {!visible.length && result && !result.error && (!fetching || !!result.models?.length) && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
+            {!result && <span className="fetch-models-empty">{t('fetchingModels')}</span>}
+            {showEmpty && result && !result.error && <span className="fetch-models-empty">{result.models?.length ? t('noMatchingModels') : t('keyTestNoModels')}</span>}
           </div>
         </section>
       })}

@@ -3,7 +3,7 @@ import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import {
   addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, filterModels,
-  KEY_PROBE_CONCURRENCY, keyProgress, mergeDetectedModels, runWithConcurrency,
+  KEY_PROBE_CONCURRENCY, keyProgress, mergeDetectedModels, runWithConcurrency, searchCatalog,
 } from './fetch-models.ts'
 
 test('merges per-key catalogs into a de-duplicated union, first-seen order', () => {
@@ -257,4 +257,14 @@ test('scope and batch retries only clear feedback for their own action and rows'
     assert.deepEqual(target, { ...rows[0], [field]: null })
     assert.equal(other, rows[1])
   }
+})
+
+test('catalog search waits for the whole batch before reporting no matches', () => {
+  const early = ['other']
+  assert.deepEqual(searchCatalog(early, 'later', true), { visible: [], showEmpty: false })
+  const union = [...early, 'later']
+  assert.deepEqual(searchCatalog(union, 'later', true), { visible: ['later'], showEmpty: false })
+  assert.deepEqual(searchCatalog(union, 'later', false), { visible: ['later'], showEmpty: false })
+  assert.deepEqual(searchCatalog(early, 'later', false), { visible: [], showEmpty: true })
+  assert.deepEqual(searchCatalog(union, 'absent', false), { visible: [], showEmpty: true })
 })
