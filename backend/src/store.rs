@@ -2258,6 +2258,44 @@ impl Store {
             })
             .collect()
     }
+
+    /// Static model coverage across addresses reachable by the forwarder.
+    /// A missing provider has no usable key. Only SQL NULL grants all models.
+    pub(crate) async fn routable_model_scopes(
+        &self,
+    ) -> Result<HashMap<i64, Option<HashSet<String>>>, String> {
+        let rows = sqlx::query(
+            "SELECT k.provider_id, k.models
+             FROM provider_keys k
+             JOIN providers p ON p.id = k.provider_id
+             JOIN provider_endpoints e ON e.id = k.endpoint_id AND e.provider_id = p.id
+             WHERE p.enabled = 1 AND p.deleting_at IS NULL AND k.disabled = 0",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut scopes = HashMap::new();
+        for row in rows {
+            let provider_id: i64 = row.try_get("provider_id").map_err(|e| e.to_string())?;
+            let raw: Option<String> = row.try_get("models").map_err(|e| e.to_string())?;
+            let Some(raw) = raw else {
+                scopes.insert(provider_id, None);
+                continue;
+            };
+            let Ok(models) = serde_json::from_str::<Vec<String>>(&raw) else {
+                eprintln!("route catalog skipped an invalid key scope for provider {provider_id}");
+                continue;
+            };
+            if let Some(allowed) = scopes
+                .entry(provider_id)
+                .or_insert_with(|| Some(HashSet::new()))
+            {
+                allowed.extend(models);
+            }
+        }
+        Ok(scopes)
+    }
+
     /// Every provider's enabled keys by provider id, each list in key order.
     pub async fn provider_keys_map(&self) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
         let rows = sqlx::query("SELECT provider_id, id, models, endpoint_id FROM provider_keys WHERE disabled = 0 ORDER BY provider_id, id")

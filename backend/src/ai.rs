@@ -1288,8 +1288,8 @@ pub async fn generate_routes(
         )
             .into_response();
     }
-    let provider_keys = match state.store.provider_keys_map().await {
-        Ok(keys) => keys,
+    let scopes = match state.store.routable_model_scopes().await {
+        Ok(scopes) => scopes,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     };
     // Hints can group eligible models but cannot add pairs to the catalog.
@@ -1303,22 +1303,14 @@ pub async fn generate_routes(
         .collect();
     let mut catalog = Vec::new();
     for provider in providers.iter().filter(|provider| provider.enabled) {
-        let Some(keys) = provider_keys.get(&provider.id) else {
+        let Some(scope) = scopes.get(&provider.id) else {
             continue;
         };
-        // Routing can use any address. A single unscoped key covers the
-        // entire provider, otherwise take the union of enabled key scopes.
-        let mut allowed = std::collections::HashSet::new();
-        let mut unrestricted = false;
-        for key in keys {
-            let Some(models) = &key.models else {
-                unrestricted = true;
-                break;
-            };
-            allowed.extend(models.iter().map(String::as_str));
-        }
         for model in &provider.models {
-            if !unrestricted && !allowed.contains(model.as_str()) {
+            if scope
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(model))
+            {
                 continue;
             }
             catalog.push(CatalogEntry {

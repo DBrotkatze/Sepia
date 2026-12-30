@@ -895,33 +895,31 @@ async fn generated_routes_replace_slug_shaped_and_missing_names() {
     );
 }
 
-async fn generate_with_scoped_keys(add_second_address: bool) -> (String, Value) {
-    let (address, state, _directory) = gateway(&["m-ok".into(), "m-out".into()]).await;
+async fn scoped_gateway() -> (SocketAddr, AppState, tempfile::TempDir) {
+    let (address, state, directory) = gateway(&["m-ok".into(), "m-out".into()]).await;
     let first = state.store.provider_keys(1).await.unwrap()[0].id;
     state
         .store
         .set_provider_key_models(1, first, Some(&["m-ok".into()]))
         .await
         .unwrap();
-    if add_second_address {
-        let second = state
-            .store
-            .append_provider_endpoint(1, "https://second.invalid")
-            .await
-            .unwrap();
-        state
-            .store
-            .add_provider_key(
-                1,
-                "fixture-second",
-                Some(&["m-out".into()]),
-                Some(second),
-                &KeyStore::testing(),
-            )
-            .await
-            .unwrap();
-    }
+    (address, state, directory)
+}
 
+async fn add_m_out_key(store: &Store, endpoint: Option<i64>) -> i64 {
+    store
+        .add_provider_key(
+            1,
+            "fixture-second",
+            Some(&["m-out".into()]),
+            endpoint,
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn generate_with_scoped_keys(address: SocketAddr, state: &AppState) -> (String, Value) {
     // Always propose both models, even if the prompt omitted one of them.
     let (prompts, mut received) = tokio::sync::mpsc::unbounded_channel();
     let upstream = serve(Router::new().fallback(any(
@@ -939,7 +937,7 @@ async fn generate_with_scoped_keys(add_second_address: bool) -> (String, Value) 
     )))
     .await;
     let base = format!("http://{address}");
-    let (client, cookie) = admin(&base, &state).await;
+    let (client, cookie) = admin(&base, state).await;
     enable_pool(&client, &base, &cookie).await;
     client
         .post(format!("{base}/api/v1/ai/pool"))
@@ -973,9 +971,8 @@ async fn generate_with_scoped_keys(add_second_address: bool) -> (String, Value) 
     )
 }
 
-#[tokio::test]
-async fn generation_excludes_models_outside_enabled_key_scopes() {
-    let (prompt, candidates) = generate_with_scoped_keys(false).await;
+async fn assert_only_m_ok(address: SocketAddr, state: &AppState) {
+    let (prompt, candidates) = generate_with_scoped_keys(address, state).await;
     assert_eq!(
         candidates,
         json!([{"provider_id":1,"provider":"relay","model":"m-ok"}])
@@ -985,8 +982,79 @@ async fn generation_excludes_models_outside_enabled_key_scopes() {
 }
 
 #[tokio::test]
+async fn generation_excludes_models_outside_enabled_key_scopes() {
+    let (address, state, _directory) = scoped_gateway().await;
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_ignores_malformed_scope_on_deleting_provider() {
+    let (address, state, directory) =
+        gateway_with(&[("relay", &["m-ok"]), ("retiring", &["m-out"])]).await;
+    assert!(state.store.begin_delete_provider(2).await.unwrap());
+    let db = test_db(&directory, "ai_multi.db").await;
+    let corrupted = sqlx::query(
+        "UPDATE provider_keys SET models = 'invalid' WHERE provider_id = 2 AND disabled = 0",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_skips_only_malformed_scope_on_active_provider() {
+    let (address, state, directory) = scoped_gateway().await;
+    let bad = add_m_out_key(&state.store, None).await;
+    let db = test_db(&directory, "ai.db").await;
+    // JSON null is not a string array and must never act like SQL NULL.
+    sqlx::query("UPDATE provider_keys SET models = 'null' WHERE id = ?")
+        .bind(bad)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(state.store.provider_keys_map().await.is_err());
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_excludes_model_only_allowed_by_null_endpoint_key() {
+    let (address, state, directory) = scoped_gateway().await;
+    let endpoint = state.store.provider_endpoints(1).await.unwrap()[0].id;
+    let orphan = add_m_out_key(&state.store, Some(endpoint)).await;
+    let db = test_db(&directory, "ai.db").await;
+    sqlx::query("UPDATE provider_keys SET endpoint_id = NULL WHERE id = ?")
+        .bind(orphan)
+        .execute(&db)
+        .await
+        .unwrap();
+    let selected = state
+        .store
+        .upstream_key_for_attempt(
+            1,
+            Some(endpoint),
+            "m-out",
+            0,
+            &Default::default(),
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    assert!(selected.is_none());
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
 async fn generation_includes_model_only_allowed_on_second_address() {
-    let (prompt, candidates) = generate_with_scoped_keys(true).await;
+    let (address, state, _directory) = scoped_gateway().await;
+    let second = state
+        .store
+        .append_provider_endpoint(1, "https://second.invalid")
+        .await
+        .unwrap();
+    add_m_out_key(&state.store, Some(second)).await;
+    let (prompt, candidates) = generate_with_scoped_keys(address, &state).await;
     assert!(prompt.contains("model=m-out "));
     assert_eq!(
         candidates,
