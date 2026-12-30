@@ -425,6 +425,67 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
 }
 
 #[tokio::test]
+async fn openai_model_sync_keeps_prefixed_and_bare_candidates() {
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(|| async { Json(json!({"data":[{"id":"models/alpha"},{"id":"alpha"}]})) }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("prefixed-models.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "prefixed models".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["models/alpha".into(), "alpha".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "test-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let candidates = vec![
+        (provider.id, "models/alpha".into()),
+        (provider.id, "alpha".into()),
+    ];
+    store
+        .create_route(NewRoute {
+            slug: "manual".into(),
+            name: "manual".into(),
+            description: String::new(),
+            patterns: vec![],
+            provider_id: provider.id,
+            model: "models/alpha".into(),
+            is_default: false,
+            list_members: false,
+            candidates: candidates.clone(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+
+    let state = AppState::for_testing(store.clone()).await;
+    let result = sepia_gateway::model_sync::sync_provider(&state, provider.id)
+        .await
+        .unwrap();
+    assert_eq!(result.removed_models, 0);
+    assert_eq!(result.removed_candidates, 0);
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["alpha", "models/alpha"]
+    );
+    assert_eq!(store.routes().await.unwrap()[0].candidates, candidates);
+}
+
+#[tokio::test]
 async fn gemini_model_sync_reads_every_page_and_aborts_without_pruning_on_page_failure() {
     use axum::routing::get;
     use std::collections::HashMap;
