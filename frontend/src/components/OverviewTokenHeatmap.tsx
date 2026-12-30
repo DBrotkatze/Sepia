@@ -218,8 +218,7 @@ function HeatPopup({
       onClose()
     }
     const dismissEscape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      onClose()
+      if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) onClose()
     }
     document.addEventListener('pointerdown', dismissOutside, true)
     document.addEventListener('keydown', dismissEscape)

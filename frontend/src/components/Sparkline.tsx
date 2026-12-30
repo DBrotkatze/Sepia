@@ -91,7 +91,7 @@ export function Sparkline({ samples, ariaLabel, tone = 'accent', height = 46, fi
       if (event.target instanceof Node && !hostRef.current?.contains(event.target)) dismiss()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') dismiss()
+      if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) dismiss()
     }
     document.addEventListener('pointerdown', onOutside, true)
     document.addEventListener('scroll', dismiss, { capture: true, passive: true })
