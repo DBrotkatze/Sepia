@@ -164,6 +164,81 @@ test('an open window ends at the until-now word, and its title names the period'
   assert.equal(sheetOf().title, 'dashReceiptTitleSpan:period=24 hours')
 })
 
+function useTimeZone(context, zone) {
+  const previous = process.env.TZ
+  context.after(() => {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  })
+  process.env.TZ = zone
+}
+
+const period = (sheet) => row(sheet.meta, 'dashReceiptPeriod').value
+const minute = 60_000
+
+for (const { zone, firstHour, early, late, spring, springSpan } of [
+  {
+    zone: 'America/New_York', firstHour: '2024-11-03T05:00:00Z', early: 'UTC-04:00', late: 'UTC-05:00',
+    spring: '2024-03-10T06:30:00Z', springSpan: '2024-03-10 01:30 UTC-05:00 – 2024-03-10 03:30 UTC-04:00',
+  },
+  {
+    zone: 'Europe/London', firstHour: '2024-10-27T00:00:00Z', early: 'UTC+01:00', late: 'UTC+00:00',
+    spring: '2024-03-31T00:30:00Z', springSpan: '2024-03-31 00:30 UTC+00:00 – 2024-03-31 02:30 UTC+01:00',
+  },
+]) {
+  const day = firstHour.slice(0, 10)
+  const at = (minutes) => Date.parse(firstHour) + minutes * minute
+  const receipt = (from, to) => buildReceiptSheet(baseInput({
+    from: at(from), to: to === null ? null : at(to),
+  }), t, at(120))
+
+  test(zone + ' distinguishes both occurrences of an entire closed or open period', (context) => {
+    useTimeZone(context, zone)
+    const first = receipt(15, 45)
+    const second = receipt(75, 105)
+    assert.equal(period(first), `${day} 01:15 ${early} – ${day} 01:45 ${early}`)
+    assert.equal(period(second), `${day} 01:15 ${late} – ${day} 01:45 ${late}`)
+    assert.notDeepEqual(first, second)
+
+    const firstOpen = receipt(30, null)
+    const secondOpen = receipt(90, null)
+    assert.equal(period(firstOpen), `${day} 01:30 ${early} – dashReceiptUntilNow`)
+    assert.equal(period(secondOpen), `${day} 01:30 ${late} – dashReceiptUntilNow`)
+    assert.notDeepEqual(firstOpen, secondOpen)
+  })
+
+  test(zone + ' marks ambiguous endpoints independently and keeps ordinary hours short', (context) => {
+    useTimeZone(context, zone)
+    assert.equal(period(receipt(-15, 15)), `${day} 00:45 – ${day} 01:15 ${early}`)
+    assert.equal(period(receipt(105, 135)), `${day} 01:45 ${late} – ${day} 02:15`)
+    assert.equal(period(receipt(120, 180)), `${day} 02:00 – ${day} 03:00`)
+    assert.equal(period(receipt(120, null)), `${day} 02:00 – dashReceiptUntilNow`)
+  })
+
+  test(zone + ' shows both offsets across fall and spring transitions', (context) => {
+    useTimeZone(context, zone)
+    assert.equal(period(receipt(30, 90)), `${day} 01:30 ${early} – ${day} 01:30 ${late}`)
+    const from = Date.parse(spring)
+    assert.equal(period(sheetOf({ from, to: from + 60 * minute })), springSpan)
+  })
+}
+
+test('Shanghai sub-minute periods add only the precision needed to tell the endpoints apart', (context) => {
+  useTimeZone(context, 'Asia/Shanghai')
+  const from = Date.parse('2024-11-03T09:00:00Z')
+  assert.equal(period(sheetOf({ from, to: from + 30_000 })), '2024-11-03 17:00:00 – 2024-11-03 17:00:30')
+  assert.equal(period(sheetOf({ from, to: from + 125 })), '2024-11-03 17:00:00.000 – 2024-11-03 17:00:00.125')
+  assert.equal(period(sheetOf({ from, to: from + 60 * minute })), '2024-11-03 17:00 – 2024-11-03 18:00')
+})
+
+test('a half-hour rollback marks precisely the overlapping local times', (context) => {
+  useTimeZone(context, 'Australia/Lord_Howe')
+  const from = Date.parse('2024-04-06T14:45:00Z')
+  assert.equal(period(sheetOf({ from, to: null })), '2024-04-07 01:45 UTC+11:00 – dashReceiptUntilNow')
+  assert.equal(period(sheetOf({ from: from + 30 * minute, to: null })), '2024-04-07 01:45 UTC+10:30 – dashReceiptUntilNow')
+  assert.equal(period(sheetOf({ from: from - 30 * minute, to: null })), '2024-04-07 01:15 – dashReceiptUntilNow')
+})
+
 test('spend against the previous window carries a sign and a tone', () => {
   assert.equal(row(sheetOf({ costChange: 0.12 }).summary, 'dashReceiptVsPrevious').value, '+12.0%')
   assert.equal(row(sheetOf({ costChange: 0.12 }).summary, 'dashReceiptVsPrevious').tone, 'up')

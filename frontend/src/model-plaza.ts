@@ -1,6 +1,6 @@
 import type { RouteRule } from './workspace'
 import { displayPrefs, formatChinaCount, type DisplayPrefs } from './display-format.ts'
-import { compileNormalizeRules, explicitCanonical, normalizeModelName, type CompiledRules, type NormalizeRulesInput } from './model-normalize.ts'
+import { compileNormalizeRules, explicitCanonical, isValidModelDate, normalizeModelName, type CompiledRules, type NormalizeRulesInput } from './model-normalize.ts'
 import { normalizeRouteStrategy } from './route-strategy.ts'
 
 export type PlazaChannel = {
@@ -200,37 +200,23 @@ export function mapCatalog(entries: ApiCatalogModel[]): PlazaModel[] {
   }))
 }
 
-function validMonthDay(monthText: string, dayText: string): boolean {
-  const month = Number(monthText)
-  const day = Number(dayText)
-  return Number.isInteger(month) && Number.isInteger(day)
-    && month >= 1 && month <= 12 && day >= 1 && day <= 31
-}
-
-function validCompactDate(value: string): boolean {
-  const monthStart = value.length === 4 ? 0 : value.length === 6 ? 2 : 4
-  return validMonthDay(value.slice(monthStart, monthStart + 2), value.slice(monthStart + 2, monthStart + 4))
-}
-
 // Compact dates in provider IDs commonly use MMDD, YYMMDD or YYYYMMDD.
 // Model Plaza treats them as variants while preserving the original ID.
 function stripModelDateSuffix(value: string): string {
   const trimmed = value.trim().replace(/\s+/g, ' ')
-  const dashed = trimmed.match(/(?:[-\s])(\d{4}-\d{2}-\d{2})$/)
-  if (dashed) {
-    const parts = dashed[1].split('-')
-    if (validMonthDay(parts[1], parts[2])) return trimmed.slice(0, dashed.index).trim()
+  const separated = trimmed.match(/[-\s](\d{4}-\d{2}-\d{2}|\d{8}|\d{6}|\d{4})$/)
+  if (separated) {
+    return isValidModelDate(separated[1]) ? trimmed.slice(0, separated.index).trim() : trimmed
   }
-  const compact = trimmed.match(/(?:[-\s])(\d{8}|\d{6}|\d{4})$/)
-  if (compact && validCompactDate(compact[1])) return trimmed.slice(0, compact.index).trim()
-  const attached = trimmed.match(/([a-zA-Z][a-zA-Z0-9.:-]*?)(\d{8}|\d{6}|\d{4})$/)
+  const attached = trimmed.match(/^(.+?)(\d{8}|\d{6}|\d{4})$/)
   // An attached date only folds into a versioned trunk: the stem must end in
   // a letter AND carry a digit (version marker). `deepseekv4.1flash1214` →
   // `deepseekv4.1flash`, but `xxx1231` (letter-only stem) and `gpt40431`
   // (digit-ending stem) are product/version numbers and keep their digits.
+  // Anchor the match so separators and non-Latin prefixes stay in the stem.
   if (
-    attached && validCompactDate(attached[2])
-    && /[a-zA-Z]$/.test(attached[1]) && /\d/.test(attached[1])
+    attached && isValidModelDate(attached[2])
+    && /\p{L}$/u.test(attached[1]) && /\d/.test(attached[1])
   ) {
     return attached[1].trim()
   }

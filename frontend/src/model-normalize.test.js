@@ -5,6 +5,7 @@ import {
   BUILTIN_ROUTER_PREFIXES,
   compileNormalizeRules,
   dotDashKey,
+  explicitCanonical,
   normalizeModelName,
   validateNormalizeRules,
 } from './model-normalize.ts'
@@ -57,6 +58,44 @@ test('builtin defaults strip channel tags, official markers and dated snapshots'
   // thinking modes and provider-specific markers stay distinct by default
   assert.equal(normalizeModelName('gemini-2.5-flash-nothink'), 'gemini-2.5-flash-nothink')
   assert.equal(normalizeModelName('glm-5-t'), 'glm-5-t')
+})
+
+test('only real calendar dates are built-in snapshot suffixes', () => {
+  for (const date of ['20249999', '20230229', '20240431', '2024-04-31', '1900-02-29', '0000-01-01', '２０２４０２２９']) {
+    const model = 'gpt-4o-' + date
+    assert.equal(normalizeModelName(model), model)
+    assert.equal(normalizeModelName('openai-' + model + '-cc'), model)
+  }
+  for (const date of ['20240229', '2024-11-20', '2000-02-29', '00010101']) {
+    assert.equal(normalizeModelName('gpt-4o-' + date), 'gpt-4o')
+  }
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'x', canonical: 'gpt-4o-20240229' },
+  ] }).key, 'normalizeErrMappingUnstable')
+
+  const functionalSuffixes = ['-\\d{8}', '-\\d{4}-\\d{2}-\\d{2}']
+  const custom = compileNormalizeRules({ functionalSuffixes })
+  for (const canonical of ['gpt-4o-20249999', 'gpt-4o-2023-02-29']) {
+    assert.equal(normalizeModelName(canonical, custom), 'gpt-4o')
+    assert.equal(validateNormalizeRules({ functionalSuffixes, explicitMappings: [
+      { variant: 'x', canonical },
+    ] }).key, 'normalizeErrMappingUnstable')
+  }
+})
+
+test('invalid dates remain distinct in mapping validation and lookup', () => {
+  const dated = 'gpt-4o-20249999'
+  const base = 'gpt-4o'
+  for (const [pairs, expected] of [
+    [[['x', dated]], [dated, dated, base]],
+    [[[dated, 'x'], [base, 'y']], ['x', 'x', 'y']],
+    [[[dated, 'x']], ['x', 'x', base]],
+  ]) {
+    const explicitMappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    assert.equal(validateNormalizeRules({ explicitMappings }), null)
+    const compiled = compileNormalizeRules({ explicitMappings })
+    assert.deepEqual(['x', dated, base].map(name => normalizeModelName(name, compiled)), expected)
+  }
 })
 
 test('builtin default lists pass validation', () => {
@@ -155,9 +194,95 @@ test('validation rejects malformed or conflicting mappings', () => {
   assert.equal(validateNormalizeRules({ explicitMappings: [{ variant: 'a', canonical: 'model-cc' }] }).key, 'normalizeErrMappingUnstable')
   const conflict = validateNormalizeRules({ explicitMappings: [{ variant: 'claude-opus-4-6', canonical: 'claude-opus-4.6' }, { variant: 'claude-opus-4.6', canonical: 'claude-opus-4-6' }] })
   assert.equal(conflict.key, 'normalizeErrMappingConflict')
-  // same canonical on dot and dash forms is not a conflict
-  assert.equal(validateNormalizeRules({ explicitMappings: [{ variant: 'claude-opus-4-6', canonical: 'claude-opus-4.6' }, { variant: 'claude-opus-4.6', canonical: 'claude-opus-4.6' }] }), null)
+  // A conflict takes precedence even when the first edge is a self-loop.
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'a', canonical: 'a' }, { variant: 'A', canonical: 'b' },
+  ] }).key, 'normalizeErrMappingConflict')
+  // Dot and dash lookup keys can still share a target.
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'claude-opus-4-6', canonical: 'opus' }, { variant: 'claude-opus-4.6', canonical: 'opus' },
+  ] }), null)
 })
+
+test('explicit cycles use case-folded names and report the edge closing the path', () => {
+  for (const names of [
+    ['a', 'a'], ['A', 'a'], ['a', 'b', 'a'], ['A', 'b', 'a'],
+    ['a', 'b', 'c', 'a'], ['a', 'B', 'c', 'A'], ['start', 'a', 'b', 'A'],
+  ]) {
+    const explicitMappings = names.slice(1).map((canonical, i) => ({ variant: names[i].toLowerCase(), canonical }))
+    explicitMappings[0].variant = ' ' + names[0] + ' '
+    assert.deepEqual(validateNormalizeRules({ explicitMappings }), {
+      key: 'normalizeErrMappingUnstable',
+      params: { index: explicitMappings.length, value: 'a' },
+    })
+  }
+})
+
+test('explicit cycles through aliases are rejected in either mapping order', () => {
+  for (const pairs of [
+    [['a-cc', 'b'], ['b', 'a']],
+    [['a-b', 'c'], ['c', 'a.b']],
+    [['org/openai-a-cc', 'b'], ['b', 'c'], ['c', 'a']],
+  ]) {
+    const mappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    for (const explicitMappings of [mappings, [...mappings].reverse()]) {
+      assert.equal(validateNormalizeRules({ explicitMappings })?.key, 'normalizeErrMappingUnstable')
+    }
+  }
+})
+
+test('explicit chains, shared targets and normalized aliases are acyclic', () => {
+  for (const pairs of [
+    [['a', 'b'], ['b', 'c']],
+    [['b', 'c'], ['a', 'b']],
+    [['a', 'b'], ['c', 'b']],
+    [['a-cc', 'a']],
+    [['a-b', 'a.b']],
+    [['kimi-k2.5-cc', 'kimi-k2.5']],
+    [['claude-opus-4-6', 'claude-opus-4.6']],
+  ]) {
+    const explicitMappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    assert.equal(validateNormalizeRules({ explicitMappings }), null)
+    assert.equal(normalizeModelName(pairs[0][0], compileNormalizeRules({ explicitMappings })), pairs[0][1])
+  }
+})
+
+for (const [kind, variantOf] of [
+  ['original', name => name],
+  ['suffix', name => name + '-cc'],
+  ['prefix', name => 'openai-' + name],
+  ['path', name => 'org/' + name],
+  ['dot-dash', name => name.replace('.', '-')],
+]) {
+  test(`all 625 four-vertex graphs with ${kind} sources agree with explicit lookup`, () => {
+    const names = kind === 'original' ? ['a', 'b', 'c', 'd'] : ['a.1', 'b.1', 'c.1', 'd.1']
+    let cyclic = 0
+    for (let code = 0; code < 625; code++) {
+      // Each base-5 digit is a destination index, with 4 meaning no edge.
+      const next = names.map((_, i) => Math.floor(code / 5 ** i) % 5)
+      const explicitMappings = names.flatMap((name, i) =>
+        next[i] === 4 ? [] : [{ variant: variantOf(name), canonical: names[next[i]] }])
+      const compiled = compileNormalizeRules({ explicitMappings })
+      for (const [i, name] of names.entries()) {
+        assert.equal(explicitCanonical(name, compiled), names[next[i]] ?? null)
+      }
+      const hasCycle = next.some((_, start) => {
+        const path = []
+        for (let i = start; i !== 4; i = next[i]) {
+          // An alias resolving to its own canonical name is a stable endpoint.
+          if (next[i] === i) return kind === 'original'
+          if (path.includes(i)) return true
+          path.push(i)
+        }
+        return false
+      })
+      if (hasCycle) cyclic++
+      const error = validateNormalizeRules({ explicitMappings })
+      assert.equal(error?.key ?? null, hasCycle ? 'normalizeErrMappingUnstable' : null, JSON.stringify(next))
+    }
+    assert.equal(cyclic, kind === 'original' ? 500 : 193)
+  })
+}
 
 // --- plaza integration ---
 

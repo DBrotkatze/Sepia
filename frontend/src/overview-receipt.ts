@@ -116,10 +116,14 @@ function pad(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-/** 'YYYY-MM-DD HH:mm', read in the reader's own zone. */
-function stamp(ms: number): string {
+type StampPrecision = 'minute' | 'second' | 'millisecond'
+
+function stamp(ms: number, precision: StampPrecision = 'minute'): string {
   const date = new Date(ms)
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  let value = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+  if (precision !== 'minute') value += `:${pad(date.getSeconds())}`
+  if (precision === 'millisecond') value += `.${String(date.getMilliseconds()).padStart(3, '0')}`
+  return value
 }
 
 function zoneName(): string {
@@ -138,6 +142,36 @@ function zoneOffset(at: number): string {
   return `UTC${sign}${pad(Math.floor(absolute / 60))}:${pad(absolute % 60)}`
 }
 
+const MINUTE_MS = 60_000
+const DAY_MS = 24 * 60 * MINUTE_MS
+
+// A wall time repeats only if the offset on a neighboring day also maps
+// that clock reading to a real instant. Check both sides of a rollback,
+// using the actual offset change (which can be less than an hour).
+function isRepeatedLocalTime(ms: number): boolean {
+  const offset = new Date(ms).getTimezoneOffset()
+  for (const neighbor of [ms - DAY_MS, ms + DAY_MS]) {
+    const otherOffset = new Date(neighbor).getTimezoneOffset()
+    if (otherOffset === offset) continue
+    const otherInstant = ms + (otherOffset - offset) * MINUTE_MS
+    if (new Date(otherInstant).getTimezoneOffset() === otherOffset) return true
+  }
+  return false
+}
+
+function receiptPeriod(from: number, to: number | null, t: ReceiptTranslate): string {
+  const changingOffset = to !== null && new Date(from).getTimezoneOffset() !== new Date(to).getTimezoneOffset()
+  let precision: StampPrecision = 'minute'
+  if (to !== null && from !== to && Math.floor(from / MINUTE_MS) === Math.floor(to / MINUTE_MS)) {
+    precision = Math.floor(from / 1000) === Math.floor(to / 1000) ? 'millisecond' : 'second'
+  }
+  const endpoint = (ms: number) => {
+    const time = stamp(ms, precision)
+    return changingOffset || isRepeatedLocalTime(ms) ? `${time} ${zoneOffset(ms)}` : time
+  }
+  return `${endpoint(from)} – ${to === null ? t('dashReceiptUntilNow') : endpoint(to)}`
+}
+
 /** Words the receipt: the headline figures as the dashboard states them, the lines as the caller folded them. */
 export function buildReceiptSheet(
   input: ReceiptInput,
@@ -147,10 +181,8 @@ export function buildReceiptSheet(
   const title = input.to !== null && input.periodLabel
     ? t('dashReceiptTitleSpan', { period: input.periodLabel })
     : t('dashReceiptTitle')
-  const span = `${stamp(input.from)} – ${input.to === null ? t('dashReceiptUntilNow') : stamp(input.to)}`
-
   const meta: ReceiptRow[] = [
-    { label: t('dashReceiptPeriod'), value: span },
+    { label: t('dashReceiptPeriod'), value: receiptPeriod(input.from, input.to, t) },
     { label: t('dashReceiptIssued'), value: stamp(issuedAt) },
     { label: t('dashReceiptTimezone'), value: `${zoneName()} ${zoneOffset(issuedAt)}` },
   ]
