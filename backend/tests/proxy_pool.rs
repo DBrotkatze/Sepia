@@ -1552,6 +1552,32 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
     assert!(subscription.last_refreshed_at.is_some());
     assert_eq!(subscription.last_imported, 2);
     assert_eq!(store.proxy_entries(pool_id).await.unwrap().len(), 2);
+
+    // Deleting the subscription forgets its finished job: a reused id never
+    // reports the deleted feed's outcome.
+    let removed = client
+        .delete(format!(
+            "{base}/api/v1/proxy-pools/{pool_id}/subscriptions/{sub_id}"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 200);
+    let forgotten: Value = client
+        .get(&path)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(forgotten.is_null(), "{forgotten}");
+    assert!(
+        state.proxy_refresh_jobs.get(sub_id).is_none(),
+        "a deleted subscription keeps no refresh job"
+    );
 }
 #[tokio::test]
 async fn paste_import_creates_static_nodes_and_is_idempotent() {

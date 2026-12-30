@@ -4779,8 +4779,19 @@ async fn update_proxy_pool(
     }
 }
 async fn delete_proxy_pool(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    // The pool takes its subscriptions with it; their refresh jobs go too.
+    let subscriptions = state
+        .store
+        .proxy_subscriptions(id)
+        .await
+        .unwrap_or_default();
     match state.store.delete_proxy_pool(id).await {
-        Ok(()) => Json(json!({"id":id})).into_response(),
+        Ok(()) => {
+            for subscription in subscriptions {
+                state.proxy_refresh_jobs.remove(subscription.id);
+            }
+            Json(json!({"id":id})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -4953,7 +4964,12 @@ async fn delete_proxy_subscription(
         .delete_proxy_subscription(id, subscription_id)
         .await
     {
-        Ok(()) => Json(json!({"id":subscription_id})).into_response(),
+        Ok(()) => {
+            // The subscription is gone, so its refresh job must not stay
+            // readable behind it.
+            state.proxy_refresh_jobs.remove(subscription_id);
+            Json(json!({"id":subscription_id})).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
