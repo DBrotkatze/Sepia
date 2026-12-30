@@ -37,10 +37,22 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [status, setStatus] = useState<ConnectionState>('loading')
   const [initialization, setInitialization] = useState<boolean | null>(null)
   const [error, setError] = useState('')
-  const [session, setSession] = useState<ConsoleSession | null>(null)
-  // A role write can outlive its tab. Only a logout or account change
-  // should retire its callback, not another read of the same session.
-  const loginScope = useMemo(() => ({ active: false }), [session?.username])
+  // Retire old role callbacks synchronously, even when React batches a logout
+  // and a same-name login. Keep the captured epoch paired with its session.
+  const sequence = useRef(0)
+  const authEpoch = useRef(0)
+  const authUsername = useRef<string>()
+  const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
+    session: null, epoch: 0,
+  })
+  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current) => {
+    if (request === sequence.current) {
+      if (!next || next.username !== authUsername.current) ++authEpoch.current
+      authUsername.current = next?.username
+    }
+    return { session: next, epoch: authEpoch.current }
+  }, [])
+  const loginScope = useMemo(() => ({ active: false }), [capturedEpoch])
   useLayoutEffect(() => {
     loginScope.active = true
     return () => { loginScope.active = false }
@@ -60,7 +72,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     settings: readSettings(),
   }))
   const dataRef = useRef(data)
-  const sequence = useRef(0)
   const refreshQueue = useRef(new WorkspaceRefreshQueue())
   // Bumped only when a refresh touches the providers domain, so panels that
   // load their own provider-adjacent admin endpoints (e.g. proxy pools) reload
@@ -95,7 +106,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         // Only an expired session changes the gate. Background failures keep
         // the last good data instead of dropping the console offline.
         if (cause instanceof ApiError && cause.status === 401) {
-          setSession(null)
+          setAuth(captureSession(null))
           setStatus('login')
           // The session is gone: the answers cached for it must not outlive it.
           void readCache.clear()
@@ -107,7 +118,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         throw cause
       }
     })
-  }, [])
+  }, [captureSession])
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a
   // single workspace read.
@@ -122,16 +133,17 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     const current = ++sequence.current
     setError('')
     try {
-      const [sessionInfo, gatewayStatus] = await Promise.all([
+      const [auth, gatewayStatus] = await Promise.all([
+        // A slower public status read must not delay session invalidation.
         api<ConsoleSession>('/api/v1/auth/session').catch((cause) => {
           if (cause instanceof ApiError && cause.status === 401) return null
           throw cause
-        }),
+        }).then(next => captureSession(next, current)),
         api<{ initialized: boolean; theme: ApiSharedTheme | null }>('/api/v1/auth/status'),
       ])
-      const result = { session: sessionInfo !== null, initialized: gatewayStatus.initialized }
-      if (current !== sequence.current) return result
-      setSession(sessionInfo)
+      const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }
+      if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
+      setAuth(auth)
       setInitialization(result.initialized)
       if (result.session) await refresh()
       else {
@@ -163,7 +175,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           try {
             const panel = await api<KeyPanelData>(KEY_PANEL_PATH, keyPanelRequest(key))
             if (current !== sequence.current) return result
-            setSession(null)
             setKeySession(panel)
             setStatus('ready')
             void readCache.clear()
@@ -189,7 +200,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       throw cause
     }
-  }, [refresh])
+  }, [captureSession, refresh])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
@@ -200,37 +211,40 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       (cause) => notify(cause instanceof Error ? cause.message : String(cause)),
     )
   }, [live, notify])
+  const finishLogin = useCallback(async () => {
+    // Invalidate the previous login before waiting for the new session read.
+    const epoch = ++authEpoch.current
+    void readCache.clear()
+    const next = await api<ConsoleSession>('/api/v1/auth/session')
+    if (epoch !== authEpoch.current) return
+    setAuth(captureSession(next))
+    setInitialization(true)
+    await refresh()
+  }, [captureSession, refresh])
   const login = useCallback(async (username: string, password: string) => {
     ++sequence.current
     await api('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    // A new session never inherits answers cached for another one.
-    void readCache.clear()
-    setSession(await api<ConsoleSession>('/api/v1/auth/session'))
-    setInitialization(true)
-    await refresh()
-  }, [refresh])
+    await finishLogin()
+  }, [finishLogin])
   const loginWithPasskey = useCallback(async (credential: Record<string, unknown>, challenge: string) => {
     ++sequence.current
     await api('/api/v1/auth/passkey/login/finish', {
       method: 'POST',
       body: JSON.stringify({ challenge, credential }),
     })
-    void readCache.clear()
-    setSession(await api<ConsoleSession>('/api/v1/auth/session'))
-    setInitialization(true)
-    await refresh()
-  }, [refresh])
+    await finishLogin()
+  }, [finishLogin])
   const logout = useCallback(async () => {
     await api('/api/v1/auth/logout', { method: 'POST' })
     ++sequence.current
-    setSession(null)
+    setAuth(captureSession(null))
     setStatus('login')
     // Cached answers belong to the session that read them.
     void readCache.clear()
-  }, [])
+  }, [captureSession])
   // A client key signs in with the key itself: no console session is made.
   // `keySessionEpoch` invalidates a panel read that was still on its way when
   // the key session changed: a refresh that lands after a sign-out must not
@@ -241,14 +255,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     ++sequence.current
     ++keySessionEpoch.current
     storeKey(key)
-    setSession(null)
+    setAuth(captureSession(null))
     setInitialization(true)
     setKeySession(panel)
     setStatus('ready')
     setError('')
     // Nothing read for a console session may be shown in this one.
     void readCache.clear()
-  }, [])
+  }, [captureSession])
   const signOutKey = useCallback(async () => {
     ++keySessionEpoch.current
     clearStoredKey()
@@ -364,7 +378,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     refresh,
     checkGateway,
     recheckSession: async () => {
-      if (session && loginScope.active) await checkGateway()
+      if (session && loginScope.active && authEpoch.current === capturedEpoch) await checkGateway()
     },
     run,
     login,
