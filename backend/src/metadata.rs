@@ -1312,6 +1312,26 @@ mod tests {
     }
 
     #[test]
+    fn stored_suffix_regex_cannot_price_a_protected_variant_as_its_base() {
+        // A rule saved before validation was tightened may still be in settings.
+        let entries = parse_openrouter(&[json!({"id":"gpt-4o", "pricing":{"prompt":"0.000002"}})]);
+        for suffix in ["-mini$|-vip$", "-(?:vip$|MINI$)", r"-(?:vip|mini\z)"] {
+            let rules = crate::normalize::NormalizeRules {
+                functional_suffixes: vec![suffix.into()],
+                ..Default::default()
+            };
+            let index = ReferenceIndex::new(&entries, ModelNormalizer::new(&rules));
+            assert!(index.price("gpt-4o-mini").is_none(), "{suffix}");
+            assert!(index.price("gpt-4o-mini-vip").is_none(), "{suffix}");
+            assert_eq!(
+                index.price("gpt-4o-vip").unwrap().input_price_nanos,
+                Some(2000),
+                "{suffix}"
+            );
+        }
+    }
+
+    #[test]
     fn price_match_for_free_variants_requires_exact_id() {
         let entries = vec![
             parse_entry(&json!({"id": "vendor/gpt-x",

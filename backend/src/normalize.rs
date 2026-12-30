@@ -16,6 +16,7 @@
 //! validation as authoritative.
 
 use regex::{Regex, RegexBuilder};
+use regex_syntax::hir::{Class, ClassUnicode, Hir, HirKind, Look};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -222,19 +223,23 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
                 "functional suffix '{suffix}' looks like a context size and would merge distinct models"
             ));
         }
-        if is_regex_rule(suffix) && compile_regex(suffix, false).is_none() {
-            return Err(format!("functional suffix '{suffix}' is not a valid regex"));
-        }
-        let fragment = suffix_semantic_fragment(suffix);
-        for token in fragment
-            .to_lowercase()
-            .split(['-', '.', '_', ':', '@', '(', ')', '[', ']'])
-        {
-            if !token.is_empty() && PROTECTED_MODEL_TOKENS.contains(&token) {
-                return Err(format!(
-                    "functional suffix '{suffix}' contains protected model token '{token}'"
-                ));
-            }
+        let token = if is_regex_rule(suffix) {
+            let invalid = || format!("functional suffix '{suffix}' is not a valid regex");
+            compile_regex(suffix, false).ok_or_else(invalid)?;
+            // Match the case folding in compile_regex, including inside classes.
+            let hir = regex_syntax::ParserBuilder::new()
+                .case_insensitive(true)
+                .build()
+                .parse(suffix)
+                .map_err(|_| invalid())?;
+            protected_suffix_token(&hir)
+        } else {
+            last_protected_token(&lower).map(|(token, _)| token)
+        };
+        if let Some(token) = token {
+            return Err(format!(
+                "functional suffix '{suffix}' contains protected model token '{token}'"
+            ));
         }
     }
     let normalizer = ModelNormalizer::without_mappings(rules);
@@ -396,10 +401,6 @@ fn skip_chars(value: &str, count: usize) -> String {
     value.chars().skip(count).collect()
 }
 
-fn take_chars(value: &str, count: usize) -> String {
-    value.chars().take(count).collect()
-}
-
 fn ends_with_alphanumeric(value: &str) -> bool {
     value
         .chars()
@@ -454,65 +455,398 @@ fn strip_path_and_router_prefix(name: &str, prefixes: &[Rule]) -> String {
 /// `matchSuffixCandidate`: literal as-is / '-:' / '-(' forms, then regex
 /// as-is / '-@' forms anchored at the end, with an empty-match guard.
 fn strip_functional_suffixes(name: &str, suffixes: &[Rule]) -> String {
-    let mut result = name.to_string();
+    // The router name is already lowercase. Protect the whole word even if
+    // successive matches would remove it in pieces (e.g. "ni" then "-mi").
+    let mut result = name;
     loop {
-        let lower = result.to_lowercase();
-        let mut matched = 0usize;
-        for rule in suffixes {
-            let n = match_suffix_candidate(&lower, rule);
-            if n > 0 && char_len(&result) > n {
-                matched = n;
-                break;
-            }
-        }
-        if matched == 0 {
-            return result;
-        }
-        result = take_chars(&result, char_len(&result) - matched);
+        let keep = last_protected_token(result).map_or(1, |(_, end)| end);
+        let Some(base) = suffixes
+            .iter()
+            .filter_map(|rule| match_suffix_candidate(result, rule))
+            .find(|base| base.len() >= keep)
+        else {
+            return result.to_string();
+        };
+        result = base;
     }
 }
 
-fn match_suffix_candidate(lower: &str, rule: &Rule) -> usize {
-    let suffix = rule.text.as_str();
-    let mut literals = vec![suffix.to_lowercase()];
-    if suffix.starts_with("-:") {
-        // '-:free' also matches ':free' — slice(1) keeps the colon.
-        literals.push(suffix[1..].to_lowercase());
+fn match_suffix_candidate<'a>(lower: &'a str, rule: &Rule) -> Option<&'a str> {
+    let suffix = rule.text.to_lowercase();
+    let alternate = suffix.starts_with("-:") || (suffix.starts_with("-(") && suffix.ends_with(')'));
+    if !suffix.is_empty()
+        && let Some(base) = lower.strip_suffix(&suffix)
+        && !base.is_empty()
+    {
+        return Some(base);
     }
-    if suffix.starts_with("-(") && suffix.ends_with(')') {
-        literals.push(suffix[1..].to_lowercase());
-    }
-    for candidate in literals {
-        if !candidate.is_empty()
-            && lower.ends_with(&candidate)
-            && char_len(lower) > char_len(&candidate)
-        {
-            return char_len(&candidate);
-        }
+    if alternate
+        && let Some(base) = lower.strip_suffix(&suffix[1..])
+        && !base.is_empty()
+    {
+        return Some(base);
     }
     for re in rule.regex.iter().chain(&rule.at_regex) {
-        if let Some(found) = re.find(lower) {
-            let start = char_len(&lower[..found.start()]);
-            if start < char_len(lower) {
-                return char_len(lower) - start;
+        if let Some(found) = re.find(lower)
+            && !found.is_empty()
+            && found.end() == lower.len()
+        {
+            return Some(&lower[..found.start()]);
+        }
+    }
+    None
+}
+
+const MODEL_SEPARATORS: [char; 9] = ['-', '.', '_', ':', '@', '(', ')', '[', ']'];
+
+/// The end byte of the rightmost protected word is the earliest safe cut.
+fn last_protected_token(lower: &str) -> Option<(&str, usize)> {
+    let mut end = lower.len();
+    for word in lower.rsplit(MODEL_SEPARATORS) {
+        if PROTECTED_MODEL_TOKENS.contains(&word) {
+            return Some((word, end));
+        }
+        // All separators are one byte.
+        end = end.checked_sub(word.len() + 1)?;
+    }
+    None
+}
+
+// Assertions depend only on the two neighbors of the current position.
+// The text edge is distinct from punctuation: neither is a word character,
+// but only the edge can satisfy an absolute start/end assertion.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Neighbor {
+    Edge,
+    AsciiWord,
+    UnicodeWord,
+    Other,
+    Lf,
+    Cr,
+}
+
+impl Neighbor {
+    const ALL: [Self; 6] = [
+        Self::Edge,
+        Self::AsciiWord,
+        Self::UnicodeWord,
+        Self::Other,
+        Self::Lf,
+        Self::Cr,
+    ];
+
+    fn of(c: char) -> Self {
+        match c {
+            '\n' => Self::Lf,
+            '\r' => Self::Cr,
+            '_' | 'a'..='z' | 'A'..='Z' | '0'..='9' => Self::AsciiWord,
+            _ if regex_syntax::is_word_character(c) => Self::UnicodeWord,
+            _ => Self::Other,
+        }
+    }
+
+    fn satisfies(self, look: Look, right: Self) -> bool {
+        use Look::*;
+        use Neighbor::*;
+        let unicode_word = |c| matches!(c, AsciiWord | UnicodeWord);
+        let left_word = unicode_word(self);
+        let right_word = unicode_word(right);
+        match look {
+            Start => self == Edge,
+            End => right == Edge,
+            StartLF => matches!(self, Edge | Lf),
+            EndLF => matches!(right, Edge | Lf),
+            StartCRLF => matches!(self, Edge | Lf) || (self == Cr && right != Lf),
+            EndCRLF => matches!(right, Edge | Cr) || (right == Lf && self != Cr),
+            WordAscii => (self == AsciiWord) != (right == AsciiWord),
+            WordAsciiNegate => (self == AsciiWord) == (right == AsciiWord),
+            WordStartAscii => self != AsciiWord && right == AsciiWord,
+            WordEndAscii => self == AsciiWord && right != AsciiWord,
+            WordStartHalfAscii => self != AsciiWord,
+            WordEndHalfAscii => right != AsciiWord,
+            WordUnicode => left_word != right_word,
+            WordUnicodeNegate => left_word == right_word,
+            WordStartUnicode => !left_word && right_word,
+            WordEndUnicode => left_word && !right_word,
+            WordStartHalfUnicode => !left_word,
+            WordEndHalfUnicode => !right_word,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Word {
+    Prefix(&'static str),
+    // Reachable, but only a separator can start a new protected word.
+    Other,
+    // The first completed word on this path wins if the path can finish.
+    Candidate(&'static str, usize),
+}
+
+impl Word {
+    fn priority(self) -> usize {
+        match self {
+            Self::Candidate(_, order) => order,
+            _ => usize::MAX,
+        }
+    }
+
+    fn protected(self) -> Option<&'static str> {
+        match self {
+            Self::Candidate(token, _) => Some(token),
+            Self::Prefix(text) if PROTECTED_MODEL_TOKENS.contains(&text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SuffixPath {
+    word: Word,
+    left: Neighbor,
+    right: [bool; Neighbor::ALL.len()],
+}
+
+impl SuffixPath {
+    fn new(word: Word, left: Neighbor) -> Self {
+        Self {
+            word,
+            left,
+            right: [true; Neighbor::ALL.len()],
+        }
+    }
+
+    fn allows(self, right: Neighbor) -> bool {
+        self.right[right as usize]
+    }
+
+    fn constrain(&mut self, look: Look) -> bool {
+        for right in Neighbor::ALL {
+            self.right[right as usize] &= self.left.satisfies(look, right);
+        }
+        self.right.contains(&true)
+    }
+}
+
+// Keep insertion order for diagnostics. An empty set means unreachable.
+type Paths = Vec<SuffixPath>;
+
+fn merge_paths(into: &mut Paths, states: impl IntoIterator<Item = SuffixPath>) -> bool {
+    let mut changed = false;
+    for state in states {
+        if let Word::Candidate(..) = state.word {
+            // Candidates with identical neighbors have identical continuations.
+            if let Some(previous) = into.iter_mut().find(|p| {
+                matches!(p.word, Word::Candidate(..))
+                    && p.left == state.left
+                    && p.right == state.right
+            }) {
+                if state.word.priority() < previous.word.priority() {
+                    *previous = state;
+                    changed = true;
+                }
+                continue;
+            }
+        } else if into.contains(&state) {
+            continue;
+        }
+        into.push(state);
+        changed = true;
+    }
+    changed
+}
+
+// Only relative diagnostic order matters. Absolute traversal positions must
+// not prevent detection of cycles that create a fresh candidate on each lap.
+fn cycle_key(paths: &Paths) -> Paths {
+    let mut key = paths.clone();
+    key.sort_by_key(|p| p.word.priority());
+    for path in &mut key {
+        if let Word::Candidate(_, order) = &mut path.word {
+            *order = 0;
+        }
+    }
+    key
+}
+
+fn protected_suffix_token(hir: &Hir) -> Option<&'static str> {
+    // A suffix can start at the beginning or after any character.
+    let mut paths = Neighbor::ALL
+        .map(|left| SuffixPath::new(Word::Prefix(""), left))
+        .to_vec();
+    let mut order = 0;
+    check_suffix(hir, &mut paths, &mut order);
+    // Only now can we report the earliest feasible separator hit, followed
+    // by words completed by the implicit end anchor in branch order.
+    paths
+        .iter()
+        .filter(|p| p.allows(Neighbor::Edge))
+        .filter_map(|p| p.word.protected().map(|token| (p.word.priority(), token)))
+        .min_by_key(|&(order, _)| order)
+        .map(|(_, token)| token)
+}
+
+// Only ASCII characters can extend a protected word or act as separators.
+// For other code points one representative per word class suffices, even
+// for a large or negated Unicode class.
+fn class_characters(class: &Class) -> Vec<char> {
+    let mut chars = Vec::new();
+    match class {
+        Class::Bytes(set) => {
+            for range in set.iter() {
+                chars.extend((range.start()..=range.end()).map(char::from));
+            }
+        }
+        Class::Unicode(set) => {
+            for range in set.iter() {
+                chars.extend(range.start()..=range.end().min('\x7f'));
+            }
+            if !set.is_ascii() {
+                static NON_ASCII: std::sync::LazyLock<[ClassUnicode; 2]> =
+                    std::sync::LazyLock::new(|| {
+                        [r"[\w--\x00-\x7f]", r"[\W--\x00-\x7f]"].map(|pattern| {
+                            let hir = regex_syntax::parse(pattern).unwrap();
+                            let HirKind::Class(Class::Unicode(set)) = hir.kind() else {
+                                unreachable!()
+                            };
+                            set.clone()
+                        })
+                    });
+                for kind in NON_ASCII.iter() {
+                    let mut intersection = set.clone();
+                    intersection.intersect(kind);
+                    if let Some(range) = intersection.ranges().first() {
+                        chars.push(range.start());
+                    }
+                }
             }
         }
     }
-    0
+    chars
 }
 
-/// The semantic fragment of a suffix after removing regex scaffolding, so
-/// protected-token checks see the words a regex would actually strip.
-fn suffix_semantic_fragment(value: &str) -> String {
-    let mut fragment = value.trim().trim_start_matches('-').to_string();
-    if is_regex_rule(&fragment) {
-        fragment = fragment
-            .replace("\\d", "")
-            .replace("\\w", "")
-            .replace(['{', '}', '+', '*', '?'], "")
-            .replace('|', "-");
+fn advance_token(paths: &mut Paths, chars: &[char], order: &mut usize) {
+    let mut next = Paths::new();
+    let mut ascii = [false; 128];
+    let mut ordinary = [0; Neighbor::ALL.len()];
+    for &c in chars {
+        if c.is_ascii() {
+            ascii[c as usize] = true;
+        }
+        if !MODEL_SEPARATORS.contains(&c) {
+            ordinary[Neighbor::of(c) as usize] += 1;
+        }
     }
-    fragment
+    for separator in MODEL_SEPARATORS.into_iter().filter(|&c| ascii[c as usize]) {
+        let right = Neighbor::of(separator);
+        for path in paths.iter().filter(|p| p.allows(right)) {
+            let word = match path.word {
+                Word::Candidate(..) => path.word,
+                Word::Prefix(text) if path.word.protected().is_some() => {
+                    *order += 1;
+                    Word::Candidate(text, *order)
+                }
+                _ => Word::Prefix(""),
+            };
+            merge_paths(&mut next, [SuffixPath::new(word, right)]);
+        }
+    }
+    for path in paths.iter() {
+        let mut remaining = ordinary;
+        let word = if let Word::Prefix(prefix) = path.word {
+            // Consume each distinct extension once, in protected list order.
+            let mut available = ascii;
+            for token in PROTECTED_MODEL_TOKENS {
+                if let Some(rest) = token.strip_prefix(prefix)
+                    && let Some(c) = rest.chars().next()
+                    && available[c as usize]
+                    && path.allows(Neighbor::of(c))
+                {
+                    available[c as usize] = false;
+                    let right = Neighbor::of(c);
+                    if !MODEL_SEPARATORS.contains(&c) {
+                        remaining[right as usize] -= 1;
+                    }
+                    let extended = Word::Prefix(&token[..prefix.len() + 1]);
+                    merge_paths(&mut next, [SuffixPath::new(extended, right)]);
+                }
+            }
+            Word::Other
+        } else {
+            path.word
+        };
+        for right in Neighbor::ALL {
+            if remaining[right as usize] > 0 && path.allows(right) {
+                merge_paths(&mut next, [SuffixPath::new(word, right)]);
+            }
+        }
+    }
+    *paths = next;
+}
+
+/// The regex parser resolves scoped flags, escapes and class operations.
+fn check_suffix(hir: &Hir, paths: &mut Paths, order: &mut usize) {
+    if paths.is_empty() {
+        return;
+    }
+    match hir.kind() {
+        HirKind::Empty => {}
+        HirKind::Look(look) => paths.retain_mut(|path| path.constrain(*look)),
+        HirKind::Literal(lit) => {
+            let Ok(text) = std::str::from_utf8(&lit.0) else {
+                paths.clear();
+                return;
+            };
+            for c in text.chars() {
+                advance_token(paths, &[c], order);
+            }
+        }
+        HirKind::Class(class) => advance_token(paths, &class_characters(class), order),
+        HirKind::Capture(group) => check_suffix(&group.sub, paths, order),
+        HirKind::Concat(parts) => {
+            for part in parts {
+                check_suffix(part, paths, order);
+            }
+        }
+        HirKind::Alternation(branches) => {
+            let mut joined = Paths::new();
+            for branch in branches {
+                let mut path = paths.clone();
+                check_suffix(branch, &mut path, order);
+                merge_paths(&mut joined, path);
+            }
+            *paths = joined;
+        }
+        HirKind::Repetition(rep) => {
+            // Reach the exact minimum before taking any optional path.
+            // Skip whole cycles instead of expanding a large written count.
+            let mut remaining = rep.min;
+            let mut seen = HashMap::new();
+            while remaining > 0 {
+                if remaining > 1
+                    && let Some(previous) = seen.insert(cycle_key(paths), remaining)
+                {
+                    remaining %= previous - remaining;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+                check_suffix(&rep.sub, paths, order);
+                remaining -= 1;
+            }
+            // Each optional copy extends the union of all legal counts.
+            // Stop at a fixed point of the finite path set. For unbounded
+            // repeats keep the existing minimum/one-copy check and runtime guard.
+            let max = rep.max.unwrap_or(rep.min.max(1));
+            for _ in rep.min..max {
+                let mut next = paths.clone();
+                check_suffix(&rep.sub, &mut next, order);
+                if !merge_paths(paths, next) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +884,340 @@ mod tests {
         // -latest / -preview: preview is protected, latest is not.
         assert!(validate(&rules(&[], &["-latest"], &[])).is_ok());
         assert!(validate(&rules(&[], &["-preview"], &[])).is_err());
+    }
+
+    #[test]
+    fn anchored_suffix_branches_preserve_protected_tokens() {
+        for suffix in [
+            "-vip$|-latest$",
+            "-(?:vip|miniature)$",
+            r"-mini\$|-vip$",
+            "-[mini$]+",
+            "-[mini$)]$|-vip$",
+            r"-[\]mini$)]$|-vip$",
+            "-[^]mini$)]$|-vip$",
+            "-[[abc]mini$)]$|-vip$",
+            // In extended mode the first ']' is literal even after whitespace.
+            "(?x)-[ ]mini$)]$|-vip$",
+            "(?x)-[]mini$)]$|-vip$",
+            "(?x)-[^ ]mini$)]$|-vip$",
+            "(?x:-[ ^ ]mini$)]$)|-vip$",
+            r"-mini\\z|-vip$",
+        ] {
+            validate(&rules(&[], &[suffix], &[])).unwrap();
+        }
+        for suffix in [
+            "-mini$|-vip$",
+            "-(?:vip$|MINI$)",
+            r"-(?:vip|mini\z)",
+            "(?x:-[ ]mini$)]$)|-mini$",
+            "(?x)(?-x:-[ ])|-mini$",
+        ] {
+            let error = validate(&rules(&[], &[suffix], &[])).unwrap_err();
+            assert!(error.contains("protected model token 'mini'"), "{error}");
+        }
+    }
+
+    #[test]
+    fn regex_syntax_does_not_separate_adjacent_model_characters() {
+        for (pattern, expanded, example) in [
+            (
+                "(?x) -[ab] mini $ | -vip $",
+                "(?x) -amini $ | -bmini $ | -vip $",
+                "-amini",
+            ),
+            ("-[ab]mini$|-vip$", "-amini$|-bmini$|-vip$", "-bmini"),
+            ("-[a-z&&[ab]]mini$|-vip$", "-amini$|-bmini$|-vip$", "-amini"),
+            (r"-(?:a|b)mini\z", r"-amini\z|-bmini\z", "-bmini"),
+            (
+                "-super(?:mini$|vip$)",
+                "-supermini$|-supervip$",
+                "-supermini",
+            ),
+            ("-mini(?:a|b)$", "-minia$|-minib$", "-minia"),
+            (r"(?-x:-[ ]mini$)", "- mini$|-vip$", "- mini"),
+        ] {
+            for suffix in [pattern, expanded] {
+                let rules = rules(&[], &[suffix], &[]);
+                validate(&rules).unwrap();
+                let re = compile_regex(suffix, false).unwrap();
+                assert!(re.is_match(example), "{suffix}");
+                assert!(!re.is_match("-mini"), "{suffix}");
+                let normalizer = ModelNormalizer::new(&rules);
+                assert_eq!(
+                    normalizer.names(&format!("model{example}")).1,
+                    "model",
+                    "{suffix}"
+                );
+            }
+        }
+        for suffix in ["-[[a]&&[b]]$|-vip$", "-mini$", "-mini{2}$|-vip$"] {
+            validate(&rules(&[], &[suffix], &[])).unwrap();
+        }
+    }
+
+    #[test]
+    fn protected_words_span_branches_and_zero_width_syntax() {
+        for suffix in [
+            "-mi(?:ni$|cro$)|-vip$",
+            r"-\bmini$|-vip$",
+            r"-mini\b$|-vip$",
+            r"-mi\Bni$|-vip$",
+            r"-mi(?:\b|\B)ni$|-vip$",
+            "-mi(?i)ni$|-vip$",
+            "(?m)-mini$|-vip$",
+            "(?i)-MINI$",
+            r"-(?:mini\z|vip)",
+            "(?x)-m i n i $|-vip$",
+            "-m(?:i|a)ni$|-vip$",
+            "-m[IA]ni$|-vip$",
+            "-mi(?i:ni)$|-vip$",
+        ] {
+            assert!(compile_regex(suffix, false).unwrap().is_match("-mini"));
+            let error = validate(&rules(&[], &[suffix], &[])).unwrap_err();
+            assert_eq!(
+                error,
+                format!("functional suffix '{suffix}' contains protected model token 'mini'")
+            );
+        }
+        let error = validate(&rules(&[], &["(?x)-m#comment\nini$"], &[])).unwrap_err();
+        assert!(error.contains("control characters"));
+    }
+
+    #[test]
+    fn bounded_repetitions_reach_every_allowed_protected_prefix() {
+        let mut missed = Vec::new();
+        for suffix in [
+            "-(?:mi|ni){1,2}$|-vip$",
+            "-m[i-n]{2,3}$|-vip$",
+            "-m[ni]{1,3}$|-vip$",
+            "-(?:mi|ni)(?:mi|ni)?$|-vip$",
+            "-m[i-n]{2}[i-n]?$|-vip$",
+            "-m[ni][ni]?[ni]?$|-vip$",
+            "-m[ni]{0,3}$|-vip$",
+            "-m[ni]{1,3}i$|-vip$",
+        ] {
+            assert!(compile_regex(suffix, false).unwrap().is_match("-mini"));
+            let result = validate(&rules(&[], &[suffix], &[]));
+            if !result.is_err_and(|error| error.contains("protected model token 'mini'")) {
+                missed.push(suffix);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+        for suffix in [
+            "-m[ni]{1,2}$|-vip$",
+            "-(?:mini){2}$|-vip$",
+            "-mi(?:ni|ro){0}$|-vip$",
+        ] {
+            assert!(!compile_regex(suffix, false).unwrap().is_match("-mini"));
+            validate(&rules(&[], &[suffix], &[])).unwrap();
+        }
+    }
+
+    #[test]
+    fn huge_counts_stop_at_repeated_prefix_states() {
+        // Exercise the HIR traversal directly, independent of regex size limits.
+        for (pattern, expected) in [
+            ("-m[ni]{1,1000000000}$", Some("mini")),
+            ("-m[ni]{1000000000}$", None),
+            (r"-(?:mi\B|zz\b){1,1000000000}-mini$", Some("mini")),
+            // Only the last copy can supply a viable candidate.
+            (r"-(?:mini-\B|x-){1000000000}$", Some("mini")),
+            (r"-(?:mini-\B|x-){1000000000}y$", None),
+        ] {
+            let hir = regex_syntax::parse(pattern).unwrap();
+            assert_eq!(protected_suffix_token(&hir), expected);
+        }
+    }
+
+    #[test]
+    fn word_boundaries_exclude_impossible_protected_paths() {
+        let mut rejected = Vec::new();
+        for (suffix, example) in [
+            (r"-(?:mi|zz-)\b(?:ni|-[ab])$|-vip$", "-zz-ni"),
+            (r"-mi\b(?:ni|-[ab])$|-vip$", "-mi-a"),
+            (r"-mi(?:\bni|crox)$|-vip$", "-microx"),
+            ("-mi-[ab]$|-zz-ni$|-vip$", "-mi-b"),
+            (r"-mini\B$|-vip$", "-vip"),
+            (r"-\Bmini$|-vip$", "-vip"),
+        ] {
+            let regex = compile_regex(suffix, false).unwrap();
+            assert!(regex.is_match(example), "{suffix}");
+            assert!(!regex.is_match("-mini"), "{suffix}");
+            let rules = rules(&[], &[suffix], &[]);
+            if validate(&rules).is_err() {
+                rejected.push(suffix);
+            }
+            assert_eq!(
+                ModelNormalizer::new(&rules)
+                    .names(&format!("model{example}"))
+                    .1,
+                "model"
+            );
+        }
+        assert!(rejected.is_empty(), "{rejected:?}");
+    }
+
+    #[test]
+    fn protected_suffixes_agree_with_their_feasible_branches() {
+        for (pattern, expanded, samples, protected) in [
+            (
+                r"-(?:mi\B|zz\b)-mini$|-vip$",
+                "-zz-mini$|-vip$",
+                &["-zz-mini"][..],
+                true,
+            ),
+            (
+                r"-(?:mi\B|zz\b){1,2}-mini$|-vip$",
+                "-zz-mini$|-mizz-mini$|-vip$",
+                &["-zz-mini", "-mizz-mini"],
+                true,
+            ),
+            (r"-zz\B(?:-mini$|x$)|-vip$", "-zzx$|-vip$", &["-zzx"], false),
+            (
+                r"-mi(?:ni-\B[ab]$|crox$)|-vip$",
+                "-microx$|-vip$",
+                &["-microx"],
+                false,
+            ),
+            (
+                "-mi(?:$ni|crox)$|-vip$",
+                "-microx$|-vip$",
+                &["-microx"],
+                false,
+            ),
+            (
+                r"-mi(?:\zni|crox)$|-vip$",
+                "-microx$|-vip$",
+                &["-microx"],
+                false,
+            ),
+        ] {
+            for suffix in [pattern, expanded] {
+                let regex = compile_regex(suffix, false).unwrap();
+                assert!(regex.is_match("-vip"), "{suffix}");
+                assert!(!regex.is_match("-mini"), "{suffix}");
+                assert!(!regex.is_match("-mini-a"), "{suffix}");
+                let rules = rules(&[], &[suffix], &[]);
+                let normalizer = ModelNormalizer::new(&rules);
+                assert_eq!(normalizer.names("model-other").1, "model-other", "{suffix}");
+                for sample in samples {
+                    assert!(regex.is_match(sample), "{suffix} on {sample}");
+                    let name = format!("model{sample}");
+                    let expected = if protected { name.as_str() } else { "model" };
+                    assert_eq!(normalizer.names(&name).1, expected, "{suffix}");
+                }
+                let result = validate(&rules);
+                if protected {
+                    assert!(
+                        result.is_err_and(|e| e.contains("protected model token 'mini'")),
+                        "{suffix}"
+                    );
+                } else {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn suffix_assertions_constrain_every_continuation() {
+        for (suffix, sample, protected) in [
+            (r"-(?:(?:zz|mi\B)\b|)-mini$|-vip$", "-zz-mini", true),
+            (r"-(?:mi\B|zz\b){0,2}-mini$|-vip$", "--mini", true),
+            (r"-zz\B(?:|\b)-mini$|-vip$", "-zz-mini", false),
+            (r"-zz(?:\B|\b)\b-\bmini\b\z|-vip$", "-zz-mini", true),
+            (r"-zz\b\B-\bmini$|-vip$", "-zz-mini", false),
+            (r"-mini-(?:\B|\b)\B[ab]$|-vip$", "-mini-a", false),
+            (r"-mini-(?:\b[ab]){0,1}\B[ab]$|-vip$", "-mini-ab", true),
+            (r"-mini-[[a]&&[b]]$|-vip$", "-mini-a", false),
+            (r"-mini$(?:|x)$|-vip$", "-mini", true),
+            (r"-mini$\b\z|-vip$", "-mini", true),
+            (r"-mini$\B(?:|x)$|-vip$", "-mini", false),
+            (r"-mini$(?:-x|y)$|-vip$", "-mini-x", false),
+            (r"-mini-\Ax$|-vip$", "-mini-x", false),
+            (r"-mi(?:^ni|crox)$|-vip$", "-mini", false),
+            (r"\A\bmini$|-vip$", "mini", true),
+            (r"\A\Bmini$|-vip$", "mini", false),
+            (r"-[甲乙]\b-mini$|-vip$", "-甲-mini", true),
+            (r"-mini-\B[甲乙]$|-vip$", "-mini-甲", false),
+            (r"-mini-(?-u:\B)[甲乙]$|-vip$", "-mini-甲", true),
+            (r"(?m:-mini-$\n^x)|-vip$", "-mini-\nx", true),
+            (r"(?mR:-mini-\r$\nx)|-vip$", "-mini-\r\nx", false),
+            (r"(?mR:-mini-$\r\n^x)|-vip$", "-mini-\r\nx", true),
+        ] {
+            let regex = compile_regex(suffix, false).unwrap();
+            assert_eq!(regex.is_match(sample), protected, "{suffix}");
+            let result = validate(&rules(&[], &[suffix], &[]));
+            if protected {
+                assert!(
+                    result.unwrap_err().contains("protected model token 'mini'"),
+                    "{suffix}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_report_the_first_viable_protected_word() {
+        for (suffix, expected) in [
+            ("-mi(?:ni$|cro$)|-vip$", "mini"),
+            ("-mi(?:cro$|ni$)|-vip$", "micro"),
+            ("-(?:mini|micro-)-x$|-vip$", "micro"),
+            (r"-(?:mini-|micro_)(?:\Bzz$|\bzz$)|-vip$", "mini"),
+            (r"-mini-\B[ab]$|-micro-zz$|-mini-zz$", "micro"),
+            (r"-mini-\B[ab]$|-micro$|-vip$", "micro"),
+        ] {
+            let error = validate(&rules(&[], &[suffix], &[])).unwrap_err();
+            assert!(
+                error.contains(&format!("protected model token '{expected}'")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unbounded_repeats_keep_runtime_protection() {
+        for suffix in ["-m[ni]+$|-vip$", "-(?:mi|ni){1,}$|-vip$"] {
+            let rules = rules(&[], &[suffix], &[]);
+            validate(&rules).unwrap();
+            assert!(compile_regex(suffix, false).unwrap().is_match("-mini"));
+            let normalizer = ModelNormalizer::new(&rules);
+            assert_eq!(normalizer.names("model-mini-vip").1, "model-mini");
+            assert_eq!(normalizer.names("model-vip").1, "model");
+        }
+    }
+
+    #[test]
+    fn all_protected_words_survive_stored_anchored_branches() {
+        for token in PROTECTED_MODEL_TOKENS {
+            for suffix in [format!("-{token}$|-vip$"), format!(r"-(?:vip|{token}\z)")] {
+                let rules = rules(&[], &[&suffix], &[]);
+                let error = validate(&rules).unwrap_err();
+                assert!(error.contains("protected model token"), "{suffix}");
+                let normalizer = ModelNormalizer::new(&rules);
+                let variant = format!("model-{token}");
+                assert_eq!(normalizer.names(&variant).1, variant, "{suffix}");
+                assert_eq!(
+                    normalizer.names(&format!("{variant}-vip")).1,
+                    variant,
+                    "{suffix}"
+                );
+                assert_eq!(normalizer.names("model-vip").1, "model", "{suffix}");
+            }
+        }
+    }
+
+    #[test]
+    fn suffixes_cannot_cut_through_a_protected_word() {
+        for suffixes in [&["-mi$|ni$|-vip$"][..], &["-mi", "ni", "-vip"]] {
+            let normalizer = ModelNormalizer::new(&rules(&[], suffixes, &[]));
+            assert_eq!(normalizer.names("模型-mini-vip").1, "模型-mini");
+            assert_eq!(normalizer.names("gpt-4o-mini").1, "gpt-4o-mini");
+            assert_eq!(normalizer.names("gpt-4o-vip").1, "gpt-4o");
+        }
     }
 
     #[test]

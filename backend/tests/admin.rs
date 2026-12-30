@@ -456,7 +456,10 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
         .to_string();
     let rules = json!({
         "model_normalize_router_prefixes": ["dmxapi-", "[官B]-"],
-        "model_normalize_functional_suffixes": ["-cc", "-\\d{8}"],
+        "model_normalize_functional_suffixes": [
+            "-cc", "-\\d{8}", "(?x)-[ ]mini$)]$|-vip$", "(?x) -[ab] mini $ | -vip $",
+            "-[ab]mini$|-vip$", "-[a-z&&[ab]]mini$|-vip$", r"-(?:a|b)mini\z", "-super(?:mini$|vip$)"
+        ],
         "model_normalize_explicit_mappings": [{"variant":"claude-opus-4-6","canonical":"claude-opus-4.6"}],
     });
     let saved = client
@@ -503,6 +506,11 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
     // server-side, not only by the frontend validator.
     for bad in [
         json!({"model_normalize_functional_suffixes": ["-mini"]}),
+        json!({"model_normalize_functional_suffixes": ["-mini$|-vip$"]}),
+        json!({"model_normalize_functional_suffixes": ["-mi(?:ni$|cro$)|-vip$"]}),
+        json!({"model_normalize_functional_suffixes": [r"-\bmini$|-vip$"]}),
+        json!({"model_normalize_functional_suffixes": [r"-mini\b$|-vip$"]}),
+        json!({"model_normalize_functional_suffixes": ["-mi(?i)ni$|-vip$"]}),
         json!({"model_normalize_functional_suffixes": ["-\\d+k"]}),
         json!({"model_normalize_router_prefixes": ["no-separator"]}),
         json!({"model_normalize_explicit_mappings": [{"variant":"a-cc","canonical":"b-cc"}]}),
@@ -529,8 +537,71 @@ async fn model_normalize_settings_round_trip_and_unknown_key_rejected() {
         .unwrap();
     assert_eq!(
         loaded["model_normalize_functional_suffixes"],
-        json!(["-cc", "-\\d{8}"])
+        rules["model_normalize_functional_suffixes"]
     );
+    // Verify each regex against the persisted setting, including the error
+    // reason and the previous value after every rejected write.
+    let setting = "model_normalize_functional_suffixes";
+    let mut expected = rules[setting].clone();
+    for (suffix, protected) in [
+        (r"-(?:mi|zz-)\b(?:ni|-[ab])$|-vip$", false),
+        (r"-mi\b(?:ni|-[ab])$|-vip$", false),
+        (r"-mi(?:\bni|crox)$|-vip$", false),
+        ("-mi-[ab]$|-zz-ni$|-vip$", false),
+        ("-(?:mi|ni){1,2}$|-vip$", true),
+        ("-m[i-n]{2,3}$|-vip$", true),
+        ("-m[ni]{1,3}$|-vip$", true),
+        ("-(?:mi|ni)(?:mi|ni)?$|-vip$", true),
+        ("-m[i-n]{2}[i-n]?$|-vip$", true),
+        ("-m[ni][ni]?[ni]?$|-vip$", true),
+        (r"-\bmini$|-vip$", true),
+        (r"-mini\b$|-vip$", true),
+        // Compare each assertion-heavy rule with its feasible branches.
+        (r"-(?:mi\B|zz\b)-mini$|-vip$", true),
+        ("-zz-mini$|-vip$", true),
+        (r"-(?:mi\B|zz\b){1,2}-mini$|-vip$", true),
+        ("-zz-mini$|-mizz-mini$|-vip$", true),
+        (r"-zz\B(?:-mini$|x$)|-vip$", false),
+        ("-zzx$|-vip$", false),
+        (r"-mi(?:ni-\B[ab]$|crox$)|-vip$", false),
+        ("-mi(?:$ni|crox)$|-vip$", false),
+        (r"-mi(?:\zni|crox)$|-vip$", false),
+        ("-microx$|-vip$", false),
+        ("-m[ni]+$|-vip$", false),
+        ("-(?:mi|ni){1,}$|-vip$", false),
+    ] {
+        let response = client
+            .post(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .json(&json!({(setting): [suffix]}))
+            .send()
+            .await
+            .unwrap();
+        if protected {
+            assert_eq!(response.status(), 400, "{suffix}");
+            assert!(
+                response
+                    .text()
+                    .await
+                    .unwrap()
+                    .contains("protected model token 'mini'"),
+                "{suffix}"
+            );
+        } else {
+            assert_eq!(response.status(), 200, "{suffix}");
+            expected = json!([suffix]);
+        }
+        let current: Value = client
+            .get(url("/api/v1/settings"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(current[setting], expected, "{suffix}");
+    }
     let rejected = client
         .post(url("/api/v1/settings"))
         .header("cookie", &cookie)

@@ -24,6 +24,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 rand = "0.9"
 percent-encoding = "2"
 regex = "1"
+regex-syntax = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart", "socks"] }
 russh = "0.67.1"
 russh-sftp = "4.0.0"
