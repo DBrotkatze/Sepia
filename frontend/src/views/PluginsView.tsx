@@ -13,19 +13,13 @@ import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { api } from '../api'
 import { pluginConfigRequest } from '../plugin-config'
+import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
 
 type ConfigSchema = {
   type?: string
   properties?: Record<string, { type?: string; description?: string; default?: unknown }>
-}
-
-/** The install job an accepted package starts (`POST /plugins/install` → `202`). */
-type InstallJob = {
-  startedAt: string
-  phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
-  error: string
 }
 
 // How long to wait before reading the install job again.
@@ -255,6 +249,7 @@ export function PluginsView() {
       const form = new FormData()
       form.append('package', packageFile)
       let job = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
+      let emptyPolls = 0
       // The gateway validates, migrates, stores and reloads the plugin as a
       // job; follow it to its end.
       while (job && job.phase !== 'done' && job.phase !== 'failed') {
@@ -262,7 +257,15 @@ export function PluginsView() {
         await new Promise((resume) => setTimeout(resume, INSTALL_POLL_MS))
         if (!alive.current) return
         const next = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { cache: 'no-store' }))
-        if (next && next.startedAt === job.startedAt) job = next
+        if (!alive.current) return
+        const poll = nextInstallPoll(job, next, emptyPolls)
+        if (!poll) {
+          await refresh(undefined, ['plugins'])
+          notify(t('pluginInstallStatusUnknown'))
+          return
+        }
+        job = poll.job
+        emptyPolls = poll.emptyPolls
       }
       if (job?.phase === 'failed') {
         // A failed migration stored nothing: the installed version is unchanged.
