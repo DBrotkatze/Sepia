@@ -510,6 +510,70 @@ async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
     assert_eq!(std::fs::read(&archive).unwrap(), remote);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn restored_local_destinations_cannot_copy_into_the_archive_directory() {
+    use sepia_gateway::backup::{self, ArchiveSettings, RemoteSaveError};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+
+    let old = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let (state, base) = test_app(data.path()).await;
+    let admin = login(&base, "admin").await;
+    let client = reqwest::Client::new();
+    enable_backups(&client, &base, &admin).await;
+    let backups = data.path().join("backups");
+    let nested = backups.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let alias = data.path().join("alias");
+    symlink(&nested, &alias).unwrap();
+    for (name, directory) in [("same", &backups), ("nested", &alias)] {
+        let input = serde_json::from_value(json!({
+            "name": name, "target": {"kind": "local", "directory": directory}
+        }))
+        .unwrap();
+        backup::create_remote(old.path(), &state.keys, &input).unwrap();
+        assert!(matches!(
+            backup::create_remote(data.path(), &state.keys, &input),
+            Err(RemoteSaveError::Rejected(error)) if error.code == "local_inside_backups"
+        ));
+    }
+    let settings = ArchiveSettings {
+        remote: Some(fs::read(old.path().join("backup-remote.json")).unwrap()),
+        ..Default::default()
+    };
+    backup::apply_restore_settings(data.path(), &settings).unwrap();
+    let record = backup::create_backup(&state, true).await.unwrap();
+    assert_eq!(record.remote, "pending");
+    // Hold the original inode open before yielding to the upload task.
+    let archive = backups.join(format!("{}.sepia", record.id));
+    let original = fs::File::open(&archive).unwrap();
+    let before = original.metadata().unwrap();
+    let done = wait_for_backup(&client, &base, &admin, &record.id, |r| {
+        r["remote"] != "pending"
+    })
+    .await;
+    let after = fs::metadata(&archive).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_eq!(done["remote"], "failed");
+    let copies = done["remotes"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        assert_eq!(copy["remote"], "failed");
+        assert_eq!(copy["code"], "local_unavailable");
+        assert!(
+            copy["error"]
+                .as_str()
+                .unwrap()
+                .contains("outside the backup directory")
+        );
+    }
+    assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn local_destination_copies_into_an_existing_folder_only() {
     let directory = tempdir().unwrap();

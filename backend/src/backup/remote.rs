@@ -50,6 +50,7 @@ const LOCAL_INVALID: &str = "local_invalid";
 const LOCAL_MISSING: &str = "local_missing";
 const LOCAL_UNWRITABLE: &str = "local_unwritable";
 const LOCAL_INSIDE_BACKUPS: &str = "local_inside_backups";
+const LOCAL_OUTSIDE_REQUIRED: &str = "local copy directory must be outside the backup directory";
 const NOT_FOUND: &str = "not_found";
 const TYPE_CHANGED: &str = "type_changed";
 const HOST_KEY_UNREADABLE: &str = "host_key_unreadable";
@@ -702,13 +703,9 @@ fn validate_local(
     }
     // A copy that lands beside its own source is no second copy.
     if let Ok(backups) = fs::canonicalize(data_directory.join("backups"))
-        && (canonical == backups || canonical.starts_with(&backups))
+        && canonical.starts_with(&backups)
     {
-        return Err(RemoteRejected::new(
-            LOCAL_INSIDE_BACKUPS,
-            "local copy directory must be outside the backup directory",
-        )
-        .into());
+        return Err(RemoteRejected::new(LOCAL_INSIDE_BACKUPS, LOCAL_OUTSIDE_REQUIRED).into());
     }
     Ok(RemoteTarget::Local(LocalStored {
         directory: directory.to_string(),
@@ -1537,16 +1534,30 @@ impl LocalDest {
         source: &Path,
         sent: &Arc<AtomicU64>,
     ) -> Result<(), RemoteFailure> {
-        let temporary = self.temporary_path(id);
-        let copy = self.copy_path(id);
         let unavailable =
             |detail: &str| RemoteFailure::new(RemoteFailureCode::LocalUnavailable, detail);
+        // Restoring settings can move the archive directory, and symlinks
+        // can change since setup. Use the checked directory for both paths.
+        let backups = source
+            .parent()
+            .ok_or_else(|| unavailable("local copy failed"))?;
+        let backups = tokio::fs::canonicalize(backups)
+            .await
+            .map_err(|_| unavailable("local copy failed"))?;
+        let directory = tokio::fs::canonicalize(&self.directory)
+            .await
+            .map_err(|_| unavailable("local copy failed"))?;
+        if directory.starts_with(&backups) {
+            return Err(unavailable(LOCAL_OUTSIDE_REQUIRED));
+        }
+        let destination = Self { directory };
+        let temporary = destination.temporary_path(id);
+        let copy = destination.copy_path(id);
         let outcome = async {
             copy_counting(source, &temporary, sent)
                 .await
                 .map_err(|_| unavailable("local copy failed"))?;
             // A retry replaces the copy an interrupted attempt left behind.
-            let _ = tokio::fs::remove_file(&copy).await;
             tokio::fs::rename(&temporary, &copy)
                 .await
                 .map_err(|_| unavailable("local copy failed"))
