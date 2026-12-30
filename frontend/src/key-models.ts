@@ -25,7 +25,15 @@ export function setVisibleKeyModels(
 }
 
 export function scopedModels(providers: Pick<Provider, 'modelsList'>[], routes: Pick<RouteRule, 'id' | 'active' | 'slug' | 'name'>[]) {
-  const routeModels = routes.filter((route) => route.active).map((route) => ({ value: route.slug || String(route.id), label: route.name || route.slug || String(route.id), detail: route.slug || String(route.id), route: true }))
+  const routeModels = []
+  const seenRoutes = new Set<string>()
+  for (const route of routes) {
+    if (!route.active) continue
+    const value = route.slug || String(route.id)
+    if (seenRoutes.has(value)) continue
+    seenRoutes.add(value)
+    routeModels.push({ value, label: route.name || value, detail: value, route: true })
+  }
   const providerModels = [...new Set(providers.flatMap((provider) => provider.modelsList))].map((model) => ({ value: model, label: model, detail: '', route: false }))
   return [...routeModels, ...providerModels]
 }

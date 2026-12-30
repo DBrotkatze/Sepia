@@ -5,6 +5,7 @@ import test from 'node:test'
 import { compileFunction } from 'node:vm'
 import ts from 'typescript'
 import * as api from './api.ts'
+import { translations } from './i18n.ts'
 import { completeWorkspaceMutation } from './workspace-data.ts'
 
 // Shallow-render the TSX functions in the Node suite. Keep React elements
@@ -81,8 +82,13 @@ function fixture() {
   const create = () => first(render(), 'SectionHeading').props.action.props.onClick()
   const edit = (name) => findAll(render(), 'button').find((button) => button.props['aria-label'] === name).props.onClick()
   const form = () => {
+    const instance = editor().key
     const renderDialog = mount(dialog, workspace)
-    return () => renderDialog(editor().props)
+    return () => {
+      const current = editor()
+      assert.equal(current.key, instance)
+      return renderDialog(current.props)
+    }
   }
   return { workspace, requests, editor, create, edit, form }
 }
@@ -217,6 +223,8 @@ test('invalid copy responses fail the read before delivering any clipboard or ma
       await Promise.resolve()
       read.resolve(body === undefined ? new Response(null, { status: 204 }) : Response.json(body))
       await copying
+      // Leave the rejected data promise unconsumed for a turn, like a denied write.
+      if (mode === 'denied item') await new Promise((resolve) => setImmediate(resolve))
       if (item) await assert.rejects(item)
       assert.deepEqual(events, [])
       const form = render()
@@ -243,4 +251,53 @@ test('manual retry uses the validated value without a second read', async () => 
   assert.equal(delivered, '◇')
   assert.equal(copied, 1)
   assert.equal(reads, 1)
+})
+
+test('copy instructions in all three languages describe fallback without promising display or pointing below', () => {
+  for (const [index, automatic, manual, misleading] of [
+    [0, /automatically/, /manually/, /appears|displayed|below/i],
+    [1, /自动复制/, /手动复制/, /显示完整|下方/],
+    [2, /自動コピー/, /手動でコピー/, /表示され|下の/],
+  ]) {
+    assert.match(translations.copyKeyNote[index], automatic)
+    for (const text of [translations.copyKeyNote[index], translations.copyKeyClipboardUnavailable[index]]) {
+      assert.match(text, manual)
+      assert.doesNotMatch(text, misleading)
+    }
+    assert.ok(translations.copyKeyReadFailed[index].trim())
+  }
+})
+
+test('unnamed groups lock unique route and provider rows without changing explicit grants', async () => {
+  for (const models of [['hidden'], ['hidden', '1', 'p']]) {
+    const { workspace, requests, edit, form } = fixture()
+    workspace.routes = [
+      { id: 1, slug: '', name: 'first', active: true },
+      { id: 2, slug: '1', name: 'duplicate', active: true },
+    ]
+    workspace.providers = [{ id: 1, modelsList: ['p', 'p'] }]
+    workspace.modelGroups = [{ id: 7, name: '', members: ['1', 'p'] }]
+    workspace.clientKeys[0] = { ...workspace.clientKeys[0], model_groups: [7], models }
+    edit('A')
+    const render = form()
+    for (const action of ['selectAll', 'clear']) {
+      for (const tab of ['routeGroups', 'keyModels']) {
+        const tree = render()
+        const field = findAll(tree, 'fieldset').find((node) => first(node, 'legend').props.children === tab)
+        const rows = findAll(field, 'input')
+        assert.equal(rows.length, 1)
+        assert.equal(rows[0].props.checked, true)
+        assert.equal(rows[0].props.disabled, true)
+        if (tab === 'routeGroups') assert.equal(first(first(field, 'label'), 'span').props.children[0], 'first')
+        assert.equal(first(field, 'small').props.children, 'modelGroups')
+        assert.equal(first(field, 'span').props.children.join(''), '1 / 1')
+        const button = findAll(tree, 'button').find(({ props }) => props.role === 'tab' && props.children[0] === tab)
+        assert.equal(first(button, 'span').props.children, 1)
+        bulk(field, action)[0].props.onClick()
+      }
+    }
+    await submit(render())
+    assert.deepEqual(new Set(requests[0].body.models), new Set(models))
+    assert.deepEqual(requests[0].body.policy.model_groups, [7])
+  }
 })

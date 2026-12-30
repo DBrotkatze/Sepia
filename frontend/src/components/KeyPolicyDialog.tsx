@@ -42,6 +42,7 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
     const members = group.id === ALL_ROUTES_GROUP_ID ? allRouteModels(routes) : group.members
     for (const member of members) if (!groupGranted.has(member)) groupGranted.set(member, name)
   }
+  const grantHint = (value: string) => t('modelGroupFromGroup', { name: groupGranted.get(value) || t('modelGroups') })
   const selectVisible = (field: 'routeModels' | 'providerModels', selected: boolean) => {
     const visible = field === 'routeModels' ? routeModels : providerModels
     setDraft((current) => setVisibleKeyModels(current, field, visible, groupGranted, selected))
@@ -149,12 +150,12 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
             </div>
             <div className="key-option-grid">
               {modelOptions.filter((model) => model.route).map((model) => {
-                const granted = groupGranted.get(model.value)
-                const checked = draft.routeModels.includes(model.value) || !!granted
+                const granted = groupGranted.has(model.value)
+                const checked = draft.routeModels.includes(model.value) || granted
                 return (
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
-                    <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('routeModels', model.value)} />
-                    <span>{model.label}<small>{granted ? t('modelGroupFromGroup', { name: granted }) : model.detail}</small></span>
+                    <input type="checkbox" checked={checked} disabled={granted} onChange={() => toggleListItem('routeModels', model.value)} />
+                    <span>{model.label}<small>{granted ? grantHint(model.value) : model.detail}</small></span>
                   </label>
                 )
               })}
@@ -169,12 +170,12 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
             </div>
             <div className="key-option-grid">
               {modelOptions.filter((model) => !model.route).map((model) => {
-                const granted = groupGranted.get(model.value)
-                const checked = draft.providerModels.includes(model.value) || !!granted
+                const granted = groupGranted.has(model.value)
+                const checked = draft.providerModels.includes(model.value) || granted
                 return (
                   <label className={`${checked ? 'selected' : ''} ${granted ? 'group-granted' : ''}`} key={model.value}>
-                    <input type="checkbox" checked={checked} disabled={!!granted} onChange={() => toggleListItem('providerModels', model.value)} />
-                    <span>{model.label}{granted && <small>{t('modelGroupFromGroup', { name: granted })}</small>}</span>
+                    <input type="checkbox" checked={checked} disabled={granted} onChange={() => toggleListItem('providerModels', model.value)} />
+                    <span>{model.label}{granted && <small>{grantHint(model.value)}</small>}</span>
                   </label>
                 )
               })}
