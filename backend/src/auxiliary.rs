@@ -1298,10 +1298,10 @@ async fn forward(
                         let _ = guard.complete("failed", 0, 0, None).await;
                         return passthrough(status, content_type.as_deref(), bytes);
                     }
-                    let bytes = match response.bytes().await {
-                        Ok(bytes) => bytes.to_vec(),
-                        Err(_) => {
-                            retryable_failure = true;
+                    let body = read_success_body(response, prepared.task_kind.is_some()).await;
+                    let bytes = match body {
+                        Ok(bytes) => bytes,
+                        Err(failure) => {
                             if let Some(route) = route {
                                 state.routing_stats.record(
                                     route.id,
@@ -1318,7 +1318,10 @@ async fn forward(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
-                                    status: "retry",
+                                    status: match failure {
+                                        BodyReadFailure::Retry => "retry",
+                                        BodyReadFailure::Terminal(_) => "failed",
+                                    },
                                     error: Some("upstream body unavailable"),
                                     input_tokens: 0,
                                     output_tokens: 0,
@@ -1326,6 +1329,15 @@ async fn forward(
                                 },
                             )
                             .await;
+                            if let BodyReadFailure::Terminal(response) = failure {
+                                if let Err(cause) = guard.complete("failed", 0, 0, None).await {
+                                    eprintln!(
+                                        "settlement failed after unreadable task response for {request_id}: {cause}"
+                                    );
+                                }
+                                return response;
+                            }
+                            retryable_failure = true;
                             continue 'addresses;
                         }
                     };
@@ -1596,5 +1608,91 @@ mod usage_tokens_tests {
     fn total_only_usage_falls_back_without_cache_parts() {
         let value = json!({"usage": {"total_tokens": 55}});
         assert_eq!(usage_tokens(&value).unwrap(), (55, 0, 0, 0));
+    }
+}
+
+enum BodyReadFailure {
+    Retry,
+    Terminal(axum::response::Response),
+}
+
+async fn read_success_body(
+    response: reqwest::Response,
+    is_task: bool,
+) -> Result<Vec<u8>, BodyReadFailure> {
+    match response.bytes().await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        // A successful status may already represent a billable task.
+        Err(_) if is_task => Err(BodyReadFailure::Terminal(error(
+            StatusCode::BAD_GATEWAY,
+            "upstream task response body unavailable; upstream task may already exist",
+        ))),
+        Err(_) => Err(BodyReadFailure::Retry),
+    }
+}
+
+#[cfg(test)]
+mod success_body_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn mock_upstream(body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let posts = Arc::new(AtomicUsize::new(0));
+        let hits = posts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with("POST "));
+                hits.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}"
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        (url, posts)
+    }
+
+    #[tokio::test]
+    async fn truncated_2xx_body_stops_task_submission_but_allows_non_task_retry() {
+        let (a, a_posts) = mock_upstream("{").await;
+        let (b, b_posts) = mock_upstream("{}").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let submit = async |is_task| {
+            for address in [&a, &b] {
+                let response = client.post(address).send().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                match read_success_body(response, is_task).await {
+                    Ok(bytes) => return passthrough(StatusCode::OK, None, bytes),
+                    Err(BodyReadFailure::Terminal(response)) => return response,
+                    Err(BodyReadFailure::Retry) => continue,
+                }
+            }
+            panic!("both upstreams exhausted")
+        };
+
+        let failure = submit(true).await;
+        assert_eq!(a_posts.load(Ordering::SeqCst), 1);
+        assert_eq!(b_posts.load(Ordering::SeqCst), 0);
+        assert_eq!(failure.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(failure.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream task may already exist"));
+
+        assert_eq!(submit(false).await.status(), StatusCode::OK);
+        assert_eq!(a_posts.load(Ordering::SeqCst), 2);
+        assert_eq!(b_posts.load(Ordering::SeqCst), 1);
     }
 }
