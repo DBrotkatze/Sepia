@@ -2200,6 +2200,37 @@ async fn activity_calendar_covers_the_monday_first_year_only() {
 }
 
 #[tokio::test]
+async fn all_time_queries_validate_parameters_before_using_the_cache() {
+    let (base, client, _store, _directory, _server, _state) =
+        harness_with(Default::default()).await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    for path in ["usage", "usage/series"] {
+        let url = format!("{base}/api/v1/{path}?period=all&group_by=unknown");
+        for _ in 0..2 {
+            assert_eq!(
+                get_as(&client, url.clone(), &admin).await.status(),
+                400,
+                "{path}"
+            );
+        }
+    }
+    for path in ["usage", "usage/series", "analytics"] {
+        let url = format!("{base}/api/v1/{path}?period=all");
+        assert_eq!(get_as(&client, url.clone(), &admin).await.status(), 200);
+        // Bounds are invalid for 'all' and are absent from the warm cache key.
+        for bound in ["from", "to"] {
+            let bad = format!("{url}&{bound}=2025-01-20T10:20:00Z");
+            assert_eq!(
+                get_as(&client, bad, &admin).await.status(),
+                400,
+                "{path} {bound}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn all_time_reads_are_cached_for_the_ttl_while_windowed_reads_stay_exact() {
     let (base, client, store, _directory, _server, _state) = harness_with(
         sepia_gateway::analytics_cache::AllTimeCache::shared(std::time::Duration::from_millis(300)),
