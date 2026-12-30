@@ -68,11 +68,36 @@ export function isReservedHeader(name: string) {
   return RESERVED_HEADERS.includes(name.trim().toLowerCase())
 }
 
+function expandReplacement(template: string, captures: Array<string | undefined>, groups?: Record<string, string | undefined>): string {
+  const reference = /\$\{(\d+|\w+)\}|\$(\d+)|\$<(\w+)>/g
+  let result = ''
+  let lastIndex = 0
+  for (const match of template.matchAll(reference)) {
+    const index = match.index ?? 0
+    result += template.slice(lastIndex, index)
+    const name = match[1] ?? match[2] ?? match[3]
+    const value = /^\d+$/.test(name)
+      ? captures[Number(name) - 1]
+      : groups?.[name]
+    result += value ?? ''
+    lastIndex = index + match[0].length
+  }
+  return result + template.slice(lastIndex)
+}
+
 export function testRegex(pattern: string, replacement: string, sample: string) {
-  // The gateway substitutes ${1} and ${name}; browsers only understand $1 and
-  // $<name>, so translate before previewing to mirror the server result.
-  const browser = replacement.replace(/\$\{(\d+)\}/g, '$$$1').replace(/\$\{(\w+)\}/g, '$<$1>')
-  return sample.replace(new RegExp(pattern, 'g'), browser)
+  // The gateway substitutes ${1} and ${name}. Expand the original template
+  // in one pass so a trailing digit remains a literal after group 1.
+  return sample.replace(new RegExp(pattern, 'g'), (_match, ...args: unknown[]) => {
+    const tail = [...args]
+    const last = tail[tail.length - 1]
+    const groups = last && typeof last === 'object'
+      ? tail.pop() as Record<string, string | undefined>
+      : undefined
+    tail.pop() // input offset
+    tail.pop() // full input string
+    return expandReplacement(replacement, tail as Array<string | undefined>, groups)
+  })
 }
 
 // Parameter defaults are arbitrary JSON values edited as text. The draft keeps
