@@ -150,17 +150,7 @@ struct Installed {
 }
 
 async fn install(client: &reqwest::Client, base: &str, cookie: &str, bytes: Vec<u8>) -> Installed {
-    let part = reqwest::multipart::Part::bytes(bytes).file_name("plugin.zip");
-    let form = reqwest::multipart::Form::new().part("package", part);
-    let response = client
-        .post(format!("{base}/api/v1/plugins/install"))
-        .header("cookie", cookie)
-        .multipart(form)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let (status, body) = post_install(client, base, cookie, bytes).await;
     if status != reqwest::StatusCode::ACCEPTED {
         return Installed {
             status,
@@ -171,9 +161,30 @@ async fn install(client: &reqwest::Client, base: &str, cookie: &str, bytes: Vec<
     Installed { status, job }
 }
 
+/// Posts a package and answers with the install request's own status and
+/// body, without waiting for the job.
+async fn post_install(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    bytes: Vec<u8>,
+) -> (reqwest::StatusCode, Value) {
+    let part = reqwest::multipart::Part::bytes(bytes).file_name("plugin.zip");
+    let form = reqwest::multipart::Form::new().part("package", part);
+    let response = client
+        .post(format!("{base}/api/v1/plugins/install"))
+        .header("cookie", cookie)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
 /// Follows the install job the POST answered (`started`) through the job
-/// endpoint until it ends `done` or `failed`. The endpoint returns the
-/// newest job, which is this one for as long as the test installs in turn.
+/// endpoint of its plugin until it ends `done` or `failed`.
 async fn wait_for_install(
     client: &reqwest::Client,
     base: &str,
@@ -188,21 +199,34 @@ async fn wait_for_install(
             "the install job did not end: {job}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        job = client
-            .get(format!("{base}/api/v1/plugins/install"))
-            .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        job = install_job_of(client, base, cookie, started["plugin_id"].as_str().unwrap()).await;
         assert_eq!(
             job["started_at"], started["started_at"],
-            "the newest install job is not the one this install started: {job}"
+            "the plugin's newest install job is not the one this install started: {job}"
         );
     }
     job
+}
+
+/// The install job the gateway reports for a plugin (`null` when it has none
+/// in this process).
+async fn install_job_of(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+    plugin_id: &str,
+) -> Value {
+    client
+        .get(format!(
+            "{base}/api/v1/plugins/install?plugin_id={plugin_id}"
+        ))
+        .header("cookie", cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
 }
 
 /// Installs a package and waits until the job stored it.
@@ -320,6 +344,104 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     assert!(
         result.is_ok(),
         "valid module was lost during reload: {result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_install_per_plugin_runs_at_a_time_and_keeps_its_own_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("install-claimed.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let package = package_bytes(&manifest_json(), Some("ok"));
+
+    // Validation waits for the runtime's write lock, so the first job is
+    // still running when the second package of the same plugin arrives.
+    let runtime = state.plugins.write().await;
+    let (status, first) = post_install(&client, &base, &cookie, package.clone()).await;
+    assert_eq!(status, 202, "{first}");
+    assert_eq!(first["plugin_id"], "echo");
+
+    // A second package of the running plugin is refused, not queued: it
+    // would otherwise migrate and store against a record read before the
+    // first job's outcome.
+    let (status, refused) = post_install(&client, &base, &cookie, package).await;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(refused["error"]["code"], "plugin_install_busy", "{refused}");
+
+    // Another plugin installs meanwhile; the console of each follows its
+    // own plugin's job.
+    let mut other_manifest = manifest_json();
+    other_manifest["id"] = json!("echo-two");
+    other_manifest["name"] = json!("Echo Two");
+    let (status, other) = post_install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes(&other_manifest, Some("ok")),
+    )
+    .await;
+    assert_eq!(status, 202, "{other}");
+    assert_eq!(other["plugin_id"], "echo-two");
+    let latest: Value = client
+        .get(format!("{base}/api/v1/plugins/install"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(latest["started_at"], other["started_at"], "{latest}");
+    assert_eq!(latest["plugin_id"], "echo-two", "{latest}");
+    assert_eq!(
+        install_job_of(&client, &base, &cookie, "echo").await["started_at"],
+        first["started_at"]
+    );
+    assert_eq!(
+        install_job_of(&client, &base, &cookie, "missing").await,
+        Value::Null
+    );
+    drop(runtime);
+
+    let done = wait_for_install(&client, &base, &cookie, &first).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    let other_done = wait_for_install(&client, &base, &cookie, &other).await;
+    assert_eq!(other_done["phase"], "done", "{other_done}");
+
+    // The slot is free again: the next package of the plugin is checked
+    // against what the first job stored.
+    let installed = install(
+        &client,
+        &base,
+        &cookie,
+        package_bytes(&manifest_json(), Some("ok")),
+    )
+    .await;
+    assert_eq!(installed.status, 202, "{installed:?}");
+    assert_eq!(installed.job["from_version"], "1.0.0", "{installed:?}");
+    assert_eq!(installed.job["phase"], "done", "{installed:?}");
+    let listed: Value = client
+        .get(format!("{base}/api/v1/plugins"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|plugin| plugin["id"] == "echo")
+            .count(),
+        1
     );
 }
 

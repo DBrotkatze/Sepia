@@ -4174,24 +4174,47 @@ async fn install_plugin(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let existing = match state.store.plugin(&parsed.manifest.id).await {
-        Ok(existing) => existing,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
     // Compiling the module, a `plugin.migrate` hook and the runtime reload
     // take as long as the WASM does; they run as a job (no cancellation, see
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
-    let job = match crate::plugin_install::start_install(&state, parsed, existing) {
+    let job = match crate::plugin_install::start_install(&state, parsed).await {
         Ok(job) => job,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        Err(crate::plugin_install::InstallRefusal::Busy) => {
+            return coded_error(
+                StatusCode::CONFLICT,
+                "plugin_install_busy",
+                "an installation of this plugin is already running",
+            );
+        }
+        Err(crate::plugin_install::InstallRefusal::Rejected(message)) => {
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+        Err(crate::plugin_install::InstallRefusal::Unavailable(message)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
     };
     (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
 
+#[derive(Deserialize)]
+struct PluginInstallStatusQuery {
+    /// Follows the installation of this plugin alone, so a console keeps
+    /// track of its own install while another plugin installs.
+    plugin_id: Option<String>,
+}
+
 /// `GET /plugins/install` — the installation started last in this process
-/// (`null` before any), readable by every role like the plugin listing.
-async fn plugin_install_status(State(state): State<AppState>) -> Response {
-    Json(state.plugin_install_jobs.get().map(|job| job.snapshot())).into_response()
+/// (`null` before any), or the one of `?plugin_id=` when given; readable by
+/// every role like the plugin listing.
+async fn plugin_install_status(
+    State(state): State<AppState>,
+    Query(query): Query<PluginInstallStatusQuery>,
+) -> Response {
+    let job = match query.plugin_id.as_deref() {
+        Some(plugin_id) => state.plugin_install_jobs.get_for(plugin_id),
+        None => state.plugin_install_jobs.get(),
+    };
+    Json(job.map(|job| job.snapshot())).into_response()
 }
 
 async fn set_plugin_enabled(

@@ -9,11 +9,24 @@
 //! stores nothing — the record is inserted only after the migration
 //! succeeded, so the previously installed version stays active.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
 use crate::{plugin::Package, server::AppState, store::PluginRecord};
+
+/// Why a package was refused before its installation started.
+#[derive(Debug)]
+pub enum InstallRefusal {
+    /// Another installation of this plugin is running in this process; the
+    /// package is checked again once that one has stored its outcome.
+    Busy,
+    /// The package does not fit the plugin as installed (a downgrade).
+    Rejected(String),
+    /// The installed plugin could not be read.
+    Unavailable(String),
+}
 
 /// The plugin installation job as the console follows it.
 #[derive(Debug, Clone, Serialize)]
@@ -70,19 +83,42 @@ impl PluginInstallJob {
     }
 }
 
-/// The plugin installation started last in this process, running or
-/// finished. Progress lives here only — the stored record is the outcome.
+/// The plugin installations of this process: the one started last overall,
+/// the one started last per plugin, and the plugins with one running now.
+/// Progress lives here only — the stored record is the outcome.
 #[derive(Clone, Default)]
-pub struct PluginInstallJobs(Arc<Mutex<Option<Arc<PluginInstallJob>>>>);
+pub struct PluginInstallJobs {
+    latest: Arc<Mutex<Option<Arc<PluginInstallJob>>>>,
+    by_plugin: Arc<Mutex<HashMap<String, Arc<PluginInstallJob>>>>,
+    running: Arc<Mutex<HashSet<String>>>,
+}
 
 impl PluginInstallJobs {
     fn set(&self, job: Arc<PluginInstallJob>) {
-        *self.0.lock().unwrap() = Some(job);
+        *self.latest.lock().unwrap() = Some(job.clone());
+        self.by_plugin
+            .lock()
+            .unwrap()
+            .insert(job.plugin_id.clone(), job);
     }
 
     /// The installation started last in this process, if any.
     pub fn get(&self) -> Option<Arc<PluginInstallJob>> {
-        self.0.lock().unwrap().clone()
+        self.latest.lock().unwrap().clone()
+    }
+
+    /// The installation started last for this plugin in this process, if any.
+    pub fn get_for(&self, plugin_id: &str) -> Option<Arc<PluginInstallJob>> {
+        self.by_plugin.lock().unwrap().get(plugin_id).cloned()
+    }
+
+    /// Claims the plugin's installation slot; `false` when one is running.
+    fn claim(&self, plugin_id: &str) -> bool {
+        self.running.lock().unwrap().insert(plugin_id.to_owned())
+    }
+
+    fn release(&self, plugin_id: &str) {
+        self.running.lock().unwrap().remove(plugin_id);
     }
 }
 
@@ -148,15 +184,39 @@ fn install_record(
 /// job publishes `plugins` when it stored the plugin: the install request
 /// already answered `202` before anything existed, so this later publish is
 /// the one other consoles need.
-pub fn start_install(
+///
+/// One installation of a plugin runs at a time. The installed record is read
+/// once the slot is claimed, so the package is checked against what an
+/// installation that finished meanwhile stored, never against the version
+/// the uploading console had seen; a package offered while one runs is
+/// refused rather than queued behind it.
+pub async fn start_install(
     state: &AppState,
     parsed: Package,
-    existing: Option<PluginRecord>,
-) -> Result<Arc<PluginInstallJob>, String> {
-    let previous_version = existing.as_ref().map(|record| record.version.clone());
-    let (record, replace) = install_record(existing, &parsed)?;
+) -> Result<Arc<PluginInstallJob>, InstallRefusal> {
+    let plugin_id = parsed.manifest.id.clone();
+    if !state.plugin_install_jobs.claim(&plugin_id) {
+        return Err(InstallRefusal::Busy);
+    }
+    let prepared = match state.store.plugin(&plugin_id).await {
+        Ok(existing) => {
+            let previous_version = existing.as_ref().map(|record| record.version.clone());
+            match install_record(existing, &parsed) {
+                Ok((record, replace)) => Ok((record, replace, previous_version)),
+                Err(message) => Err(InstallRefusal::Rejected(message)),
+            }
+        }
+        Err(message) => Err(InstallRefusal::Unavailable(message)),
+    };
+    let (record, replace, previous_version) = match prepared {
+        Ok(prepared) => prepared,
+        Err(refusal) => {
+            state.plugin_install_jobs.release(&plugin_id);
+            return Err(refusal);
+        }
+    };
     let job = Arc::new(PluginInstallJob {
-        plugin_id: parsed.manifest.id.clone(),
+        plugin_id,
         version: parsed.manifest.version.clone(),
         from_version: previous_version.clone(),
         started_at: chrono::Utc::now().to_rfc3339(),
@@ -182,6 +242,7 @@ pub fn start_install(
         .await;
         let done = outcome.is_ok();
         task_job.end(if done { "done" } else { "failed" }, outcome);
+        task_state.plugin_install_jobs.release(&task_job.plugin_id);
         if done {
             // Plugins are mirrored to replicas: they learn of the newer
             // configuration here, since the install request's own bump

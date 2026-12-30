@@ -11,7 +11,7 @@ import {
 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
-import { api } from '../api'
+import { ApiError, api } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
 import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
@@ -38,6 +38,7 @@ function parseInstallJob(raw: unknown): InstallJob | null {
   const job = raw as Record<string, unknown>
   if (typeof job.phase !== 'string' || !job.phase) return null
   return {
+    pluginId: typeof job.plugin_id === 'string' ? job.plugin_id : '',
     startedAt: typeof job.started_at === 'string' ? job.started_at : '',
     phase: job.phase,
     error: typeof job.error === 'string' ? job.error : '',
@@ -260,7 +261,16 @@ export function PluginsView() {
         setInstallPhase(installPhaseKeys[job.phase] ?? 'installing')
         await new Promise((resume) => setTimeout(resume, INSTALL_POLL_MS))
         if (!alive.current) return
-        const next = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { cache: 'no-store' }))
+        // The gateway keeps a job per plugin, so another plugin installing
+        // meanwhile does not hide this one.
+        const next = parseInstallJob(
+          await api<unknown>(
+            job.pluginId
+              ? `/api/v1/plugins/install?plugin_id=${encodeURIComponent(job.pluginId)}`
+              : '/api/v1/plugins/install',
+            { cache: 'no-store' },
+          ),
+        )
         if (!alive.current) return
         const poll = nextInstallPoll(job, next, emptyPolls)
         if (!poll) {
@@ -281,7 +291,15 @@ export function PluginsView() {
       setInstallOpen(false)
       setPackageFile(null)
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      // The gateway installs one version of a plugin at a time and refuses
+      // a second package of it while the first is still running.
+      notify(
+        cause instanceof ApiError && cause.code === 'plugin_install_busy'
+          ? t('pluginInstallBusy')
+          : cause instanceof Error
+            ? cause.message
+            : String(cause),
+      )
     } finally {
       polling.current = false
       setInstalling(false)

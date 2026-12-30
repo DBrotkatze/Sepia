@@ -1,5 +1,7 @@
 /** The install job an accepted package starts (`POST /plugins/install` → `202`). */
 export type InstallJob = {
+  /** The plugin the job installs; the gateway reports a job per plugin. */
+  pluginId: string
   startedAt: string
   phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
   error: string
@@ -7,8 +9,9 @@ export type InstallJob = {
 
 const MAX_EMPTY_POLLS = 3
 
-// The gateway only remembers the latest install. A different job replaces
-// ours immediately, but a missing snapshot can be transient.
+// The gateway reports the job of the plugin being installed. A newer job of
+// the same plugin (ours ended between two polls and it was installed again)
+// is not ours to report; a missing snapshot can be transient.
 export function nextInstallPoll(job: InstallJob, next: InstallJob | null, emptyPolls: number) {
   if (next) return next.startedAt === job.startedAt ? { job: next, emptyPolls: 0 } : null
   if (emptyPolls + 1 >= MAX_EMPTY_POLLS) return null

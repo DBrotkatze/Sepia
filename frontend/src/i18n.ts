@@ -803,6 +803,7 @@ export const translations = {
   pluginInstallStatusUnknown: ['Could not confirm this installation. Check the plugin list.', '无法确认本次安装结果，请查看插件列表。', '今回のインストール結果を確認できません。プラグイン一覧をご確認ください。'],
   pluginInstallFailed: ['Plugin installation failed: {message}', '插件安装失败：{message}', 'プラグインのインストールに失敗しました：{message}'],
   pluginInstallPreviousKept: ['The installed version is unchanged.', '已安装的版本保持不变。', 'インストール済みのバージョンは変更されません。'],
+  pluginInstallBusy: ['An installation of this plugin is already running. Wait for it to finish and try again.', '该插件的安装正在进行中，请等待完成后再试。', 'このプラグインのインストールはすでに実行中です。完了後にもう一度お試しください。'],
   manifestDownloaded: ['Plugin manifest example downloaded', '插件清单示例已下载', 'プラグインマニフェスト例をダウンロードしました'],
   quickstartDownloaded: ['Quick start example downloaded', '快速开始示例已下载', 'クイックスタート例をダウンロードしました'],
   gatewayOpened: ['Gateway endpoint opened in a new tab', '已在新标签页打开网关地址', '新しいタブでエンドポイントを開きました'],
