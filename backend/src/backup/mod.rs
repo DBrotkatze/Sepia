@@ -865,7 +865,7 @@ fn encrypt_with_key(
         .and_then(|_| output.sync_all())
         .map_err(|_| "backup final write failed")?;
     drop(output);
-    let verify = staging.with_extension("verify");
+    let verify = staging.with_extension("verify.db");
     let metadata = decrypt_inner(&staging, &verify, wrap_key, None)?;
     let _ = fs::remove_file(verify);
     if metadata.bytes != size
@@ -1218,11 +1218,24 @@ pub fn remove_interrupted_work(directory: &Path) {
                 ]
                 .iter()
                 .any(|suffix| name.ends_with(suffix))
+                || is_legacy_verification_copy(name)
         });
         if temporary {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+// Older archive creation used the staging name with .tmp replaced by .verify.
+fn is_legacy_verification_copy(name: &str) -> bool {
+    let Some((id, random)) = name
+        .strip_prefix('.')
+        .and_then(|name| name.strip_suffix(".verify"))
+        .and_then(|name| name.split_once(".sepia."))
+    else {
+        return false;
+    };
+    validate_id(id).is_ok() && random.len() == 32 && random.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Registers an archive uploaded from another gateway as a local backup.
@@ -2363,39 +2376,44 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let backups = directory.path().join("backups");
         fs::create_dir_all(&backups).unwrap();
+        let id = "20260101T000000Z-0123456789ab";
+        let (staging, _cleanup) = staging_path(&backups.join(format!("{id}.sepia"))).unwrap();
+        for path in [
+            staging.with_extension("verify"),
+            staging.with_extension("verify.db"),
+            staging,
+        ] {
+            fs::write(path, b"work").unwrap();
+        }
         for name in [
             ".20260101T000000Z-0123456789ab.restore.db",
             ".20260101T000000Z-0123456789ab.restore-check.db",
             ".20260101T000000Z-0123456789ab.verify.db",
             ".20260101T000000Z-0123456789ab.import-check.db",
             ".20260101T000000Z-0123456789ab.snapshot.tmp",
-            ".20260101T000000Z-0123456789ab.sepia.0123456789abcdef.tmp",
             ".upload-0123456789abcdef0123456789abcdef.part",
         ] {
             fs::write(backups.join(name), b"work").unwrap();
         }
-        for name in [
-            "20260101T000000Z-0123456789ab.json",
-            "20260101T000000Z-0123456789ab.sepia",
-        ] {
+        let kept = [
+            format!("{id}.json"),
+            format!("{id}.sepia"),
+            ".notes.verify".to_string(),
+            ".invalid.sepia.0123456789abcdef0123456789abcdef.verify".to_string(),
+            format!(".{id}.sepia.0123456789abcdef.verify"),
+            format!(".{id}.sepia.0123456789abcdef0123456789abcdeg.verify"),
+        ];
+        for name in &kept {
             fs::write(backups.join(name), b"kept").unwrap();
         }
 
-        remove_interrupted_work(directory.path());
-
-        let mut left: Vec<String> = fs::read_dir(&backups)
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            [
-                "20260101T000000Z-0123456789ab.json",
-                "20260101T000000Z-0123456789ab.sepia"
-            ]
-        );
+        for _ in 0..2 {
+            remove_interrupted_work(directory.path());
+            assert_eq!(fs::read_dir(&backups).unwrap().count(), kept.len());
+            for name in &kept {
+                assert_eq!(fs::read(backups.join(name)).unwrap(), b"kept");
+            }
+        }
         fs::remove_dir_all(directory.path()).unwrap();
         remove_interrupted_work(directory.path());
     }
