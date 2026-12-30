@@ -1302,18 +1302,21 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
     for message in &mut request.messages {
         let mut changed = false;
         for block in &mut message.content {
-            let text: Option<&mut String> = match block {
-                ContentBlock::Text(text) => Some(text),
-                // Arguments are JSON source; a placeholder is JSON-safe, so
-                // replacing the matched span keeps the document well-formed.
-                ContentBlock::ToolCall { arguments, .. } => Some(arguments),
-                ContentBlock::ToolResult { content, .. } => Some(content),
-                _ => None,
-            };
-            let Some(text) = text else {
-                continue;
-            };
-            changed |= inspection.text(text);
+            match block {
+                ContentBlock::Text(text) => changed |= inspection.text(text),
+                ContentBlock::ToolResult { content, .. } => changed |= inspection.text(content),
+                // Arguments are a JSON document that the protocol encoders
+                // parse again. A placeholder spliced into a key, a number or
+                // between two tokens leaves it unparsable, and the encoder
+                // hands the model a single opaque value instead of the call.
+                // They are inspected like a native function call's: string
+                // values are rewritten in place, a match anywhere else fails
+                // closed. Nothing is looked for in an empty document.
+                ContentBlock::ToolCall { arguments, .. } if !arguments.trim().is_empty() => {
+                    inspection.arguments(arguments)
+                }
+                _ => {}
+            }
         }
         if changed {
             message.text = message
@@ -2421,6 +2424,141 @@ mod tests {
             assert_eq!(outcome.decision, Decision::Block);
             assert_eq!(body["arguments"], raw);
             assert!(outcome.redactions.is_empty());
+        }
+    }
+
+    #[test]
+    fn decoded_tool_arguments_stay_a_json_document() {
+        use serde_json::json;
+        let call = |arguments: &str| {
+            crate::protocol::Message::with_content(
+                Role::Assistant,
+                vec![ContentBlock::ToolCall {
+                    id: "c".into(),
+                    name: "send".into(),
+                    arguments: arguments.into(),
+                }],
+            )
+        };
+        let policy = policy_with(Action::Redact);
+        let key = placeholder_key(&[7; 32]);
+
+        // A match in a string value is rewritten in place; every other
+        // field, its spelling included, survives for the protocol encoder.
+        let original = json!({"to":"a@b.com","mobile":"13800138000","retry":true,"n":1.2300});
+        let mut request = ChatRequest {
+            messages: vec![call(
+                r#"{"to":"a@b.com","mobile":"13800138000","retry":true,"n":1.2300}"#,
+            )],
+            ..ChatRequest::default()
+        };
+        let outcome = apply(&policy, &key, &mut request);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(
+            outcome.counts,
+            BTreeMap::from([(Kind::Email, 1), (Kind::CnMobile, 1)])
+        );
+        let ContentBlock::ToolCall { arguments, .. } = &request.messages[0].content[0] else {
+            panic!("missing tool call");
+        };
+        let sent: Value = serde_json::from_str(arguments).unwrap();
+        assert!(sent["to"].as_str().unwrap().starts_with("<email_"));
+        assert!(sent["mobile"].as_str().unwrap().starts_with("<cn_mobile_"));
+        assert_eq!(sent["retry"], true);
+        assert!(arguments.contains("\"n\":1.2300"), "{arguments}");
+        // The reply's call carries the placeholders back inside its string
+        // values; restoring them rebuilds the original document.
+        let mut response = ChatResponse::from_content(
+            "r".into(),
+            "m".into(),
+            vec![ContentBlock::ToolCall {
+                id: "c".into(),
+                name: "send".into(),
+                arguments: arguments.clone(),
+            }],
+            crate::protocol::FinishReason::ToolUse,
+            1,
+            1,
+        );
+        restore_response(&mut response, &outcome.redactions);
+        let ContentBlock::ToolCall { arguments, .. } = &response.content[0] else {
+            panic!("missing tool call");
+        };
+        assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), original);
+
+        // A value that needs JSON escaping round-trips as the same string.
+        let rules = json!([{"kind":"account", "pattern":regex::escape("lab\\tester")}]);
+        validate_setting("privacy_custom_rules", &rules).unwrap();
+        let custom = super::policy(&HashMap::from([
+            ("privacy_enabled".into(), json!(true)),
+            ("privacy_custom_rules".into(), rules),
+        ]))
+        .unwrap();
+        let original = json!({"path":"lab\\tester"});
+        let mut request = ChatRequest {
+            messages: vec![call(&original.to_string())],
+            ..ChatRequest::default()
+        };
+        let outcome = apply(&custom, &key, &mut request);
+        assert_eq!(outcome.decision, Decision::Redact);
+        let ContentBlock::ToolCall { arguments, .. } = &request.messages[0].content[0] else {
+            panic!("missing tool call");
+        };
+        let sent = arguments.clone();
+        assert!(sent.contains(r#""path":"<account_"#), "{sent}");
+        let mut response = ChatResponse::from_content(
+            "r".into(),
+            "m".into(),
+            vec![ContentBlock::ToolCall {
+                id: "c".into(),
+                name: "send".into(),
+                arguments: sent,
+            }],
+            crate::protocol::FinishReason::ToolUse,
+            1,
+            1,
+        );
+        restore_response(&mut response, &outcome.redactions);
+        let ContentBlock::ToolCall { arguments, .. } = &response.content[0] else {
+            panic!("missing tool call");
+        };
+        assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), original);
+
+        // A number, a key or a broken document cannot take a placeholder:
+        // the request fails closed instead of reaching the model as one
+        // opaque value with its fields gone.
+        for raw in [
+            r#"{"mobile":13800138000,"retry":true}"#,
+            r#"{"13800138000":1}"#,
+            r#"{"to":"a@b.com""#,
+        ] {
+            let mut request = ChatRequest {
+                messages: vec![call(raw)],
+                ..ChatRequest::default()
+            };
+            let outcome = apply(&policy_with(Action::Redact), &key, &mut request);
+            assert_eq!(outcome.decision, Decision::Block, "{raw}");
+            assert!(outcome.redactions.is_empty(), "{raw}");
+            let ContentBlock::ToolCall { arguments, .. } = &request.messages[0].content[0] else {
+                panic!("missing tool call");
+            };
+            assert_eq!(arguments, raw);
+        }
+
+        // An empty document carries nothing to look at.
+        for raw in ["", "  "] {
+            let mut request = ChatRequest {
+                messages: vec![call(raw)],
+                ..ChatRequest::default()
+            };
+            assert_eq!(
+                apply(&policy_with(Action::Redact), &key, &mut request).decision,
+                Decision::Allow
+            );
+            let ContentBlock::ToolCall { arguments, .. } = &request.messages[0].content[0] else {
+                panic!("missing tool call");
+            };
+            assert_eq!(arguments, raw);
         }
     }
 
