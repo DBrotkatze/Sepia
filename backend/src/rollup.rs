@@ -97,13 +97,12 @@ const ATTEMPT_COLUMNS: [&str; 5] = [
 const ROLLED_THROUGH: &str = "rolled_through";
 const HISTORY_THROUGH: &str = "history_through";
 
-/// Pause between two one-hour background writes, long enough for inference
-/// and management writes to take the database's write lock in between.
+/// Pause between background steps to let inference and management writes
+/// take the database's write lock.
 const ROLLUP_STEP_PAUSE: std::time::Duration = std::time::Duration::from_millis(300);
-/// How far one background step walks: each hour inside it is still written
-/// in its own transaction (`rollup_hours`), and the step ends with
-/// `ROLLUP_STEP_PAUSE` before the next piece starts.
-const BACKFILL_PIECE: Duration = Duration::hours(6);
+/// One forward catch-up step can cover several hours because `rollup_hours`
+/// commits each hour separately.
+const FORWARD_STEP_HOURS: Duration = Duration::hours(6);
 /// Grace before the background task writes anything: first-run setup,
 /// logins and the console's first reads must not race it. A deferred
 /// transaction that read before another writer committed is failed by
@@ -1106,7 +1105,7 @@ impl Store {
         // Closed hours the reads did not maintain themselves: one piece of
         // short per-hour writes.
         if rolled_at < current {
-            let to = (rolled_at + BACKFILL_PIECE).min(current);
+            let to = (rolled_at + FORWARD_STEP_HOURS).min(current);
             self.rollup_hours(kind, rolled_at, to).await?;
             self.set_meta(ROLLED_THROUGH, &hour_key(to)).await?;
             return Ok(true);
@@ -1128,8 +1127,10 @@ impl Store {
         if history_at <= first {
             return Ok(false);
         }
+        // Commit one hour with its new lower bound before pausing. Both
+        // the history watermark and the first request are floored to hours.
         let to = history_at;
-        let from = (history_at - BACKFILL_PIECE).max(first);
+        let from = to - Duration::hours(1);
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -1207,7 +1208,7 @@ impl Store {
         loop {
             match self.maintain_usage_rollup_step().await {
                 Ok(true) => {
-                    // One short write per step, then let inference writes through.
+                    // Let inference writes through before the next step.
                     tokio::time::sleep(ROLLUP_STEP_PAUSE).await;
                 }
                 Ok(false) => tokio::time::sleep(MAINTAIN_PAUSE).await,

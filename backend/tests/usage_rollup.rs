@@ -720,6 +720,106 @@ async fn retention_and_a_cleared_history_reach_the_rollup() {
     assert_eq!(meta, 0);
 }
 
+#[tokio::test]
+async fn backfill_commits_one_hour_and_its_watermark_per_step() {
+    use chrono::{DateTime, Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("backfill.db");
+    let mut store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store
+        .create_client_key(key_input("backfill"))
+        .await
+        .unwrap();
+    let end = Utc::now().duration_trunc(Duration::hours(1)).unwrap();
+    let first = end - Duration::hours(4);
+    let mut expected_hours = Vec::new();
+    for i in 0..4 {
+        let hour = first + Duration::hours(i);
+        expected_hours.push(hour.format("%Y-%m-%dT%H:00:00Z").to_string());
+        backdated(
+            &pool,
+            &i.to_string(),
+            key.id,
+            "success",
+            hour + Duration::minutes(5),
+        )
+        .await;
+    }
+    let from = first.to_rfc3339();
+    let to = end.to_rfc3339();
+    let raw = store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(raw["totals"]["requests"], 4);
+    assert_eq!(raw["totals"]["cost_micros"], 28);
+
+    // Fail the last write of the first step. Both watermarks and all the
+    // dimensions must roll back together before the next attempt.
+    sqlx::query(
+        "CREATE TRIGGER interrupt_walk BEFORE INSERT ON usage_rollup_meta
+                 WHEN NEW.key = 'rolled_through' BEGIN SELECT RAISE(ABORT, 'interrupt walk'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = store.maintain_usage_rollup_step().await.unwrap_err();
+    assert!(error.contains("interrupt walk"));
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM usage_rollup_meta), (SELECT COUNT(*) FROM usage_hourly)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0));
+    sqlx::query("DROP TRIGGER interrupt_walk")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut previous = None;
+    while store.maintain_usage_rollup_step().await.unwrap() {
+        let (history, rolled): (String, String) = sqlx::query_as(
+            "SELECT (SELECT value FROM usage_rollup_meta WHERE key = 'history_through'),
+                    (SELECT value FROM usage_rollup_meta WHERE key = 'rolled_through')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let history = history.parse::<DateTime<Utc>>().unwrap();
+        let rolled = rolled.parse::<DateTime<Utc>>().unwrap();
+        let (last_history, last_rolled) = previous.unwrap_or((rolled, rolled));
+        if rolled > last_rolled {
+            // A clock-hour boundary during the test triggers a forward step.
+            assert_eq!(history, last_history);
+        } else {
+            assert_eq!(rolled, last_rolled);
+            assert_eq!((last_history - history).num_seconds(), 3600);
+        }
+        assert!(history >= first);
+        if previous.is_none() {
+            assert!(rolled >= end);
+            drop(store);
+            store = Store::connect(&path).await.unwrap();
+        }
+        previous = Some((history, rolled));
+    }
+    assert_eq!(previous.unwrap().0, first);
+    let hours: Vec<String> =
+        sqlx::query_scalar("SELECT hour FROM usage_hourly WHERE dimension = 'total' ORDER BY hour")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(hours, expected_hours);
+    let rolled = store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(rolled, raw);
+}
+
 /// Hours that closed after the history walk's watermark are rolled forward
 /// by the background pass and by reads, and a read never takes an hour it
 /// has not rolled for rolled. The forward watermark used to stay unwritten,
