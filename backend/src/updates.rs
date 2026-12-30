@@ -67,7 +67,67 @@ pub struct ProviderPatch<'a> {
     /// that must exist.
     pub proxy_pool_id: Option<Option<i64>>,
     /// Built-in outbound request rewriting; `None` keeps the stored rules.
-    pub rewrite: Option<&'a crate::rewrite::RewriteConfig>,
+    pub rewrite: Option<RewritePatch>,
+    pub monitor: Option<ProviderMonitorPatch>,
+    pub auto_sync_models: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ProviderMonitorPatch {
+    pub enabled: bool,
+    pub interval_seconds: Option<i64>,
+    pub timeout_seconds: Option<i64>,
+    pub failure_threshold: Option<i64>,
+    pub recovery_threshold: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct RoutePatch<'a> {
+    pub slug: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub patterns: Option<&'a [String]>,
+    pub is_default: Option<bool>,
+    pub list_members: Option<bool>,
+    pub candidates: Option<&'a [(i64, String)]>,
+    pub strategy: Option<&'a str>,
+    pub weights: Option<&'a [i64]>,
+    pub max_attempts: Option<Option<i64>>,
+    pub rewrite: Option<RewritePatch>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RewritePatch {
+    #[serde(default)]
+    pub headers: Option<Vec<crate::rewrite::HeaderRule>>,
+    #[serde(default)]
+    pub param_replace: Option<Vec<crate::rewrite::ParamReplaceRule>>,
+    #[serde(default)]
+    pub prompt_replace: Option<Vec<crate::rewrite::PromptReplaceRule>>,
+    #[serde(default)]
+    pub param_defaults: Option<Vec<crate::rewrite::ParamDefaultRule>>,
+}
+
+fn apply_rewrite_patch(
+    mut stored: crate::rewrite::RewriteConfig,
+    patch: RewritePatch,
+) -> Result<crate::rewrite::RewriteConfig, String> {
+    if let Some(headers) = patch.headers {
+        let previous = stored.headers.clone();
+        stored.headers = headers;
+        crate::rewrite::restore_redacted_headers(&mut stored.headers, &previous);
+    }
+    if let Some(values) = patch.param_replace {
+        stored.param_replace = values;
+    }
+    if let Some(values) = patch.prompt_replace {
+        stored.prompt_replace = values;
+    }
+    if let Some(values) = patch.param_defaults {
+        stored.param_defaults = values;
+    }
+    crate::rewrite::validate(&stored)?;
+    Ok(stored)
 }
 
 pub(crate) fn validate_provider_fields(
@@ -289,8 +349,47 @@ impl Store {
         id: i64,
         patch: ProviderPatch<'_>,
     ) -> Result<crate::Provider, String> {
-        let existing = self.provider(id).await?;
-        let mode = self.provider_mode(id).await?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT name, protocol, endpoint, group_id, enabled, plugin_id, mode, proxy_pool_id, headers, param_replace, prompt_replace, param_defaults FROM providers WHERE id = ? AND deleting_at IS NULL")
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("provider not found")?;
+        let existing_models: Vec<String> = sqlx::query_scalar(
+            "SELECT model FROM provider_models WHERE provider_id = ? ORDER BY model",
+        )
+        .bind(id)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let existing = crate::Provider {
+            id,
+            name: row.get("name"),
+            protocol: ProviderProtocol::parse(row.get("protocol"))?,
+            endpoint: row.get("endpoint"),
+            models: existing_models,
+            key_count: 0,
+            group_id: row.get("group_id"),
+            enabled: row.get("enabled"),
+            plugin_id: row.get("plugin_id"),
+            proxy_pool_id: row.get("proxy_pool_id"),
+            rewrite: crate::rewrite::RewriteConfig {
+                headers: crate::rewrite::parse_column(row.get::<String, _>("headers"))?,
+                param_replace: crate::rewrite::parse_column(row.get::<String, _>("param_replace"))?,
+                prompt_replace: crate::rewrite::parse_column(
+                    row.get::<String, _>("prompt_replace"),
+                )?,
+                param_defaults: crate::rewrite::parse_column(
+                    row.get::<String, _>("param_defaults"),
+                )?,
+            },
+        };
+        let mode: String = row.get("mode");
         if let Some(models) = patch.models
             && models.is_empty()
         {
@@ -305,11 +404,19 @@ impl Store {
         let protocol = patch.protocol.unwrap_or(existing.protocol);
         let proxy_pool_id = patch.proxy_pool_id.unwrap_or(existing.proxy_pool_id);
         if let Some(pool_id) = proxy_pool_id
-            && self.proxy_pool(pool_id).await?.is_none()
+            && sqlx::query("SELECT id FROM proxy_pools WHERE id = ?")
+                .bind(pool_id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
         {
             return Err("proxy pool not found".into());
         }
-        let rewrite = patch.rewrite.unwrap_or(&existing.rewrite);
+        let rewrite = match patch.rewrite {
+            Some(rewrite) => apply_rewrite_patch(existing.rewrite.clone(), rewrite)?,
+            None => existing.rewrite.clone(),
+        };
         validate_provider_fields(
             name,
             endpoint_value,
@@ -326,9 +433,19 @@ impl Store {
                 return Err("provider endpoint must be HTTP(S)".into());
             }
         }
-        self.check_provider_group(id, patch.group.unwrap_or(&existing.group_id))
-            .await?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let group = patch.group.unwrap_or(&existing.group_id);
+        if group != existing.group_id {
+            let group_exists = crate::policy::is_builtin_channel_group(group)
+                || sqlx::query("SELECT id FROM channel_groups WHERE id = ?")
+                    .bind(group)
+                    .fetch_optional(&mut tx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some();
+            if !group_exists {
+                return Err("channel group not found".into());
+            }
+        }
         Self::update_provider_tx(
             &mut tx,
             ProviderUpdate {
@@ -337,17 +454,64 @@ impl Store {
                 protocol,
                 endpoint: endpoint.as_deref().unwrap_or(&existing.endpoint),
                 models,
-                group: patch.group.unwrap_or(&existing.group_id),
+                group,
                 enabled: existing.enabled,
                 plugin_id: existing.plugin_id.as_deref(),
                 mode: &mode,
                 proxy_pool_id,
-                rewrite,
+                rewrite: &rewrite,
             },
         )
         .await?;
         if let Some(endpoint) = endpoint.as_deref() {
             Self::sync_provider_endpoints_tx(&mut tx, id, &[(None, endpoint)]).await?;
+        }
+        if let Some(monitor) = patch.monitor {
+            let current = sqlx::query("SELECT interval_seconds, timeout_seconds, failure_threshold, recovery_threshold FROM provider_monitor WHERE provider_id = ?")
+                .bind(id)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            let defaults = Store::default_provider_monitor(id);
+            let interval = monitor.interval_seconds.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|row| row.get("interval_seconds"))
+                    .unwrap_or(defaults.interval_seconds)
+            });
+            let timeout = monitor.timeout_seconds.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|row| row.get("timeout_seconds"))
+                    .unwrap_or(defaults.timeout_seconds)
+            });
+            let failure = monitor.failure_threshold.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|row| row.get("failure_threshold"))
+                    .unwrap_or(defaults.failure_threshold)
+            });
+            let recovery = monitor.recovery_threshold.unwrap_or_else(|| {
+                current
+                    .as_ref()
+                    .map(|row| row.get("recovery_threshold"))
+                    .unwrap_or(defaults.recovery_threshold)
+            });
+            Store::validate_provider_monitor_policy(interval, timeout, failure, recovery)?;
+            Store::upsert_provider_monitor_tx(
+                &mut tx,
+                id,
+                monitor.enabled,
+                interval,
+                timeout,
+                failure,
+                recovery,
+            )
+            .await?;
+        }
+        if let Some(enabled) = patch.auto_sync_models {
+            sqlx::query("INSERT INTO provider_model_sync (provider_id, enabled) VALUES (?, ?) ON CONFLICT(provider_id) DO UPDATE SET enabled = excluded.enabled")
+                .bind(id).bind(enabled).execute(&mut tx).await.map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         self.provider(id).await
@@ -435,6 +599,121 @@ impl Store {
             }
             .clamp(1, 100);
             sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)").bind(id).bind(provider).bind(model).bind(position as i64).bind(weight).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn patch_route(&self, id: i64, patch: RoutePatch<'_>) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let row = sqlx::query("SELECT slug, name, description, patterns, is_default, list_members, enabled, strategy, max_attempts, headers, param_replace, prompt_replace, param_defaults FROM routes WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("route not found")?;
+        let stored_candidates: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ? ORDER BY position",
+        )
+        .bind(id)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let stored_pairs: Vec<(i64, String)> = stored_candidates
+            .iter()
+            .map(|(provider, model, _)| (*provider, model.clone()))
+            .collect();
+        let patterns: Vec<String> =
+            serde_json::from_str(&row.get::<String, _>("patterns")).map_err(|e| e.to_string())?;
+        let stored_rewrite = crate::rewrite::RewriteConfig {
+            headers: crate::rewrite::parse_column(row.get::<String, _>("headers"))?,
+            param_replace: crate::rewrite::parse_column(row.get::<String, _>("param_replace"))?,
+            prompt_replace: crate::rewrite::parse_column(row.get::<String, _>("prompt_replace"))?,
+            param_defaults: crate::rewrite::parse_column(row.get::<String, _>("param_defaults"))?,
+        };
+        let rewrite = match patch.rewrite {
+            Some(rewrite) => apply_rewrite_patch(stored_rewrite, rewrite)?,
+            None => stored_rewrite,
+        };
+        let candidates = patch.candidates.unwrap_or(&stored_pairs);
+        let effective_weights: Vec<i64> =
+            if let Some(weights) = patch.weights.filter(|v| !v.is_empty()) {
+                weights.to_vec()
+            } else {
+                candidates
+                    .iter()
+                    .map(|(provider, model)| {
+                        stored_candidates
+                            .iter()
+                            .find(|(saved_provider, saved_model, _)| {
+                                saved_provider == provider && saved_model == model
+                            })
+                            .map(|(_, _, weight)| *weight)
+                            .unwrap_or(1)
+                    })
+                    .collect()
+            };
+        let weights = (!effective_weights.is_empty()).then_some(effective_weights.as_slice());
+        let patterns = patch.patterns.unwrap_or(&patterns);
+        let strategy = patch.strategy.unwrap_or(row.get("strategy"));
+        if crate::strategy::Strategy::parse(strategy).is_none() {
+            return Err(format!("unknown route strategy: {strategy}"));
+        }
+        let max_attempts = patch.max_attempts.unwrap_or(row.get("max_attempts"));
+        if max_attempts.is_some_and(|attempts| !(0..=64).contains(&attempts)) {
+            return Err("route max_attempts must be between 0 and 64".into());
+        }
+        validate_route_weights(candidates.len(), weights)?;
+        if patch.candidates.is_some() {
+            for (provider_id, model) in candidates {
+                let available: Option<i64> = sqlx::query_scalar(
+                    "SELECT p.id FROM providers p JOIN provider_models pm ON pm.provider_id = p.id WHERE p.id = ? AND p.deleting_at IS NULL AND pm.model = ?",
+                )
+                .bind(provider_id)
+                .bind(model)
+                .fetch_optional(&mut tx)
+                .await
+                .map_err(|e| e.to_string())?;
+                if available.is_none() {
+                    return Err("route candidate provider/model is no longer available".into());
+                }
+            }
+        }
+        sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, strategy = ?, max_attempts = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?")
+            .bind(patch.slug.unwrap_or(row.get("slug")))
+            .bind(patch.name.unwrap_or(row.get("name")))
+            .bind(patch.description.unwrap_or(row.get("description")))
+            .bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?)
+            .bind(patch.is_default.unwrap_or(row.get("is_default")))
+            .bind(patch.list_members.unwrap_or(row.get("list_members")))
+            .bind(strategy)
+            .bind(max_attempts)
+            .bind(serde_json::to_string(&rewrite.headers).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&rewrite.param_replace).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&rewrite.prompt_replace).map_err(|e| e.to_string())?)
+            .bind(serde_json::to_string(&rewrite.param_defaults).map_err(|e| e.to_string())?)
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM route_candidates WHERE route_id = ?")
+            .bind(id)
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        for (position, (provider, model)) in candidates.iter().enumerate() {
+            let weight = weights
+                .and_then(|values| values.get(position))
+                .copied()
+                .unwrap_or(1)
+                .clamp(1, 100);
+            sqlx::query("INSERT INTO route_candidates (route_id, provider_id, model, position, weight) VALUES (?, ?, ?, ?, ?)")
+                .bind(id).bind(provider).bind(model).bind(position as i64).bind(weight)
+                .execute(&mut tx).await.map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
