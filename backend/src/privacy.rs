@@ -289,7 +289,8 @@ enum Validator {
 }
 
 enum Boundary {
-    PaymentCard,
+    Number,
+    DottedNumber,
     Email,
     Ipv6,
     GenericSecret,
@@ -377,7 +378,8 @@ impl Spec {
                 continue;
             };
             let boundary_ok = match self.boundary {
-                Some(Boundary::PaymentCard) => payment_card_boundary(text, start, end),
+                Some(Boundary::Number) => number_boundary(text, start, end),
+                Some(Boundary::DottedNumber) => dotted_number_boundary(text, start, end),
                 Some(Boundary::Email) => email_boundary(text, end),
                 Some(Boundary::Ipv6) => ipv6_boundary(text, start, end),
                 Some(Boundary::GenericSecret) => generic_secret_boundary(text, end),
@@ -403,11 +405,14 @@ impl Spec {
 }
 
 fn builtin_specs() -> Vec<Spec> {
+    // These formats use ASCII word characters. Unicode \b treats adjacent
+    // CJK text as part of the same word. Scope ASCII mode to the boundaries
+    // so whitespace, punctuation and custom patterns keep their semantics.
     [
         // Known credential formats.
         Spec::new(
             Kind::CommonSecret,
-            r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+            r"(?-u:\b)(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)",
             None,
             None,
         ),
@@ -415,7 +420,7 @@ fn builtin_specs() -> Vec<Spec> {
         // Only the token is replaced; "Bearer" stays.
         Spec::new(
             Kind::CommonSecret,
-            r"(?i)\bbearer[ \t]+(?P<value>[A-Za-z0-9._~+/-]{16,}=*)",
+            r"(?i)(?-u:\b)bearer[ \t]+(?P<value>[A-Za-z0-9._~+/-]{16,}=*)",
             Some(Validator::GenericSecret),
             Some(Boundary::GenericSecret),
         ),
@@ -450,51 +455,51 @@ fn builtin_specs() -> Vec<Spec> {
         ),
         Spec::new(
             Kind::PaymentCard,
-            r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
+            r"(?-u:\b)[0-9](?:[ -]?[0-9]){12,18}(?-u:\b)",
             Some(Validator::PaymentCard),
-            Some(Boundary::PaymentCard),
+            Some(Boundary::DottedNumber),
         ),
         // A numeric final domain label is typically a package version
         // (package@1.2.3), so the suffix must be alphabetic or punycode.
         Spec::new(
             Kind::Email,
-            r"(?i)\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:XN--[A-Z0-9](?:[A-Z0-9-]{0,57}[A-Z0-9])?|[A-Z]{2,63})\b",
+            r"(?i)(?-u:\b)[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:XN--[A-Z0-9](?:[A-Z0-9-]{0,57}[A-Z0-9])?|[A-Z]{2,63})(?-u:\b)",
             None,
             Some(Boundary::Email),
         ),
         Spec::new(
             Kind::Account,
-            r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b",
+            r"(?-u:\b)[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}(?-u:\b)",
             Some(Validator::Iban),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Account,
-            r"(?i)\b(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9]\b",
+            r"(?i)(?-u:\b)(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9](?-u:\b)",
             Some(Validator::Account),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
-            r"\+[1-9][0-9 ()-]{8,20}[0-9]",
+            r"\+[1-9][0-9 ()-]{8,20}[0-9](?:[xX][0-9]+)?(?-u:\b)",
             Some(Validator::Phone),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
-            r"(?:\([0-9]{2,4}\)[- .]?|\b[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}\b",
+            r"(?:\([0-9]{2,4}\)[- .]?|(?-u:\b)[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}(?-u:\b)",
             Some(Validator::Phone),
-            None,
+            Some(Boundary::Number),
         ),
         // Mainland China mobile numbers.
-        Spec::new(Kind::CnMobile, r"\b1[3-9][0-9]{9}\b", None, None),
+        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::Number)),
         // Mainland China resident identity number (18 characters, GB 11643
         // checksum); the final character may be X.
         Spec::new(
             Kind::IdCard,
-            r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b",
+            r"(?-u:\b)[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?-u:\b)",
             Some(Validator::IdCard),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(Kind::Url, r#"https?://[^\s<>"'\p{Han}]+"#, None, None).map(|mut spec| {
             spec.adjust = Some(Adjust::UrlPunctuation);
@@ -502,9 +507,9 @@ fn builtin_specs() -> Vec<Spec> {
         }),
         Spec::new(
             Kind::IpAddress,
-            r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+            r"(?-u:\b)(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?-u:\b)",
             None,
-            None,
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(
             Kind::IpAddress,
@@ -572,8 +577,20 @@ fn valid_payment_card(value: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn payment_card_boundary(text: &str, start: usize, end: usize) -> bool {
-    // Neither half of a decimal number is a card.
+// ASCII word boundaries allow CJK prose, but a fullwidth digit next to
+// an ASCII digit still extends the same number. A leading '+' separates it.
+fn number_boundary(text: &str, start: usize, end: usize) -> bool {
+    let fullwidth_digit = |ch: char| matches!(ch, '０'..='９');
+    let bytes = text.as_bytes();
+    !(bytes[start].is_ascii_digit() && text[..start].ends_with(fullwidth_digit)
+        || bytes[end - 1].is_ascii_digit() && text[end..].starts_with(fullwidth_digit))
+}
+
+fn dotted_number_boundary(text: &str, start: usize, end: usize) -> bool {
+    if !number_boundary(text, start, end) {
+        return false;
+    }
+    // Reject fragments of decimal numbers and longer dotted sequences.
     let bytes = text.as_bytes();
     if start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit() {
         return false;
@@ -602,7 +619,10 @@ fn ipv6_boundary(text: &str, start: usize, end: usize) -> bool {
 }
 
 fn valid_phone(value: &str) -> bool {
-    let digits = decimal_digits(value);
+    // The extension is private too, but only the main number counts
+    // towards the international length limit.
+    let main = value.split_once(['x', 'X']).map_or(value, |(main, _)| main);
+    let digits = decimal_digits(main);
     (10..=15).contains(&digits.len()) && !all_same(&digits)
 }
 
@@ -1861,6 +1881,122 @@ mod tests {
         let outcome = apply(&policy, &placeholder_key(&[7; 32]), &mut request);
         assert_eq!(outcome.decision, Decision::Redact);
         assert!(outcome.redactions.is_empty());
+    }
+
+    #[test]
+    fn builtin_spans_are_exact_next_to_cjk_and_punctuation() {
+        let policy = policy_with(Action::Redact);
+        let known = format!("AKIA{}", "A".repeat(16));
+        let bearer = format!("Bearer {}", "0123456789abcdef".repeat(2));
+        for (kind, sample, offset) in [
+            (Kind::Email, "alice@example.com", 0),
+            (Kind::CnMobile, "13800138000", 0),
+            (Kind::IdCard, "11010519491231002X", 0),
+            (Kind::Phone, "415-555-2671", 0),
+            (Kind::Phone, "(415) 555-2671", 0),
+            (Kind::Phone, "+1 (415) 555-2671", 0),
+            (Kind::Phone, "+442079460018x123", 0),
+            (Kind::Phone, "+14155552671x123", 0),
+            (Kind::Phone, "+442079460018X12345", 0),
+            (Kind::IpAddress, "10.0.0.1", 0),
+            (Kind::IpAddress, "2001:db8::1", 0),
+            (Kind::Account, "DE44500105175407324931", 0),
+            (Kind::Account, "account:12345678", 0),
+            (Kind::PaymentCard, "4111-1111-1111-1111", 0),
+            (Kind::CommonSecret, known.as_str(), 0),
+            (Kind::CommonSecret, bearer.as_str(), "Bearer ".len()),
+        ] {
+            for (before, after) in [
+                ("前", "后"),
+                ("は", "です"),
+                ("은", "입니다"),
+                ("（", "），"),
+                ("", ""),
+            ] {
+                let text = format!("{before}{sample}{after}");
+                let spans = detect(&policy, &text);
+                assert_eq!(spans.len(), 1, "{kind:?} between {before} and {after}");
+                assert_eq!(spans[0].kind, kind);
+                assert_eq!(spans[0].start, before.len() + offset);
+                assert_eq!(spans[0].end, before.len() + sample.len());
+            }
+        }
+    }
+
+    #[test]
+    fn fullwidth_digits_do_not_split_numeric_identifiers() {
+        let policy = policy_with(Action::Redact);
+        for number in [
+            "13800138000",
+            "110105199003071239",
+            "4111111111111111",
+            "10.0.0.1",
+            "415-555-2671",
+        ] {
+            assert_eq!(detect(&policy, number).len(), 1, "{number}");
+            for text in [
+                format!("２{number}４"),
+                format!("２{number}"),
+                format!("{number}４"),
+            ] {
+                assert!(detect(&policy, &text).is_empty(), "{text}");
+            }
+        }
+        assert!(detect(&policy, "前+442079460018x123４后").is_empty());
+    }
+
+    #[test]
+    fn builtin_boundaries_do_not_extract_ascii_fragments() {
+        let policy = policy_with(Action::Redact);
+        let email = detect(&policy, "邮箱fooalice@example.com收");
+        assert_eq!(email.len(), 1);
+        assert_eq!(email[0].value, "fooalice@example.com");
+        for text in [
+            "x13800138000",
+            "13800138000_",
+            "1138001380001",
+            "x11010519491231002X",
+            "11010519491231002X9",
+            // The #265 example has an invalid checksum (expected 9).
+            "身份证110105199003071234",
+            "x415-555-2671",
+            "415-555-2671a",
+            "415-555-26710",
+            "+14155552671x",
+            "前+442079460018x后",
+            "前+442079460018abc后",
+            "前+14155552671xabc后",
+            "前+14155552671x123abc后",
+            "+14155552671123456",
+            "前+14155552671123456x123后",
+            "x10.0.0.1",
+            "10.0.0.1_",
+            "12345.10.0.0.1",
+            "10.0.0.1.23456",
+            "xDE44500105175407324931",
+            "_account:12345678",
+            "account:12345678x",
+            "x4111111111111111",
+            "4111111111111111_",
+            "41111111111111111111",
+            "alice@example.com123",
+            "package@1.2.3",
+            "版本v1.2.3.4",
+            "时间12:30",
+            "2026-01-01T12:34:56Z",
+        ] {
+            assert!(detect(&policy, text).is_empty(), "{text}");
+        }
+        let known = format!("AKIA{}", "A".repeat(16));
+        assert!(detect(&policy, &format!("x{known}")).is_empty());
+        assert!(detect(&policy, &format!("{known}9")).is_empty());
+        assert!(
+            detect(
+                &policy,
+                &format!("xBearer {}", "0123456789abcdef".repeat(2))
+            )
+            .is_empty()
+        );
     }
 
     #[test]
