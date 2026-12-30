@@ -277,6 +277,7 @@ export function validateNormalizeRules(rules: NormalizeRulesInput): RuleError | 
   const compiled = compileNormalizeRules(rules)
   const mappings = rules.explicitMappings ?? []
   const mappingsByKey = new Map<string, string>()
+  const edges = new Map<string, { canonical: string; index: number }>()
   for (let index = 0; index < mappings.length; index++) {
     const variant = mappings[index].variant.trim()
     const canonical = mappings[index].canonical.trim().toLowerCase()
@@ -291,11 +292,29 @@ export function validateNormalizeRules(rules: NormalizeRulesInput): RuleError | 
       if (previous !== undefined && previous !== canonical) return { key: 'normalizeErrMappingConflict', params: { value: key, previous, canonical } }
       mappingsByKey.set(key, canonical)
     }
+    // Lookup keys can collapse legitimate aliases. Only the original names
+    // (trimmed and case-folded) are vertices in the explicit mapping graph.
+    const source = variant.toLowerCase()
+    if (!edges.has(source)) edges.set(source, { canonical, index: index + 1 })
   }
-  for (let index = 0; index < mappings.length; index++) {
-    const canonical = mappings[index].canonical.trim().toLowerCase()
-    const explicitResult = explicitCanonical(canonical, compiled)
-    if (explicitResult !== null && explicitResult !== canonical) return { key: 'normalizeErrMappingUnstable', params: { index: index + 1, value: canonical } }
+
+  // Each source has one destination after conflict validation. Follow each
+  // path iteratively so even long chains cannot exhaust the call stack.
+  const checked = new Set<string>()
+  for (const start of edges.keys()) {
+    if (checked.has(start)) continue
+    const path = new Set<string>()
+    let current = start
+    while (!checked.has(current)) {
+      const edge = edges.get(current)
+      if (!edge) break
+      path.add(current)
+      if (path.has(edge.canonical)) {
+        return { key: 'normalizeErrMappingUnstable', params: { index: edge.index, value: edge.canonical } }
+      }
+      current = edge.canonical
+    }
+    for (const name of path) checked.add(name)
   }
   return null
 }

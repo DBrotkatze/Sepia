@@ -155,8 +155,65 @@ test('validation rejects malformed or conflicting mappings', () => {
   assert.equal(validateNormalizeRules({ explicitMappings: [{ variant: 'a', canonical: 'model-cc' }] }).key, 'normalizeErrMappingUnstable')
   const conflict = validateNormalizeRules({ explicitMappings: [{ variant: 'claude-opus-4-6', canonical: 'claude-opus-4.6' }, { variant: 'claude-opus-4.6', canonical: 'claude-opus-4-6' }] })
   assert.equal(conflict.key, 'normalizeErrMappingConflict')
-  // same canonical on dot and dash forms is not a conflict
-  assert.equal(validateNormalizeRules({ explicitMappings: [{ variant: 'claude-opus-4-6', canonical: 'claude-opus-4.6' }, { variant: 'claude-opus-4.6', canonical: 'claude-opus-4.6' }] }), null)
+  // A conflict takes precedence even when the first edge is a self-loop.
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'a', canonical: 'a' }, { variant: 'A', canonical: 'b' },
+  ] }).key, 'normalizeErrMappingConflict')
+  // Dot and dash lookup keys can still share a target.
+  assert.equal(validateNormalizeRules({ explicitMappings: [
+    { variant: 'claude-opus-4-6', canonical: 'opus' }, { variant: 'claude-opus-4.6', canonical: 'opus' },
+  ] }), null)
+})
+
+test('explicit cycles use case-folded names and report the edge closing the path', () => {
+  for (const names of [
+    ['a', 'a'], ['A', 'a'], ['a', 'b', 'a'], ['A', 'b', 'a'],
+    ['a', 'b', 'c', 'a'], ['a', 'B', 'c', 'A'], ['start', 'a', 'b', 'A'],
+  ]) {
+    const explicitMappings = names.slice(1).map((canonical, i) => ({ variant: names[i].toLowerCase(), canonical }))
+    explicitMappings[0].variant = ' ' + names[0] + ' '
+    assert.deepEqual(validateNormalizeRules({ explicitMappings }), {
+      key: 'normalizeErrMappingUnstable',
+      params: { index: explicitMappings.length, value: 'a' },
+    })
+  }
+})
+
+test('explicit chains, shared targets and normalized aliases are acyclic', () => {
+  for (const pairs of [
+    [['a', 'b'], ['b', 'c']],
+    [['b', 'c'], ['a', 'b']],
+    [['a', 'b'], ['c', 'b']],
+    [['kimi-k2.5-cc', 'kimi-k2.5']],
+    [['claude-opus-4-6', 'claude-opus-4.6']],
+  ]) {
+    const explicitMappings = pairs.map(([variant, canonical]) => ({ variant, canonical }))
+    assert.equal(validateNormalizeRules({ explicitMappings }), null)
+    assert.equal(normalizeModelName(pairs[0][0], compileNormalizeRules({ explicitMappings })), pairs[0][1])
+  }
+})
+
+test('all 625 four-vertex mapping graphs agree with independent path revisits', () => {
+  const names = ['a', 'b', 'c', 'd']
+  let cyclic = 0
+  for (let code = 0; code < 625; code++) {
+    // Each base-5 digit is a destination index, with 4 meaning no edge.
+    const next = names.map((_, i) => Math.floor(code / 5 ** i) % 5)
+    const explicitMappings = names.flatMap((variant, i) =>
+      next[i] === 4 ? [] : [{ variant, canonical: names[next[i]] }])
+    const hasCycle = next.some((_, start) => {
+      const path = []
+      for (let i = start; i !== 4; i = next[i]) {
+        if (path.includes(i)) return true
+        path.push(i)
+      }
+      return false
+    })
+    if (hasCycle) cyclic++
+    const error = validateNormalizeRules({ explicitMappings })
+    assert.equal(error?.key ?? null, hasCycle ? 'normalizeErrMappingUnstable' : null, JSON.stringify(next))
+  }
+  assert.equal(cyclic, 500)
 })
 
 // --- plaza integration ---
