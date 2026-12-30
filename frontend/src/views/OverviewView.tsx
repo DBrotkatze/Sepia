@@ -10,7 +10,7 @@ import { useTranslation, useWorkspace, type Provider } from '../workspace'
 import { gatewayUrl } from '../gateway'
 import { api, type ApiActivityResponse, type ApiOverviewAnalytics } from '../api'
 import { readCache } from '../read-cache.ts'
-import { loadOverviewTiers, type OverviewTier, type SettledRead } from '../overview-tiers.ts'
+import { createKeyTrendTracker, loadOverviewTiers, overviewWindowRequests, sameWindow, updateKeyTrend, utcDay, type KeyTrendState, type OverviewTier, type SettledRead } from '../overview-tiers.ts'
 import { CopyButton } from '../components/Provider'
 import { SectionHeading, StatusDot } from '../components/UI'
 import { Dropdown, type DropdownOption } from '../components/Dropdown'
@@ -97,10 +97,6 @@ const ACTIVITY_TTL_MS = 5 * 60_000
 const RELOAD_DEBOUNCE_MS = 400
 /** Event-triggered re-reads start at most this often; manual refresh, window and lens changes start right away. */
 const EVENT_RELOAD_FLOOR_MS = 5_000
-/** The board never reads the model or route ranking from analytics; the usage reads carry them. */
-const WINDOW_FIELDS = 'totals,previous_totals,series,by_provider,by_provider_series,coverage'
-/** Which region each request slot of a batch feeds; the regions apply on their own (`loadOverviewTiers`). */
-const SLOT_TIERS: readonly OverviewTier[] = ['critical', 'critical', 'critical', 'cards', 'cards', 'cards', 'activity']
 
 const sum = (lines: ReceiptItem[], pick: (line: ReceiptItem) => number) => lines.reduce((total, line) => total + pick(line), 0)
 
@@ -148,11 +144,11 @@ export function OverviewView({
   const [reading, setReading] = useState<{
     stats: ApiOverviewAnalytics
     usage: UsageResponse | null
-    keySeries: UsageSeriesRow[]
   } | null>(null)
   const stats = reading?.stats ?? null
   const usage = reading?.usage ?? null
-  const keySeries = reading?.keySeries
+  // The key trend reads in its own lane, so it is kept apart from the summary.
+  const [keyTrend, setKeyTrend] = useState<KeyTrendState>({ failed: false })
   const [rankings, setRankings] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageGroup[]>>>({})
   const [rankSeries, setRankSeries] = useState<Partial<Record<'model' | 'upstream_model' | 'client', UsageSeriesRow[]>>>({})
   const [failures, setFailures] = useState({ stats: false, usage: false, ranking: false, dimension: null as string | null })
@@ -162,6 +158,9 @@ export function OverviewView({
   // its totals come from that read and the board issues no second one.
   const [staleSnapshot, setStaleSnapshot] = useState<ApiOverviewAnalytics | null>(null)
   const reuseStats = keyFilter === null && analyticsPeriod === period && analytics !== staleSnapshot
+  // Only a key trend read for the summary's window belongs on the board.
+  const trendMatches = sameWindow(period, stats?.window, keyTrend.window)
+  const keySeries = trendMatches ? keyTrend.series : undefined
   const [activity, setActivity] = useState<{ time: string; requests: number; tokens: number }[] | null>(null)
   const activityAt = useRef(0)
   const [activityFailed, setActivityFailed] = useState(false)
@@ -175,11 +174,20 @@ export function OverviewView({
   const rerun = useRef(false)
   const lastStart = useRef(0)
   const trailingTimer = useRef<number | undefined>(undefined)
-  const reload = useCallback(() => setReloadTick((tick) => tick + 1), [])
+  const trends = useMemo(createKeyTrendTracker, [])
+  const reload = useCallback(() => {
+    trends.invalidate()
+    setReloadTick((tick) => tick + 1)
+  }, [trends])
   const dimension = lens === 'clients' ? 'client' : naming === 'upstream' ? 'upstream_model' : 'model'
 
   useEffect(() => {
-    const windowKey = `${period}|${range?.from ?? ''}|${range?.to ?? ''}|${keyFilter ?? ''}`
+    // For calendar periods the previous interval ends at this one's UTC start.
+    const start = previousWindow(period, Date.now())?.to
+    // A rolling workspace snapshot advances on each event. Only a UTC day
+    // or bucket change should bypass the event floor for the same selection.
+    const bounds = reuseStats ? analytics.window : undefined
+    const windowKey = [period, start, range?.from, range?.to, keyFilter, utcDay(bounds?.from), utcDay(bounds?.to), bounds?.bucket_seconds].join('|')
     const windowChanged = readWindow.current !== windowKey
     // A run is event-triggered when neither the window, the lens nor an explicit reload asked for it.
     const eventTriggered =
@@ -190,8 +198,12 @@ export function OverviewView({
     if (windowChanged) {
       // A new window starts with an empty board: figures read for the period before must not
       // linger under the new period's label while the new read is in flight or after it fails.
+      // Invalidate immediately, including a quick switch back before the debounce fires.
+      sequence.current += 1
+      trends.invalidate()
       readWindow.current = windowKey
       setReading(null)
+      setKeyTrend({ failed: false })
       setRankings({})
       setRankSeries({})
       // The previous window's failures belong to that window: a new read in
@@ -216,39 +228,39 @@ export function OverviewView({
       const scope = keyFilter === null ? '' : `&key_id=${keyFilter}`
       const query = `${periodQuery(period, range)}${scope}`
       const readActivity = Date.now() - activityAt.current > ACTIVITY_TTL_MS
-      const urls = [
-        // The workspace snapshot's own analytics read answers the board while it shows that window.
-        reuseStats ? null : `/api/v1/analytics?${query}&fields=${WINDOW_FIELDS}`,
-        `/api/v1/usage?${query}&group_by=key`,
-        `/api/v1/usage/series?${query}&group_by=key`,
-        `/api/v1/usage?${query}&group_by=model`,
-        `/api/v1/usage/series?${query}&group_by=${dimension}`,
-        // The active lens's ranking; the call-model ranking above always loads for the receipt.
-        dimension === 'model' ? null : `/api/v1/usage?${query}&group_by=${dimension}`,
-        // The activity grid is a gateway-wide year calendar, never key- or period-scoped.
-        readActivity ? '/api/v1/analytics/activity' : null,
-      ]
+      const requestPlan = overviewWindowRequests({ query, dimension, reuseStats, readActivity })
+      const trendUrl = requestPlan.requests[2]!
+      const trend = trends.begin(period, keyFilter, () => api<UsageSeriesResponse>(trendUrl))
+      let summaryWindow: UsageSeriesResponse['window']
       const apply = (tier: OverviewTier, results: readonly SettledRead<unknown>[], fromCache: boolean) => {
-        // A read for a window that was left, or superseded by a newer read, is dropped.
-        if (current !== sequence.current || readWindow.current !== windowKey) return
         const value = <Value,>(result: SettledRead<unknown>): Value | null =>
           result?.status === 'fulfilled' ? (result.value as Value) : null
         // A failed refresh keeps the last good figures on screen; only a first read that fails has nothing to show.
         if (tier === 'critical') {
           const statsRead = reuseStats ? analytics : value<ApiOverviewAnalytics>(results[0])
           const usageRead = value<UsageResponse>(results[1])
-          const keySeriesRead = value<UsageSeriesResponse>(results[2])
           // Keep totals and details together, including during cache replay and UTC rollovers.
-          const aligned = overviewWindowsMatch(period, statsRead?.window, usageRead?.window, keySeriesRead?.window)
+          const aligned = overviewWindowsMatch(period, statsRead?.window, usageRead?.window)
           if (statsRead && aligned) {
-            const next = { stats: statsRead, usage: usageRead, keySeries: keySeriesRead?.series ?? [] }
+            const next = { stats: statsRead, usage: usageRead }
             // Cached or partial answers may fill an empty board, but cannot roll it back.
-            setReading((held) => !fromCache && usageRead && keySeriesRead ? next : held ?? next)
+            setReading((held) => !fromCache && usageRead ? next : held ?? next)
           }
           if (!fromCache) {
+            // The key trend is released once the summary's window is known; a trend
+            // read for another window is never shown (see `trendMatches`).
+            summaryWindow = (reuseStats ? analytics : statsRead)?.window ?? usageRead?.window
+            trend.align(summaryWindow)
             if (!aligned && reuseStats) setStaleSnapshot(analytics)
-            setFailures((held) => ({ ...held, stats: !statsRead || !aligned, usage: !usageRead || !keySeriesRead }))
+            setFailures((held) => ({ ...held, stats: !statsRead || !aligned, usage: !usageRead }))
           }
+          return
+        }
+        if (tier === 'keyTrend') {
+          setKeyTrend((held) => ({
+            ...updateKeyTrend(sameWindow(period, held.window, summaryWindow) ? held : { failed: false }, results[2], fromCache),
+            window: summaryWindow,
+          }))
           return
         }
         if (tier === 'cards') {
@@ -275,22 +287,30 @@ export function OverviewView({
       // Answers served earlier (in this tab, or persisted for the aggregate
       // reads) fill each region at once; the network answers then replace
       // them region by region, as each region's own requests settle.
-      const requests = new Map(urls.filter((url) => url !== null).map((url) => [url, readCache.beginRequest(url)]))
+      const requests = new Map(requestPlan.requests.filter((url) => url !== null).map((url) => [url, readCache.beginRequest(url)]))
       loadOverviewTiers<unknown>({
-        requests: urls,
-        tiers: SLOT_TIERS,
-        cached: (url) => readCache.get(url),
-        read: (url) => api(url),
+        ...requestPlan,
+        isCurrent: (tier) => tier === 'keyTrend'
+          ? trend.isCurrent()
+          : current === sequence.current && readWindow.current === windowKey,
+        cached: (url) => url === trendUrl ? trend.cached((accept) => readCache.get(url, accept)) : readCache.get(url),
+        read: (url) => url === trendUrl ? trend.read() : api(url),
         remember: (url, value) => requests.get(url)?.remember(value, true),
         apply,
+        tierSettled: (tier) => {
+          if (tier !== 'keyTrend') return
+          trend.finish()
+          // The trend lane is not counted by `settled`, so its request order is released here.
+          requests.get(trendUrl)?.finish()
+        },
         settled: () => {
-          for (const request of requests.values()) request.finish()
+          for (const [url, request] of requests) if (url !== trendUrl) request.finish()
           inFlight.current = Math.max(0, inFlight.current - 1)
           if (rerun.current && inFlight.current === 0) {
             rerun.current = false
             window.clearTimeout(trailingTimer.current)
             trailingTimer.current = window.setTimeout(
-              () => reload(),
+              () => setReloadTick((tick) => tick + 1),
               Math.max(0, lastStart.current + EVENT_RELOAD_FLOOR_MS - Date.now()),
             )
           }
@@ -299,9 +319,12 @@ export function OverviewView({
     }, delay)
     return () => window.clearTimeout(timer)
     // `analytics` is the workspace's own signal: the gateway's event stream bumps it on every change.
-  }, [period, range, keyFilter, dimension, analytics, analyticsPeriod, reuseStats, reloadTick])
+  }, [period, range, keyFilter, dimension, analytics, analyticsPeriod, reuseStats, reloadTick, trends])
 
-  useEffect(() => () => window.clearTimeout(trailingTimer.current), [])
+  useEffect(() => () => {
+    trends.invalidate()
+    window.clearTimeout(trailingTimer.current)
+  }, [trends])
 
   const quotaRevision = useMemo(() => ({ clientKeys, requests, reloadTick }), [clientKeys, requests, reloadTick])
   const { data: quotas, failed: keyUsageFailed } = useLiveRead<KeyUsageResponse>(
@@ -385,6 +408,9 @@ export function OverviewView({
       tpm: minutes !== null && tokens && tokens.total > 0 ? tokens.total / minutes : null,
       cacheRate: totals?.cacheRate ?? null,
       points,
+      // Leave usage sparklines blank until a series arrives. Request counts
+      // and the model ranking already have their own data and time grid.
+      usagePoints: keySeries ? points : [],
       bucketMinutes: bucketMinutes(windowEcho),
       deltas: compare && previous && stats
         ? {
@@ -395,7 +421,7 @@ export function OverviewView({
         : null,
       previous: previous && bounds ? { ...previous, from: bounds.from, to: bounds.to } : null,
     }
-  }, [totals, stats, period, now, points, minutes, compare, windowEcho])
+  }, [totals, stats, period, now, points, keySeries, minutes, compare, windowEcho])
 
   const isClients = lens === 'clients'
   const ranking = rankings[dimension]
@@ -493,6 +519,7 @@ export function OverviewView({
 
   // ── actions ──
   async function refreshData() {
+    trends.invalidate()
     setRefreshing(true)
     try {
       // The workspace snapshot only knows the sliding periods; a calendar or
@@ -731,6 +758,14 @@ export function OverviewView({
         <div className="ov-notice" role="status">
           <span>{t('dashStale')}</span>
           <button type="button" className="button secondary" onClick={reload}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
+      {trendMatches && keyTrend.failed && (
+        <div className="ov-notice" role="status">
+          <span>{t('dashKeyTrendError')}</span>
+          <button type="button" className="button secondary" onClick={reuseStats ? refreshData : reload}>
             {t('retry')}
           </button>
         </div>

@@ -1827,6 +1827,7 @@ export const translations = {
   dashCustomInvalid: ['Enter a valid start and end; the end must be after the start and the span at most 366 days.', '请输入有效的起止时间：止须晚于起，跨度不超过 366 天。', '有効な開始・終了を入力してください。終了は開始より後で、期間は最大 366 日です。'],
   dashCustomHint: ['Calendar windows and buckets are UTC; weeks start on Monday.', '日历窗口与分桶均按 UTC；周从周一开始。', 'カレンダー期間とバケットは UTC 基準、週は月曜始まりです。'],
   dashErrorTitle: ['Could not read the dashboard', '无法读取仪表盘', 'ダッシュボードを読み込めません'],
+  dashKeyTrendError: ['Could not refresh key usage trends.', '密钥用量趋势刷新失败。', 'キー使用量の推移を更新できませんでした。'],
   dashTrendTitle: ['Token trend', 'Token 趋势', 'トークン推移'],
   dashUsageTitle: ['Model usage', '模型用量', 'モデル別使用量'],
   dashViewCall: ['By call model', '按调用模型', '呼び出しモデル別'],

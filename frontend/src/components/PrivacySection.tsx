@@ -56,7 +56,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
   const update = <K extends keyof PrivacyPolicy>(key: K, value: PrivacyPolicy[K]) =>
     setPolicy((current) => (current ? { ...current, [key]: value } : current))
 
-  const persist = async (input: { privacy_enabled: boolean }) => {
+  const persist = async (input: Record<string, unknown>) => {
     setBusy(true)
     try {
       await run(() =>
@@ -64,7 +64,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
           method: 'POST',
           body: JSON.stringify(input),
         }), ['settings'])
-      update('enabled', input.privacy_enabled)
+      if (typeof input.privacy_enabled === 'boolean') update('enabled', input.privacy_enabled)
       setPreview(null)
       notify(t('settingsSaved'))
     } catch (cause) {

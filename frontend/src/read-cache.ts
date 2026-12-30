@@ -170,15 +170,19 @@ export class ReadCache {
   }
 
   /** Memory first, then the persisted store. */
-  async get<Value>(url: string): Promise<CacheEntry<Value> | undefined> {
+  async get<Value>(url: string, accept?: (value: Value) => boolean): Promise<CacheEntry<Value> | undefined> {
     const held = this.peek<Value>(url)
-    if (held || this.clearing) return held
+    if (held) return accept?.(held.value) === false ? undefined : held
+    // Nothing may be promoted from the persisted store while a clear() runs.
+    if (this.clearing) return undefined
     const lookup = this.storage.get<Value>(url).catch(() => undefined)
     this.lookups.set(url, lookup)
     const stored = await lookup
     // A newer lookup, a fresh answer, or clear() invalidates this read.
     if (this.lookups.get(url) !== lookup) return
     this.lookups.delete(url)
+    // A superseded read must not promote an old persisted answer over fresh data.
+    if (stored && accept?.(stored.value) === false) return undefined
     if (stored) this.memory.set(url, stored as CacheEntry)
     return stored
   }

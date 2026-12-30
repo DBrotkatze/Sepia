@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
-import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
+import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
@@ -13,7 +13,6 @@ import {
   mapProxyEntry,
   mapProxyHealth,
   mapProxyPool,
-  mapProxySubscription,
   proxyAddress,
   proxyCoolingDown,
   proxyEntryDraftFrom,
