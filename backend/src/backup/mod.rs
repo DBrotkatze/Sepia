@@ -165,6 +165,20 @@ struct JobRegistry {
     /// The manual backups this process ran, oldest first: the one running,
     /// if any, and the newest few that ended.
     creations: Vec<Arc<CreateJob>>,
+    /// The remote-copy stages of backups still running in this process; see
+    /// [`BackupJobs::copy_stage`].
+    copy_stages: usize,
+}
+
+/// A running remote-copy stage, counted until it is dropped. It ends with
+/// the maintenance guards its task owns, so a refusal those guards cause
+/// can name the copies instead of an unnamed transition.
+struct CopyStage(Arc<Mutex<JobRegistry>>);
+
+impl Drop for CopyStage {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().copy_stages -= 1;
+    }
 }
 
 /// How many ended manual backups stay listed; a running one always does.
@@ -329,6 +343,30 @@ impl BackupJobs {
             jobs.creations.remove(0);
         }
         job
+    }
+
+    /// Counts a backup's remote-copy stage as running until the returned
+    /// stage is dropped.
+    fn copy_stage(&self) -> CopyStage {
+        self.0.lock().unwrap().copy_stages += 1;
+        CopyStage(self.0.clone())
+    }
+
+    /// Whether a backup's remote copies are still running in this process.
+    pub fn copies_running(&self) -> bool {
+        self.0.lock().unwrap().copy_stages > 0
+    }
+}
+
+/// Why a request that could not take the maintenance operation was refused:
+/// `message`, the caller's own sentence, unless a backup's remote copies
+/// hold the operation — then the sentence naming them, so the operator
+/// knows the refusal lifts when the copies finish.
+pub fn operation_busy(state: &crate::server::AppState, message: &str) -> String {
+    if state.backup_jobs.copies_running() {
+        "a backup's remote copies are still in progress; try again once they finish".to_string()
+    } else {
+        message.to_string()
     }
 }
 
@@ -1605,7 +1643,7 @@ fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards
     let operation = state
         .maintenance()
         .try_operation()
-        .map_err(|_| "backup or database transition active")?;
+        .map_err(|_| operation_busy(state, "backup or database transition active"))?;
     Ok(BackupGuards {
         activity,
         operation,
@@ -1796,7 +1834,8 @@ fn plan_remote_copies(
 
 /// The second half of a backup, run off its request: every copy, then
 /// retention. It owns the maintenance guards the local stage acquired, so
-/// they are released once the last destination has answered.
+/// they are released once the last destination has answered; the stage is
+/// counted for as long, so the refusals those guards cause name the copies.
 async fn upload_remote_copies(
     directory: PathBuf,
     keys: crate::KeyStore,
@@ -1806,6 +1845,7 @@ async fn upload_remote_copies(
     _activity: crate::maintenance::Activity,
     _operation: crate::maintenance::OperationGuard,
 ) -> BackupRecord {
+    let _copies = jobs.copy_stage();
     record_remote_result(&directory, &keys, &jobs, &destinations, &mut record).await;
     let _ = apply_retention(&directory, &config(&directory));
     jobs.finish(&record.id);

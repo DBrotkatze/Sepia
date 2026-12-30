@@ -113,10 +113,12 @@ impl TransitionRuntime for LiveRuntime {
     type Freeze = crate::maintenance::FreezeGuard;
 
     fn try_operation(&self, state: &AppState) -> Result<Self::Operation, String> {
-        state
-            .maintenance()
-            .try_operation()
-            .map_err(|_| "an update or database transition is already in progress".to_string())
+        state.maintenance().try_operation().map_err(|_| {
+            crate::backup::operation_busy(
+                state,
+                "an update or database transition is already in progress",
+            )
+        })
     }
 
     fn enter<'a>(

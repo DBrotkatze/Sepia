@@ -465,6 +465,24 @@ async fn create_returns_before_a_slow_destination_finishes_and_status_reports_pr
             .contains("remote copy in progress")
     );
 
+    // The copies keep the maintenance operation until the last destination
+    // has answered: an update is refused for that reason, by name.
+    let refused = client
+        .post(format!("{base}/api/v1/update"))
+        .header("cookie", &admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("remote copies are still in progress"),
+        "the refusal names what holds the operation"
+    );
+
     // The whole archive is read for sending while the destination still
     // holds its answer, and the status reports that live.
     let held = wait_for_backup(&client, &base, &admin, &backup_id, |record| {
