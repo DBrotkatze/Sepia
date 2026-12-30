@@ -226,7 +226,11 @@ export function ProxyPoolSection() {
     return next
   })
   const removePool = async (pool: ProxyPool) => {
-    try { await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' }); forgetRefreshes(Object.values(refreshJobs).filter((job) => job.poolId === pool.id).map((job) => job.subscriptionId)); await load(); notify(t('proxyPoolRemoved')) }
+    try {
+      await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' })
+      forgetRefreshes(Object.entries(refreshJobs).filter(([, job]) => job !== 'starting' && job.poolId === pool.id).map(([id]) => Number(id)))
+      await load(); notify(t('proxyPoolRemoved'))
+    }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const toggleEntry = async (poolId: number, entry: ProxyEntry) => {
