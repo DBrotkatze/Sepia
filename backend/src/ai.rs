@@ -1066,6 +1066,7 @@ fn sanitize_proposals(
             .chars()
             .take(500)
             .collect::<String>();
+        let mut seen_patterns = std::collections::HashSet::new();
         let mut patterns = object
             .get("patterns")
             .and_then(Value::as_array)
@@ -1073,7 +1074,7 @@ fn sanitize_proposals(
             .flatten()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
+            .filter(|pattern| !pattern.is_empty() && seen_patterns.insert(*pattern))
             .take(8)
             .map(str::to_owned)
             .collect::<Vec<_>>();
@@ -1691,6 +1692,47 @@ mod concurrency_tests {
         drop(cancelled);
         drop(held);
         let _replacement = service.acquire().await;
+    }
+}
+
+#[cfg(test)]
+mod proposal_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_cap_counts_only_unique_valid_aliases_in_order() {
+        let provider = Provider {
+            id: 1,
+            name: "relay".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: String::new(),
+            models: vec!["model".into()],
+            key_count: 1,
+            group_id: String::new(),
+            enabled: true,
+            plugin_id: None,
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        };
+        let sanitize = |patterns: Value| {
+            let routes = sanitize_proposals(
+                vec![json!({
+                    "slug": "route",
+                    "candidates": [{"provider_id": 1, "model": "model"}],
+                    "patterns": patterns
+                })],
+                std::slice::from_ref(&provider),
+                &std::collections::HashMap::from([((1, "model".into()), "model".into())]),
+                &mut Default::default(),
+            );
+            routes[0]["patterns"].clone()
+        };
+        assert_eq!(
+            sanitize(json!([" a ", "b", "a", "c", "d", "e", "f", "g", "h", "i"])),
+            json!(["a", "b", "c", "d", "e", "f", "g", "h"])
+        );
+        assert_eq!(sanitize(json!([null, " ", " x ", "x"])), json!(["x"]));
+        assert_eq!(sanitize(json!([null, " "])), json!(["route"]));
     }
 }
 
