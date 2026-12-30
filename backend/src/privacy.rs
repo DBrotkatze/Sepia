@@ -278,6 +278,7 @@ fn url_host(value: &str) -> Option<&str> {
 
 enum Validator {
     PaymentCard,
+    IpAddress,
     Phone,
     Account,
     Iban,
@@ -289,7 +290,7 @@ enum Validator {
 }
 
 enum Boundary {
-    PaymentCard,
+    Number,
     Email,
     Ipv6,
     GenericSecret,
@@ -377,7 +378,7 @@ impl Spec {
                 continue;
             };
             let boundary_ok = match self.boundary {
-                Some(Boundary::PaymentCard) => payment_card_boundary(text, start, end),
+                Some(Boundary::Number) => number_boundary(text, start, end),
                 Some(Boundary::Email) => email_boundary(text, end),
                 Some(Boundary::Ipv6) => ipv6_boundary(text, start, end),
                 Some(Boundary::GenericSecret) => generic_secret_boundary(text, end),
@@ -386,6 +387,7 @@ impl Spec {
             };
             let valid = match self.validator {
                 Some(Validator::PaymentCard) => valid_payment_card(value),
+                Some(Validator::IpAddress) => value.parse::<std::net::IpAddr>().is_ok(),
                 Some(Validator::Phone) => valid_phone(value),
                 Some(Validator::Account) => valid_account(value),
                 Some(Validator::Iban) => valid_iban(value),
@@ -452,7 +454,7 @@ fn builtin_specs() -> Vec<Spec> {
             Kind::PaymentCard,
             r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
             Some(Validator::PaymentCard),
-            Some(Boundary::PaymentCard),
+            Some(Boundary::Number),
         ),
         // A numeric final domain label is typically a package version
         // (package@1.2.3), so the suffix must be alphabetic or punycode.
@@ -503,13 +505,15 @@ fn builtin_specs() -> Vec<Spec> {
         Spec::new(
             Kind::IpAddress,
             r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
-            None,
-            None,
+            Some(Validator::IpAddress),
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::IpAddress,
-            r"(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}",
-            None,
+            // A leading or trailing :: can give eight colons. Include any
+            // dotted tail so IpAddr validates the entire IPv6 address.
+            r"(?:[0-9A-Fa-f]{0,4}:){2,8}[0-9A-Fa-f]{0,4}(?:\.[0-9]{1,3}){0,3}",
+            Some(Validator::IpAddress),
             Some(Boundary::Ipv6),
         ),
     ]
@@ -572,8 +576,8 @@ fn valid_payment_card(value: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn payment_card_boundary(text: &str, start: usize, end: usize) -> bool {
-    // Neither half of a decimal number is a card.
+fn number_boundary(text: &str, start: usize, end: usize) -> bool {
+    // A card or address must not be just part of a longer dotted number.
     let bytes = text.as_bytes();
     if start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit() {
         return false;
@@ -599,6 +603,7 @@ fn ipv6_boundary(text: &str, start: usize, end: usize) -> bool {
     let bytes = text.as_bytes();
     !(start > 0 && identifier(bytes[start - 1]))
         && bytes.get(end).is_none_or(|byte| !identifier(*byte))
+        && number_boundary(text, start, end)
 }
 
 fn valid_phone(value: &str) -> bool {
@@ -1491,6 +1496,62 @@ mod tests {
                 "request blocked by the privacy policy: email (1)"
             );
             assert_eq!(outcome.warning_summary(), "emailx1");
+        }
+    }
+
+    fn ip_block_policy() -> Policy {
+        policy(&HashMap::from([
+            ("privacy_enabled".into(), Value::Bool(true)),
+            ("privacy_action".into(), Value::String("block".into())),
+            ("privacy_kinds".into(), serde_json::json!(["ip_address"])),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn ip_preview_reports_only_complete_addresses() {
+        let text = "at 12:34:56 ignore 999.42.0.7 and 1.2.3.4.5; \
+                    connect to 192.0.2.7:443 or [2001:db8::1]:443, ::ffff:192.0.2.7.";
+        let spans: Vec<_> = dry_run(&ip_block_policy(), &[0; 32], text)
+            .into_iter()
+            .map(|(kind, start, end, _)| (kind, &text[start..end]))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (Kind::IpAddress, "192.0.2.7"),
+                (Kind::IpAddress, "2001:db8::1"),
+                (Kind::IpAddress, "::ffff:192.0.2.7"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ip_block_rejects_addresses_but_allows_times_and_invalid_numbers() {
+        let policy = ip_block_policy();
+        for text in [
+            "12:34:56",
+            "999.42.0.7",
+            "192.0.2.256",
+            "1.2.3.4.5",
+            "2001:db8::1::2",
+            "prefix2001:db8::1",
+        ] {
+            let outcome = apply(&policy, &[0; 32], &mut request_with(text));
+            assert_eq!(outcome.decision, Decision::Allow, "{text}");
+            assert!(outcome.counts.is_empty());
+        }
+        for text in [
+            "192.0.2.7",
+            "255.255.255.255",
+            "2001:db8::1",
+            "::1",
+            "1:2:3:4:5:6:7::",
+            "2001:db8:0:0:0:0:0:1",
+        ] {
+            let outcome = apply(&policy, &[0; 32], &mut request_with(text));
+            assert_eq!(outcome.decision, Decision::Block, "{text}");
+            assert_eq!(outcome.counts[&Kind::IpAddress], 1);
         }
     }
 
