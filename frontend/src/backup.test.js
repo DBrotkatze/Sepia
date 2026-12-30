@@ -277,6 +277,28 @@ test('an SFTP destination requires a host, a clean path, the host key and a way 
   assert.equal(validateRemoteDraft(sftpDraft({ username: '', auth: 'key', privateKey: 'KEY' }), { ...sftpRemote, target: { ...sftpRemote.target, auth: 'password' } }), null)
 })
 
+test('WebDAV and SFTP keep password whitespace on create and edit, reserving only the empty string for reuse', () => {
+  const storedSftp = { ...sftpRemote, target: { ...sftpRemote.target, auth: 'password' } }
+  for (const [makeDraft, stored] of [[webdavDraft, webdavRemote], [sftpDraft, storedSftp]]) {
+    for (const password of [' padded ', 'part two', '   ']) {
+      const draft = makeDraft({ password })
+      assert.equal(validateRemoteDraft(draft, null), null)
+      assert.equal(validateRemoteDraft(draft, stored), null)
+      assert.ok(remoteRequest(draft).target.password === password)
+    }
+    const empty = makeDraft({ password: '' })
+    assert.equal(validateRemoteDraft(empty, stored), null)
+    assert.equal(remoteRequest(empty).target.password, '')
+  }
+})
+
+test('switching SFTP from key to password accepts spaces but requires a nonempty value', () => {
+  const draft = sftpDraft({ username: '', password: '   ' })
+  assert.equal(validateRemoteDraft(draft, sftpRemote), null)
+  assert.equal(remoteRequest(draft).target.password, draft.password)
+  assert.equal(validateRemoteDraft({ ...draft, password: '' }, sftpRemote), 'backupRemoteSftpInvalid')
+})
+
 test('a local destination only needs a folder path; the gateway judges the folder itself', () => {
   assert.equal(validateRemoteDraft(localDraft(), null), null)
   assert.equal(validateRemoteDraft(localDraft({ directory: 'relative/path' }), null), null)

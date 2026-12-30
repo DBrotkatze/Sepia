@@ -362,9 +362,8 @@ export function remoteDraft(remote: BackupRemote | null, kind: BackupRemoteKind)
   }
 }
 
-// The gateway never echoes a credential or a username, so on a saved
-// destination a blank one keeps the stored value; a new destination must carry
-// both.
+// The gateway never echoes credentials or usernames. On edit, only an empty
+// password keeps the stored value. Whitespace is part of the password.
 export function validateRemoteDraft(draft: RemoteDraft, stored: BackupRemote | null): BackupIssue | null {
   const name = draft.name.trim()
   if (!name || [...name].length > 64) return 'backupRemoteNameInvalid'
@@ -422,7 +421,7 @@ export function validateRemoteDraft(draft: RemoteDraft, stored: BackupRemote | n
     }
     case 'sftp': {
       const previous = stored?.target.kind === 'sftp' ? stored.target : null
-      const methodChanged = previous !== null && previous.auth !== draft.auth
+      const credentialRequired = required || (previous !== null && previous.auth !== draft.auth)
       const port = draft.port.trim()
       const path = draft.path.trim().replace(/\/+$/, '')
       const parts = path.split('/')
@@ -435,12 +434,9 @@ export function validateRemoteDraft(draft: RemoteDraft, stored: BackupRemote | n
         parts.some((part, index) => (part === '' ? !(index === 0 && path.startsWith('/')) : part === '.' || part === '..')) ||
         !/^SHA256:[A-Za-z0-9+/]{43}$/.test(draft.hostKey.trim()) ||
         (required && !draft.username.trim()) ||
-        (methodChanged && draft.auth === 'password' && !draft.password.trim()) ||
-        (methodChanged && draft.auth === 'key' && !draft.privateKey.trim())
-      if (invalid) return 'backupRemoteSftpInvalid'
-      if (draft.auth === 'password' && required && !draft.password) return 'backupRemoteSftpInvalid'
-      if (draft.auth === 'key' && required && !draft.privateKey.trim()) return 'backupRemoteSftpInvalid'
-      return null
+        (credentialRequired && draft.auth === 'password' && !draft.password) ||
+        (credentialRequired && draft.auth === 'key' && !draft.privateKey.trim())
+      return invalid ? 'backupRemoteSftpInvalid' : null
     }
     case 'local':
       return draft.directory.trim() ? null : 'backupRemoteLocalInvalid'
@@ -470,7 +466,7 @@ export function remoteRequest(draft: RemoteDraft) {
       return {
         name,
         enabled,
-        target: { kind: 'webdav', url: draft.url.trim(), username: draft.username.trim(), password: draft.password.trim() },
+        target: { kind: 'webdav', url: draft.url.trim(), username: draft.username.trim(), password: draft.password },
       }
     case 'sftp': {
       const port = draft.port.trim()
@@ -486,7 +482,7 @@ export function remoteRequest(draft: RemoteDraft) {
           auth: draft.auth,
           host_key: draft.hostKey.trim(),
           username: draft.username.trim(),
-          password: draft.auth === 'password' ? draft.password.trim() : '',
+          password: draft.auth === 'password' ? draft.password : '',
           private_key: draft.auth === 'key' ? draft.privateKey.trim() : '',
         },
       }
