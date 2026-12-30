@@ -259,7 +259,13 @@ function usdFormatter(digits: number, useGrouping = false) {
     style: 'currency', currency: 'USD', useGrouping,
     minimumFractionDigits: digits, maximumFractionDigits: digits,
   })
-  return (micros: number) => dollars.format(Number.isFinite(micros) && micros !== 0 ? micros / 1_000_000 : 0)
+  // A nonzero credit can round to negative zero at the display precision.
+  const negativeZero = dollars.format(-0)
+  const zero = dollars.format(0)
+  return (micros: number) => {
+    const formatted = dollars.format(Number.isFinite(micros) ? micros / 1_000_000 : 0)
+    return formatted === negativeZero ? zero : formatted
+  }
 }
 
 const formatWholeDollars = usdFormatter(0)
