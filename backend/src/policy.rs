@@ -299,7 +299,7 @@ impl Store {
         sqlx::query("UPDATE providers SET group_id = ? WHERE id = ?")
             .bind(group_id)
             .bind(provider_id)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
