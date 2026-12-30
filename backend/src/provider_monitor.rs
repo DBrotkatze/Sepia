@@ -53,7 +53,8 @@ pub async fn check_provider(
     };
     let mut last_error = Some("no usable HTTP(S) provider address".to_string());
     let mut last_latency = None;
-    for endpoint in endpoints {
+    let mut proxy_auth_failures = 0;
+    for endpoint in &endpoints {
         // Availability is a property of the host, not of one API route: strip
         // the trailing protocol version segment exactly like inference's
         // `api_base` and GET the base address, so gateways that answer 404 on
@@ -106,6 +107,22 @@ pub async fn check_provider(
             }
         };
         let latency = started.elapsed().as_millis() as i64;
+        if selection.entry_id.is_some()
+            && response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        {
+            state
+                .proxies
+                .record(
+                    &state.store,
+                    &selection,
+                    false,
+                    latency,
+                    "proxy returned HTTP 407",
+                )
+                .await;
+            proxy_auth_failures += 1;
+            continue;
+        }
         let status_code = response.status().as_u16();
         let ok = http_status_succeeded(status_code, exempt_codes);
         let error = (!ok).then(|| format!("provider endpoint returned HTTP {status_code}"));
@@ -125,6 +142,11 @@ pub async fn check_provider(
             break;
         }
         last_error = error;
+    }
+    // A proxy challenge says nothing about the provider. Preserve any actual
+    // provider result from another address, or leave the monitor untouched.
+    if proxy_auth_failures == endpoints.len() {
+        return Ok(false);
     }
     let ok = last_error.is_none();
     let (_, changed) = state

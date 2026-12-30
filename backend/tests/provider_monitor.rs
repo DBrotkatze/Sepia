@@ -271,6 +271,27 @@ impl MonitorFixture {
         }
     }
 
+    async fn with_responses(statuses: &[StatusCode]) -> Self {
+        let mut router = Router::new();
+        for (index, &status) in statuses.iter().enumerate() {
+            router = router.route(
+                &format!("/probe-{index}"),
+                get(move || async move { status }),
+            );
+        }
+        let fixture = Self::new(router).await;
+        let endpoints = (0..statuses.len())
+            .map(|index| format!("{}/probe-{index}", fixture.provider.endpoint))
+            .collect::<Vec<_>>();
+        fixture
+            .state
+            .store
+            .sync_provider_endpoints(fixture.provider.id, &endpoints)
+            .await
+            .unwrap();
+        fixture
+    }
+
     async fn monitor(&self) -> ProviderMonitor {
         self.state
             .store
@@ -341,4 +362,93 @@ async fn rejected_proxy_connect_handshake_still_counts_against_proxy() {
     let health = fixture.health().await;
     assert_eq!(health.consecutive_failures, 2);
     assert!(health.cooldown_until.is_some());
+}
+
+#[tokio::test]
+async fn proxied_407_cools_proxy_and_skips_provider_even_when_exempt() {
+    let fixture =
+        MonitorFixture::with_responses(&[StatusCode::PROXY_AUTHENTICATION_REQUIRED]).await;
+
+    assert!(!fixture.check(&[407]).await);
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 2);
+    assert!(health.cooldown_until.is_some());
+    assert!(health.last_error.contains("407"));
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, "unknown");
+    assert_eq!(monitor.consecutive_failures, 0);
+    assert_eq!(monitor.consecutive_successes, 0);
+    assert!(monitor.last_checked_at.is_none());
+    assert!(
+        fixture
+            .state
+            .store
+            .provider_monitor_history(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn direct_407_obeys_provider_status_exemptions() {
+    let mut fixture =
+        MonitorFixture::with_responses(&[StatusCode::PROXY_AUTHENTICATION_REQUIRED]).await;
+    fixture.provider.proxy_pool_id = None;
+
+    assert!(fixture.check(&[]).await);
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, "offline");
+    assert!(monitor.last_error.contains("407"));
+    assert!(fixture.check(&[407]).await);
+    assert_eq!(fixture.monitor().await.status, "online");
+    assert_eq!(fixture.health().await.consecutive_failures, 1);
+}
+
+#[tokio::test]
+async fn proxied_503_and_200_clear_proxy_failures_and_set_provider_status() {
+    for (response, expected) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "offline"),
+        (StatusCode::OK, "online"),
+    ] {
+        let fixture = MonitorFixture::with_responses(&[response]).await;
+
+        assert!(fixture.check(&[]).await);
+        let health = fixture.health().await;
+        assert_eq!(health.consecutive_failures, 0);
+        assert!(health.cooldown_until.is_none());
+        assert_eq!(fixture.monitor().await.status, expected);
+    }
+}
+
+#[tokio::test]
+async fn proxy_407_continues_to_next_provider_address_after_cooldown() {
+    let fixture = MonitorFixture::with_responses(&[
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+        StatusCode::OK,
+    ])
+    .await;
+
+    assert!(fixture.check(&[]).await);
+    assert!(fixture.health().await.cooldown_until.is_some());
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, "online");
+    assert_eq!(monitor.consecutive_successes, 1);
+}
+
+#[tokio::test]
+async fn trailing_proxy_407_preserves_earlier_provider_failure() {
+    let fixture = MonitorFixture::with_responses(&[
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+    ])
+    .await;
+
+    assert!(fixture.check(&[]).await);
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, "offline");
+    assert!(monitor.last_error.contains("503"));
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 1);
+    assert!(health.last_error.contains("407"));
 }
