@@ -12,7 +12,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{
     connect_async,
@@ -27,6 +27,7 @@ use crate::{
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HANDSHAKE_FRAMES: usize = 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct RealtimeQuery {
@@ -250,10 +251,23 @@ pub async fn realtime_upgrade(
     let summary = SessionSummary::new(session_id, request_id, "generic".into(), model, provider.id);
     let summary = Arc::new(Mutex::new(summary));
     let path = upstream_path;
+    let activity = state.maintenance().track();
+    let handshake_timeout =
+        std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120) as u64);
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
-            run_session(state, socket, upstream_url, key, path, summary, guard)
+            run_session(
+                state,
+                socket,
+                upstream_url,
+                key,
+                path,
+                summary,
+                guard,
+                activity,
+                handshake_timeout,
+            )
         })
         .into_response()
 }
@@ -304,6 +318,8 @@ async fn run_session(
     _path: String,
     summary: Arc<Mutex<SessionSummary>>,
     guard: crate::lifecycle::RequestGuard,
+    _activity: crate::maintenance::Activity,
+    handshake_timeout: std::time::Duration,
 ) {
     let mut request = match upstream_url.as_str().into_client_request() {
         Ok(request) => request,
@@ -317,11 +333,62 @@ async fn run_session(
         return;
     };
     request.headers_mut().insert("authorization", value);
-    let upstream = match connect_async(request).await {
-        Ok((socket, _)) => socket,
-        Err(_) => {
-            finish_session(&state.store, &summary, guard, "upstream_handshake_failed").await;
-            return;
+    let (mut client_sink, mut client_stream) = client_socket.split();
+    let handshake = connect_async(request);
+    tokio::pin!(handshake);
+    let deadline = tokio::time::sleep(handshake_timeout);
+    tokio::pin!(deadline);
+    let mut queued = VecDeque::new();
+    let mut queued_bytes = 0usize;
+    let upstream = loop {
+        tokio::select! {
+            result = &mut handshake => {
+                match result {
+                    Ok((socket, _)) => break socket,
+                    Err(_) => {
+                        finish_session(&state.store, &summary, guard, "upstream_handshake_failed").await;
+                        return;
+                    }
+                }
+            }
+            _ = &mut deadline => {
+                finish_session(&state.store, &summary, guard, "upstream_handshake_timeout").await;
+                return;
+            }
+            message = client_stream.next() => {
+                let Some(message) = message else {
+                    finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
+                    return;
+                };
+                let message = match message {
+                    Ok(message) => message,
+                    Err(_) => {
+                        finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
+                        return;
+                    }
+                };
+                if matches!(message, axum::extract::ws::Message::Close(_)) {
+                    finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
+                    return;
+                }
+                let message_bytes = match &message {
+                    axum::extract::ws::Message::Text(text) => text.len(),
+                    axum::extract::ws::Message::Binary(bytes)
+                    | axum::extract::ws::Message::Ping(bytes)
+                    | axum::extract::ws::Message::Pong(bytes) => bytes.len(),
+                    axum::extract::ws::Message::Close(_) => 0,
+                };
+                queued_bytes = queued_bytes.saturating_add(message_bytes);
+                if queued_bytes > MAX_FRAME_BYTES {
+                    finish_session(&state.store, &summary, guard, "client_handshake_buffer_limit").await;
+                    return;
+                }
+                if queued.len() >= MAX_HANDSHAKE_FRAMES {
+                    finish_session(&state.store, &summary, guard, "client_handshake_frame_limit").await;
+                    return;
+                }
+                queued.push_back(message);
+            }
         }
     };
     {
@@ -330,7 +397,8 @@ async fn run_session(
     }
     let session_id = summary.lock().await.session_id.clone();
     let _ = state.store.open_realtime_session(&session_id).await;
-    let (mut client_sink, mut client_stream) = client_socket.split();
+    let mut client_stream =
+        futures_util::stream::iter(queued.into_iter().map(Ok)).chain(client_stream);
     let (mut upstream_sink, mut upstream_stream) = upstream.split();
     let shared = summary.clone();
     forward_session(

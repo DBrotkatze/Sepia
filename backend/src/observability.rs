@@ -167,6 +167,17 @@ fn database_tokens(value: u64) -> Result<i64, String> {
 }
 
 impl Store {
+    pub async fn recover_orphaned_realtime_sessions(&self) -> Result<u64, String> {
+        let result = sqlx::query(
+            "UPDATE realtime_sessions SET status = 'failed', close_reason = 'gateway_restarted', ended_at = ? WHERE status IN ('connecting', 'open')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn begin_realtime_session(
         &self,
         id: &str,
