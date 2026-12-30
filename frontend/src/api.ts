@@ -1,5 +1,6 @@
 import { splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from './key-policy.ts'
 import { readCache } from './read-cache.ts'
+import { parsePluginList } from './plugin-config.ts'
 import { requestPrivacy } from './privacy.ts'
 import { translations, type Language, type TranslationKey } from './i18n.ts'
 import { readBrowserSettings } from './settings.ts'
@@ -112,7 +113,7 @@ export function apiClient(fetcher: typeof fetch = fetch) {
     let body: unknown = {}
     if (text.trim()) {
       try {
-        body = JSON.parse(text)
+        body = response.ok && url === '/api/v1/plugins' ? parsePluginList(text) : JSON.parse(text)
       } catch {
         if (response.ok || response.headers.get('content-type')?.includes('application/json')) {
           throw new ApiError(`Gateway returned invalid JSON (${response.status})`, response.status)

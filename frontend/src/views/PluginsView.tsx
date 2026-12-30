@@ -12,15 +12,10 @@ import {
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
 import { api } from '../api'
-import { pluginConfigRequest } from '../plugin-config'
+import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
 import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
-
-type ConfigSchema = {
-  type?: string
-  properties?: Record<string, { type?: string; description?: string; default?: unknown }>
-}
 
 // How long to wait before reading the install job again.
 const INSTALL_POLL_MS = 1500
@@ -72,7 +67,7 @@ function ConfigEditor({ plugin, onClose }: { plugin: Plugin; onClose: () => void
     const outcome = pluginConfigRequest(plugin.config, properties, draft)
     if (!outcome) return
     if ('issue' in outcome) {
-      notify(t(outcome.issue))
+      notify(outcome.issue === 'pluginConfigIntegerInvalid' ? t(outcome.issue, { field: outcome.field }) : t(outcome.issue))
       return
     }
     setSaving(true)
