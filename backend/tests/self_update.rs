@@ -548,6 +548,7 @@ async fn failed_handoff_resumes_probing_and_reports_the_error() {
         proxies.clone(),
         operation,
         Default::default(),
+        store.maintenance().clone(),
     );
     let mut reported = false;
     for _ in 0..80 {
@@ -639,7 +640,12 @@ async fn handoff_selects_newer_staging_and_cleans_stale_versions() {
 
     stage_fixture(directory.path(), CURRENT_VERSION);
     assert!(self_update::handoff_target(directory.path()).is_none());
-    assert!(read_marker(directory.path()).is_some());
+    assert!(read_marker(directory.path()).is_none());
+    assert!(
+        updates_directory(directory.path())
+            .join(CURRENT_VERSION)
+            .is_dir()
+    );
 
     let mut older = current_version();
     older.minor = older.minor.saturating_sub(1);
@@ -1145,6 +1151,7 @@ async fn failed_handoff_resumes_the_original_tunnel_exit() {
         proxies.clone(),
         operation,
         Default::default(),
+        store.maintenance().clone(),
     );
     let mut failed = false;
     for _ in 0..100 {

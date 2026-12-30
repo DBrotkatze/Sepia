@@ -47,7 +47,13 @@ async fn main() -> Result<(), String> {
     if !switching
         && let Some((binary, assets)) = sepia_gateway::self_update::handoff_target(&directory)
     {
-        match sepia_gateway::self_update::validate_staged_binary(&binary, &assets, &directory).await
+        let expected = sepia_gateway::self_update::read_marker(&directory)
+            .map(|marker| marker.version)
+            .unwrap_or_default();
+        match sepia_gateway::self_update::validate_staged_binary(
+            &binary, &assets, &directory, &expected,
+        )
+        .await
         {
             Ok(()) => {
                 match sepia_gateway::self_update::restart_process(&binary, &assets, &directory) {
