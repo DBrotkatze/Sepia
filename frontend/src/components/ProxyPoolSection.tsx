@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
-import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxyRefreshJob, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
+import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiProxySubscription, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
@@ -13,8 +13,6 @@ import {
   mapProxyHealth,
   mapProxyPool,
   mapProxySubscription,
-  mapProxySubscriptionRefresh,
-  mapProxySubscriptionRefreshAnswer,
   proxyAddress,
   proxyCoolingDown,
   proxyEntryDraftFrom,
@@ -24,7 +22,6 @@ import {
   proxySubscriptionDraftFrom,
   proxySubscriptionFormats,
   proxySubscriptionRefreshProgress,
-  proxySubscriptionRefreshRunning,
   proxySubscriptionInput,
   proxySchemes,
   validateProxyEntryDraft,
@@ -40,6 +37,7 @@ import {
   type ProxySubscriptionDraft,
   type ProxySubscriptionRefresh,
 } from '../proxy-pool'
+import { createProxyRefreshTracker, runningProxyRefresh, type ProxyRefreshJobs } from '../proxy-refresh'
 
 const SUBSCRIPTION_REFRESH_POLL_MS = 1500
 
@@ -177,8 +175,7 @@ export function ProxyPoolSection() {
   const [entryForm, setEntryForm] = useState<{ poolId: number; entry: ProxyEntry | null } | null>(null)
   const [subscriptionForm, setSubscriptionForm] = useState<{ poolId: number; subscription: ProxySubscription | null } | null>(null)
   const [importForm, setImportForm] = useState<number | null>(null)
-  // The refresh jobs this console started, by subscription id, while they run.
-  const [refreshJobs, setRefreshJobs] = useState<Record<number, ProxySubscriptionRefresh>>({})
+  const [refreshJobs, setRefreshJobs] = useState<ProxyRefreshJobs>({})
   const load = async () => {
     try {
       const list = await api<ApiProxyPool[]>('/api/v1/proxy-pools')
@@ -244,90 +241,44 @@ export function ProxyPoolSection() {
     try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRemoved')) }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  // Reports how a refresh ended, once: a merged feed gives the refreshed
-  // toast and the same reloads as before, a failure its error (the row's
-  // lastError strip shows it too), a cancel just re-reads the entries.
   const settleRefresh = async (job: ProxySubscriptionRefresh) => {
-    try {
-      if (job.phase === 'cancelled') {
-        await loadEntries(job.poolId)
-        notify(t('proxySubscriptionRefreshCancelled'))
-      } else if (job.phase !== 'done' || !job.result) {
-        notify(job.error || t('proxySubscriptionRefreshFailed'))
-      } else {
-        await loadEntries(job.poolId)
-        await load()
-        notify(t('proxySubscriptionRefreshed'))
-      }
-    } finally {
-      setRefreshJobs((current) => {
-        const next = { ...current }
-        delete next[job.subscriptionId]
-        return next
-      })
+    if (job.phase === 'cancelled') {
+      await loadEntries(job.poolId)
+      notify(t('proxySubscriptionRefreshCancelled'))
+    } else if (job.phase !== 'done' || !job.result) {
+      notify(job.error || t('proxySubscriptionRefreshFailed'))
+    } else {
+      await loadEntries(job.poolId)
+      await load()
+      notify(t('proxySubscriptionRefreshed'))
     }
   }
-  // The polling effect outlives renders; it settles through the latest reporter.
+  // The tracker outlives renders and reports through the latest translations.
   const settleRefreshRef = useRef(settleRefresh)
   settleRefreshRef.current = settleRefresh
-  const trackRefresh = (job: ProxySubscriptionRefresh) => {
-    if (proxySubscriptionRefreshRunning(job)) setRefreshJobs((current) => ({ ...current, [job.subscriptionId]: job }))
-    else void settleRefreshRef.current(job)
-  }
-  const subscriptionRefreshPath = (poolId: number, subscriptionId: number) => `/api/v1/proxy-pools/${poolId}/subscriptions/${subscriptionId}/refresh`
-  const refreshSubscription = async (poolId: number, subscription: ProxySubscription) => {
-    try {
-      // The gateway runs the refresh as a job: the request answers at once and
-      // the effect below follows the progress. A gateway older than the job
-      // answers with the refreshed subscription itself.
-      const answer = await api<ApiProxyRefreshJob | ApiProxySubscription>(subscriptionRefreshPath(poolId, subscription.id), { method: 'POST' })
-      trackRefresh(mapProxySubscriptionRefreshAnswer(answer))
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
-  const cancelRefresh = async (job: ProxySubscriptionRefresh) => {
-    try { trackRefresh(mapProxySubscriptionRefresh(await api<ApiProxyRefreshJob>(subscriptionRefreshPath(job.poolId, job.subscriptionId), { method: 'DELETE' }))) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
-  // The jobs followed by the effect below, so unrelated renders do not restart it.
-  const refreshJobsRef = useRef(refreshJobs)
-  refreshJobsRef.current = refreshJobs
-  const followedRefreshes = Object.values(refreshJobs).filter(proxySubscriptionRefreshRunning).map((job) => job.subscriptionId).sort((a, b) => a - b).join(',')
-  // Follows every running refresh: one read at a time per job, the next one
-  // scheduled only after the last landed; stops on unmount and once no job runs.
+  const [refreshes] = useState(() => createProxyRefreshTracker({
+    request: api,
+    onChange: setRefreshJobs,
+    onSettled: (job) => settleRefreshRef.current(job),
+    notify,
+  }))
+  useEffect(() => refreshes.clear, [refreshes])
+
+  // Adding or removing a subscription must not invalidate another one's pending GET.
+  const refreshing = Object.values(refreshJobs).some(runningProxyRefresh)
   useEffect(() => {
-    if (!followedRefreshes) return
+    if (!refreshing) return
     let cancelled = false
-    let timer: number | undefined
     const follow = async () => {
-      await Promise.all(followedRefreshes.split(',').map(async (id) => {
-        const job = refreshJobsRef.current[Number(id)]
-        if (!job) return
-        try {
-          const next = mapProxySubscriptionRefresh(await api<ApiProxyRefreshJob>(subscriptionRefreshPath(job.poolId, job.subscriptionId)))
-          if (cancelled) return
-          if (proxySubscriptionRefreshRunning(next)) setRefreshJobs((current) => ({ ...current, [next.subscriptionId]: next }))
-          else void settleRefreshRef.current(next)
-        } catch (cause) {
-          if (cancelled) return
-          // The job can no longer be followed: free the row so it can be retried.
-          notify(cause instanceof Error ? cause.message : String(cause))
-          setRefreshJobs((current) => {
-            const next = { ...current }
-            delete next[job.subscriptionId]
-            return next
-          })
-        }
-      }))
+      await refreshes.poll()
       if (!cancelled) timer = window.setTimeout(follow, SUBSCRIPTION_REFRESH_POLL_MS)
     }
-    timer = window.setTimeout(follow, SUBSCRIPTION_REFRESH_POLL_MS)
+    let timer = window.setTimeout(follow, SUBSCRIPTION_REFRESH_POLL_MS)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-    // Re-armed only when the set of followed jobs changes; the ref above is read fresh.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [followedRefreshes])
+  }, [refreshes, refreshing])
   const now = Date.now()
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('proxyPoolServices')}</h3><p>{t('proxyPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setPoolEditing(null); setPoolFormOpen(true) }}><Plus size={14} />{t('proxyPoolAdd')}</button></div>
@@ -346,16 +297,17 @@ export function ProxyPoolSection() {
           <div className="proxy-pool-entries-head"><span className="proxy-subscriptions-title">{t('proxySubscriptionTitle')}<InfoTip size={12} text={t('proxySubscriptionHint')} /></span><button type="button" className="button text-button" onClick={() => setSubscriptionForm({ poolId: pool.id, subscription: null })}><Plus size={12} />{t('proxySubscriptionAdd')}</button></div>
           {(subscriptions[pool.id] || []).map((subscription) => {
             const refreshJob = refreshJobs[subscription.id]
-            const progress = refreshJob ? proxySubscriptionRefreshProgress(refreshJob) : null
+            const running = runningProxyRefresh(refreshJob)
+            const progress = running ? proxySubscriptionRefreshProgress(running) : null
             return <div className={`api-key-row proxy-entry-row ${subscription.enabled ? '' : 'is-disabled'}`} key={subscription.id}>
               <span className="key-icon"><Rss size={15} /></span>
               <div>
                 <strong><code>{subscription.urlMasked}</code></strong>
                 <span>{subscription.format} · {t('proxySubscriptionSummary', { imported: subscription.lastImported, skipped: subscription.lastSkipped })} · {subscription.lastRefreshedAt ? subscription.lastRefreshedAt.slice(0, 16).replace('T', ' ') : t('proxySubscriptionNever')}</span>
                 {subscription.lastError && <span className="proxy-entry-error">{subscription.lastError}</span>}
-                {refreshJob && progress && <span className="proxy-subscription-progress"><span>{t(progress.key, progress)}</span><button type="button" className="button text-button" onClick={() => void cancelRefresh(refreshJob)}>{t('proxySubscriptionRefreshCancel')}</button></span>}
+                {running && progress && <span className="proxy-subscription-progress"><span>{t(progress.key, progress)}</span><button type="button" className="button text-button" onClick={() => void refreshes.cancel(running)}>{t('proxySubscriptionRefreshCancel')}</button></span>}
               </div>
-              <button type="button" className="icon-button" disabled={Boolean(refreshJob)} onClick={() => void refreshSubscription(pool.id, subscription)} aria-label={t('proxySubscriptionRefreshNow')}><RefreshCw size={15} /></button>
+              <button type="button" className="icon-button" disabled={Boolean(refreshJob)} onClick={() => void refreshes.start(pool.id, subscription.id)} aria-label={t('proxySubscriptionRefreshNow')}><RefreshCw size={15} /></button>
               <Toggle checked={subscription.enabled} onChange={() => void toggleSubscription(pool.id, subscription)} label={t('toggleNamed', { name: subscription.urlMasked })} />
               <button type="button" className="icon-button" onClick={() => setSubscriptionForm({ poolId: pool.id, subscription })} aria-label={t('editNamed', { name: subscription.urlMasked })}><Pencil size={15} /></button>
               <button type="button" className="icon-button danger-icon" onClick={() => void removeSubscription(pool.id, subscription)} aria-label={t('deleteNamed', { name: subscription.urlMasked })}><Trash2 size={15} /></button>
