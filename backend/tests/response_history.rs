@@ -347,6 +347,64 @@ async fn response_input_items_paginate_without_ids_and_with_duplicate_ids() {
 }
 
 #[tokio::test]
+async fn retrying_a_deleted_tail_id_preserves_the_new_idless_item() {
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let root = format!("http://{address}/v1/conversations");
+    let message =
+        |content: &str| json!({"items":[{"type":"message","role":"user","content":content}]});
+    let conversation: Value = client
+        .post(&root)
+        .bearer_auth(&key)
+        .json(&message("old"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = format!("{root}/{}/items", conversation["id"].as_str().unwrap());
+    let list = async || {
+        let page: Value = client
+            .get(&url)
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["data"].as_array().unwrap().len(), 1);
+        page["data"][0].clone()
+    };
+    let old = list().await;
+    assert_eq!(old["content"], "old");
+    let old_url = format!("{url}/{}", old["id"].as_str().unwrap());
+    let delete_old = || client.delete(&old_url).bearer_auth(&key).send();
+    let deleted = delete_old().await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    assert_eq!(deleted.json::<Value>().await.unwrap(), old);
+
+    let appended = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&message("new"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appended.status(), 200);
+    let new = list().await;
+    assert_eq!(delete_old().await.unwrap().status(), 404);
+    assert_eq!(new["content"], "new");
+    assert_ne!(new["id"], old["id"]);
+    assert_eq!(list().await, new);
+}
+
+#[tokio::test]
 async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_row() {
     let (address, _store, key, _calls, _directory) = setup().await;
     let client = reqwest::Client::new();

@@ -100,11 +100,20 @@ fn failed_orphan_response_json(
 /// single public item; callers must report them instead of guessing a row.
 pub(crate) const AMBIGUOUS_CONVERSATION_ITEM: &str = "conversation item id is ambiguous";
 
+// A deleted tail position can be reused. Persist a fresh ID with the JSON and
+// item_id on insert, reserving position-based fallbacks for historical data.
+fn new_conversation_item_id() -> String {
+    format!("item_{}", uuid::Uuid::new_v4().simple())
+}
+
 fn synthetic_conversation_item_id(conversation: &str, position: i64) -> String {
     format!("item_{conversation}_{position}")
 }
 
-fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Result<Value, String> {
+fn conversation_item(
+    mut item: Value,
+    fallback_id: impl FnOnce() -> String,
+) -> Result<Value, String> {
     let object = item
         .as_object_mut()
         .ok_or("conversation items must be objects")?;
@@ -113,10 +122,7 @@ fn conversation_item(mut item: Value, conversation: &str, position: i64) -> Resu
         .and_then(Value::as_str)
         .is_none_or(str::is_empty)
     {
-        object.insert(
-            "id".into(),
-            synthetic_conversation_item_id(conversation, position).into(),
-        );
+        object.insert("id".into(), fallback_id().into());
     }
     Ok(item)
 }
@@ -573,7 +579,7 @@ impl super::Store {
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("INSERT INTO conversations (id,client_key_id,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?)").bind(&id).bind(client_key_id).bind(metadata.to_string()).bind(&now).bind(&now).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         for (position, item) in items.iter().enumerate() {
-            let item = conversation_item(item.clone(), &id, position as i64)?;
+            let item = conversation_item(item.clone(), new_conversation_item_id)?;
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(&id).bind(position as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut transaction).await.map_err(|e| e.to_string())?;
         }
         transaction.commit().await.map_err(|e| e.to_string())?;
@@ -658,7 +664,7 @@ impl super::Store {
         .map_err(|e| e.to_string())?
         .get(0);
         for (offset, item) in items.iter().enumerate() {
-            let item = conversation_item(item.clone(), id, next + offset as i64)?;
+            let item = conversation_item(item.clone(), new_conversation_item_id)?;
             sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -685,7 +691,7 @@ impl super::Store {
                 let position = row.get("position");
                 let item = serde_json::from_str(row.get::<&str, _>("item_json"))
                     .map_err(|error| error.to_string())?;
-                conversation_item(item, id, position)
+                conversation_item(item, || synthetic_conversation_item_id(id, position))
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
@@ -807,13 +813,16 @@ impl super::Store {
             serde_json::from_str(row.get::<&str, _>("item_json")).map_err(|e| e.to_string())?,
             &identity.public_id,
         )?;
-        let result =
-            sqlx::query("DELETE FROM conversation_items WHERE conversation_id=? AND position=?")
-                .bind(id)
-                .bind(position)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
+        // A concurrent delete and append can replace this position after lookup.
+        let result = sqlx::query(
+            "DELETE FROM conversation_items WHERE conversation_id=? AND position=? AND COALESCE(item_id,'')=?",
+        )
+        .bind(id)
+        .bind(position)
+        .bind(identity.stored_id.as_deref().unwrap_or_default())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         match result.rows_affected() {
             1 => Ok(Some(value)),
             0 => Ok(None),

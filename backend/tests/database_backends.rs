@@ -1000,7 +1000,7 @@ async fn backend_contract(backend: Backend) {
         .unwrap();
     assert_eq!(items.len(), 1);
     let first_item_id = items[0]["id"].as_str().unwrap().to_string();
-    assert_eq!(first_item_id, format!("item_{conversation_id}_0"));
+    assert!(first_item_id.starts_with("item_"));
 
     store
         .append_conversation_items(
@@ -1020,15 +1020,17 @@ async fn backend_contract(backend: Backend) {
         .unwrap()
         .unwrap();
     assert_eq!(items.len(), 2);
-    let second_item_id = format!("item_{conversation_id}_1");
-    assert_eq!(items[1]["id"].as_str(), Some(second_item_id.as_str()));
+    assert_eq!(items[0]["id"], first_item_id);
+    let second_item_id = items[1]["id"].as_str().unwrap().to_string();
+    assert!(second_item_id.starts_with("item_"));
+    assert_ne!(second_item_id, first_item_id);
     assert_eq!(
         items[1]["content"][0]["text"].as_str(),
         Some(large.as_str())
     );
 
-    // The cursor resolves the synthetic item id back to its position.
-    let after = store
+    // The persisted ID must resolve to the same cursor on another connection.
+    let after = reopened
         .conversation_items(client.id, &conversation_id, 10, false, Some(&first_item_id))
         .await
         .unwrap()
