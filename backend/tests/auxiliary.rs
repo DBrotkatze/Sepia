@@ -538,6 +538,174 @@ async fn auxiliary_failover_rotates_keys_and_skips_non_openai() {
     assert_eq!(paths[1], ("/v1/rerank".into(), "Bearer good-key".into()));
 }
 
+mod truncated_2xx {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn truncated_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let hits = posts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with("POST "));
+                // Drain the POST so the only failure is EOF inside the 200 body.
+                let length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap();
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                hits.fetch_add(1, Ordering::SeqCst);
+                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{";
+                stream.get_mut().write_all(reply).await.unwrap();
+                stream.get_mut().shutdown().await.unwrap();
+            }
+        });
+        (address, posts)
+    }
+
+    async fn check(path: &str, model: &str, body: Value, expected_status: u16) {
+        let (a, a_hits) = truncated_upstream().await;
+        let (b, b_hits) = upstream().await;
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("truncated.db");
+        let store = Store::connect(&db).await.unwrap();
+        let keys = KeyStore::testing();
+        let mut candidates = Vec::new();
+        for (name, endpoint) in [("truncated", a), ("healthy", b)] {
+            let provider = store
+                .create_provider(
+                    NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("http://{endpoint}/v1"),
+                        models: vec![model.into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    "good-key",
+                    &[],
+                    &keys,
+                )
+                .await
+                .unwrap();
+            candidates.push((provider.id, model.into()));
+        }
+        default_route(&store, candidates).await;
+        store.set_setting("max_attempts", &json!(2)).await.unwrap();
+        let plaintext = client_key(&store, vec!["*".into()]).await;
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}{path}"))
+            .bearer_auth(plaintext)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        let expected_retries = usize::from(expected_status == 200);
+        assert_eq!(b_hits.0.lock().unwrap().len(), expected_retries);
+        assert_eq!(response.status(), expected_status);
+        let body: Value = response.json().await.unwrap();
+        let requests = store.requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let attempts = store.attempts(&requests[0].id).await.unwrap();
+        assert_eq!(attempts.len(), 1 + expected_retries);
+        assert_eq!(
+            attempts[0].error.as_deref(),
+            Some("upstream body unavailable")
+        );
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let reserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quota_reservations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(reserved, 0);
+        if expected_status == 502 {
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("upstream task may already exist")
+            );
+            assert_eq!(requests[0].status, "failed");
+            assert_eq!(attempts[0].status, "failed");
+            let usage: (i64, i64, i64) = sqlx::query_as(
+                "SELECT SUM(requests), SUM(tokens), SUM(amount_micros) FROM quota_usage",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(usage, (1, 0, 0));
+        } else {
+            assert_eq!(body["data"][0]["embedding"], json!([0.1, 0.2]));
+            assert_eq!(requests[0].status, "success");
+            assert_eq!(attempts[0].status, "retry");
+            assert_eq!(attempts[1].status, "success");
+        }
+    }
+
+    #[tokio::test]
+    async fn videos_are_not_resubmitted() {
+        check(
+            "/v1/videos",
+            "sora-2",
+            json!({"model":"sora-2","prompt":"a cat"}),
+            502,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn video_generations_are_not_resubmitted() {
+        check(
+            "/v1/video/generations",
+            "sora-2",
+            json!({"model":"sora-2","prompt":"a cat"}),
+            502,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn suno_is_not_resubmitted() {
+        check(
+            "/suno/submit/music",
+            "suno_music",
+            json!({"prompt":"a song","mv":"chirp-v4"}),
+            502,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn embeddings_retry_the_next_provider() {
+        check(
+            "/v1/embeddings",
+            "text-embedding-3-small",
+            json!({"model":"text-embedding-3-small","input":"hi"}),
+            200,
+        )
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn terminal_upstream_error_passes_through_verbatim() {
     let (upstream, _hits) = upstream().await;
