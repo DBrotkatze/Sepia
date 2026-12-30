@@ -1,3 +1,4 @@
+import { plazaSyncReportPhase } from '../plazaSyncReportPhase'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
@@ -255,12 +256,13 @@ export function PlazaView() {
   // Reports how a metadata sync ended, once: an applied catalog gives the same
   // summary as before and re-reads the lists it changed, anything else says why.
   const settleMetadataSync = async (job: MetadataSyncJob) => {
-    if (job.phase === 'cancelled') {
+    const result = job.result
+    const phase = plazaSyncReportPhase(job.phase, result)
+    if (phase === 'cancelled') {
       notify(t('plazaSyncCancelled'))
       return
     }
-    const result = job.result
-    if (job.phase !== 'done' || !result) {
+    if (phase !== 'done' || !result) {
       notify(job.error || t('plazaSyncFailed'))
       return
     }
