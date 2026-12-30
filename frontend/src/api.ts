@@ -303,7 +303,9 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
     const enteredKeys = entered.filter((key) => key.endpointId === entry.id)
     return { id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
   })
-  return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: endpoints[0]?.key_models || [], endpoints }
+  // On PUT, top-level scopes apply to every address with a matching key.
+  const keyModels = removedKeyIds !== undefined && endpoints.length > 1 ? [] : endpoints[0]?.key_models || []
+  return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: keyModels, endpoints }
 }
 // Scope edits of already-stored keys are matched by stored key id, never by
 // draft position: adding or removing keys shifts positions and would otherwise
