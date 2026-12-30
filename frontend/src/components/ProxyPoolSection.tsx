@@ -220,8 +220,16 @@ export function ProxyPoolSection() {
       await load()
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
+  // A deleted subscription takes its refresh job with it: the gateway no
+  // longer lists it, so the row stops following it instead of reporting a
+  // job that cannot be read.
+  const forgetRefreshes = (subscriptionIds: number[]) => setRefreshJobs((current) => {
+    const next = { ...current }
+    for (const id of subscriptionIds) delete next[id]
+    return next
+  })
   const removePool = async (pool: ProxyPool) => {
-    try { await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' }); await load(); notify(t('proxyPoolRemoved')) }
+    try { await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' }); forgetRefreshes(Object.values(refreshJobs).filter((job) => job.poolId === pool.id).map((job) => job.subscriptionId)); await load(); notify(t('proxyPoolRemoved')) }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const toggleEntry = async (poolId: number, entry: ProxyEntry) => {
@@ -241,7 +249,7 @@ export function ProxyPoolSection() {
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const removeSubscription = async (poolId: number, subscription: ProxySubscription) => {
-    try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRemoved')) }
+    try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'DELETE' }); forgetRefreshes([subscription.id]); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRemoved')) }
     catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   // Reports how a refresh ended, once: a merged feed gives the refreshed

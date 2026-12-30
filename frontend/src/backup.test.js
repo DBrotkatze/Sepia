@@ -8,6 +8,10 @@ const {
   activeChecks,
   checkActive,
   checkPhaseKey,
+  activeCreation,
+  createActive,
+  createPhaseKey,
+  settledCreate,
   errorNotice,
   finishedChecks,
   finishedUploads,
@@ -389,6 +393,44 @@ test('pending records and the ones that just finished are told apart', () => {
   assert.equal(uploadProgress(2048, 1024), 100)
   assert.equal(uploadProgress(0, 1024), 0)
   assert.equal(uploadProgress(512, 0), 0)
+})
+
+test('the listing carries the backups being created, their phases and their outcomes', () => {
+  // No creation of this gateway process: nothing is being created.
+  assert.deepEqual(parseBackupStatus({}).creations, [])
+  assert.deepEqual(parseBackupStatus({ creations: null }).creations, [])
+  assert.deepEqual(parseBackupStatus({ creations: [{ phase: 'done' }, null] }).creations, [])
+  assert.equal(createActive(null), false)
+  const running = { started_at: '2026-12-30T06:00:00Z', phase: 'snapshotting', record_id: null, error: null }
+  const parsed = parseBackupStatus({ creations: [running] })
+  assert.deepEqual(parsed.creations, [{ started_at: '2026-12-30T06:00:00Z', phase: 'snapshotting', record_id: '', error: '' }])
+  assert.equal(createActive(parsed.creations[0]), true)
+  assert.equal(createActive({ started_at: 'x', phase: 'archiving', record_id: '', error: '' }), true)
+  assert.equal(createActive({ started_at: 'x', phase: 'done', record_id: 'a', error: '' }), false)
+  assert.equal(createActive({ started_at: 'x', phase: 'failed', record_id: '', error: 'why' }), false)
+  // At most one backup runs at a time: the running one is found among the ended ones.
+  const ended = { started_at: '2026-12-30T05:00:00Z', phase: 'done', record_id: 'backup-0', error: null }
+  assert.equal(activeCreation([ended, parsed.creations[0]]), parsed.creations[0])
+  assert.equal(activeCreation([ended]), null)
+  assert.equal(activeCreation([]), null)
+  assert.equal(createPhaseKey('archiving'), 'backupCreatingArchiving')
+  assert.equal(createPhaseKey('snapshotting'), 'backupCreatingSnapshotting')
+
+  const record = { id: 'backup-1', created_at: '2026-12-30T06:00:01Z', remote: 'pending', remotes: [], error: '' }
+  const listed = (creations, backups = [record]) => parseBackupStatus({ creations, backups })
+  // The creation the console started is recognised by the start the gateway
+  // answered with, among the other ones it listed; one the listing does not
+  // carry (the gateway restarted) is never taken for it.
+  const same = { started_at: '2026-12-30T06:00:00Z', phase: 'done', record_id: 'backup-1', error: null }
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([ended, same])), { state: 'created', record: parseBackupRecord(record) })
+  assert.deepEqual(settledCreate('2026-12-30T05:59:00Z', listed([ended, same])), { state: 'interrupted' })
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([])), { state: 'interrupted' })
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([running])), { state: 'running' })
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([{ started_at: '2026-12-30T06:00:00Z', phase: 'failed', record_id: null, error: 'backup directory unavailable' }])), { state: 'failed', error: 'backup directory unavailable' })
+  // A job that ended without naming a record is a failure as well.
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([{ started_at: '2026-12-30T06:00:00Z', phase: 'done', record_id: null, error: null }])), { state: 'failed', error: '' })
+  // A record the listing no longer carries still counts as created.
+  assert.deepEqual(settledCreate('2026-12-30T06:00:00Z', listed([same], [])), { state: 'created', record: null })
 })
 
 test('a failure notice is translated when the gateway named a known reason', () => {

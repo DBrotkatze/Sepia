@@ -604,8 +604,9 @@ pub async fn relay(
             );
         }
     };
+    // Answered like an unknown key: the response must not say the key exists.
     if !Store::ip_allowed(&policy, peer) {
-        return error(StatusCode::FORBIDDEN, "client IP is not allowed");
+        return error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
     let initial_model = path.map(|path| path.0).unwrap_or("").to_string();
     let request_id = match if let Some(lifecycle) = &response_state {

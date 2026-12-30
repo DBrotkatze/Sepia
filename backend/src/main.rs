@@ -214,7 +214,12 @@ async fn start_gateway(
     sepia_gateway::restore::finish_restore(directory)?;
     let store = sepia_gateway::Store::connect_url(&db_settings::resolve_url(&config, directory)?)
         .await
-        .map_err(|_| "database connection or schema initialization failed")?;
+        .map_err(|error| {
+            format!(
+                "database connection or schema initialization failed: {}",
+                db_settings::sanitize_error(&error)
+            )
+        })?;
     store.verify_keystore(&keys).await?;
     store
         .recover_orphaned_requests()

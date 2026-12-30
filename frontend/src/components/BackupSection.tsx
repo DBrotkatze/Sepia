@@ -11,7 +11,9 @@ import {
   backupRemotePath,
   canDeleteBackup,
   checkActive,
+  activeCreation,
   checkPhaseKey,
+  createPhaseKey,
   errorNotice,
   finishedChecks,
   finishedUploads,
@@ -28,6 +30,7 @@ import {
   remoteSummaryKey,
   remoteTargetLabel,
   scheduleDraft,
+  settledCreate,
   validateRemoteDraft,
   type BackupIssue,
   type BackupRecord,
@@ -75,6 +78,10 @@ export function BackupSection() {
   // Archive checks started in this session; the gateway runs them in the
   // background and the status listing reports how each one ends.
   const watchedChecks = useRef<WatchedCheck[]>([])
+  // The start of the backup this session created whose local stage had not
+  // ended when the create request answered; the listing reports its phases
+  // and how it ends.
+  const watchedCreate = useRef<string | null>(null)
 
   // `keepDrafts` re-reads the list after an action without discarding edits the
   // operator typed into the schedule or destination forms.
@@ -85,6 +92,7 @@ export function BackupSection() {
       setStatus(next)
       watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
       watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
+      watchedCreate.current = settleCreate(watchedCreate.current, next)
       if (!keepDrafts) setDraft(scheduleDraft(next.config))
       setStatusError('')
     } catch (cause) {
@@ -99,13 +107,13 @@ export function BackupSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // While any record's copies are uploading, or a check is running, the list
-  // is re-read every two seconds. The next read is scheduled only after the
-  // previous one has landed (each read replaces `status`), so reads never
-  // overlap and the polling stops by itself, and on unmount, when nothing
-  // is pending.
+  // While a backup is being created, any record's copies are uploading, or a
+  // check is running, the list is re-read every two seconds. The next read
+  // is scheduled only after the previous one has landed (each read replaces
+  // `status`), so reads never overlap and the polling stops by itself, and
+  // on unmount, when nothing is pending.
   useEffect(() => {
-    if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0)) return
+    if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0 && !activeCreation(status.creations))) return
     const timer = window.setTimeout(() => void loadStatus(true), 2000)
     return () => window.clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -238,18 +246,41 @@ export function BackupSection() {
     return watched.filter((id) => pending.has(id))
   }
 
+  // Reports a backup whose archive now exists: its copies may still be
+  // running, in which case the polling above reports how they end.
+  const reportCreated = (record: BackupRecord | null) => {
+    if (!record) {
+      notify(t('backupCreated'))
+      return
+    }
+    const failure = remoteFailures(record) || record.error
+    if (record.remote === 'pending') {
+      notify(t('backupCreatedRemotePending'))
+      watchedUploads.current = [...watchedUploads.current, record.id]
+    } else if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
+    else if (record.remote === 'failed') notify(t('backupCreatedRemoteFailed', { error: failure }))
+    else notify(t('backupCreated'))
+  }
+
+  // Reports how the creation this session started ended, once the listing
+  // shows it ended; keeps watching while its local stage runs.
+  const settleCreate = (startedAt: string | null, next: BackupStatus) => {
+    if (!startedAt) return null
+    const settled = settledCreate(startedAt, next)
+    switch (settled.state) {
+      case 'running': return startedAt
+      case 'interrupted': notify(t('backupCreateInterrupted')); return null
+      case 'failed': notify(t('backupCreateFailed', { error: settled.error })); return null
+      case 'created': reportCreated(settled.record); return null
+    }
+  }
+
+  // The request only starts the backup; the gateway writes the archive in
+  // the background and the list shows the job's phase, then its record.
   const createNow = (includeBodies: boolean) =>
     run('create', async () => {
-      const record = await api<BackupRecord>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
-      const failure = remoteFailures(record) || record.error
-      if (record.remote === 'pending') {
-        // The archive exists; its copies continue in the gateway and the
-        // polling above reports how they end.
-        notify(t('backupCreatedRemotePending'))
-        watchedUploads.current = [...watchedUploads.current, record.id]
-      } else if (record.remote === 'partial') notify(t('backupCreatedRemotePartial', { error: failure }))
-      else if (record.remote === 'failed') notify(t('backupCreatedRemoteFailed', { error: failure }))
-      else notify(t('backupCreated'))
+      const answer = await api<{ create?: { started_at?: string } }>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
+      if (answer.create?.started_at) watchedCreate.current = answer.create.started_at
       await loadStatus(true)
     })
 
@@ -312,6 +343,10 @@ export function BackupSection() {
     })
 
   const locked = busy !== null
+  // The backup this gateway process is writing right now, if any: at most
+  // one runs at a time.
+  const creating = activeCreation(status?.creations ?? [])
+  const creationRunning = creating !== null
   return (
     <>
       <section className="settings-card glass-panel">
@@ -487,11 +522,11 @@ export function BackupSection() {
             <div className="backup-list-head">
               <h4>{t('backupListTitle')}</h4>
               <div className="database-actions">
-                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={locked || !status.configured}>
-                  {busy === 'create' && <LoaderCircle className="spin" size={14} />}
+                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={locked || creationRunning || !status.configured}>
+                  {(busy === 'create' || creationRunning) && <LoaderCircle className="spin" size={14} />}
                   {t('backupNow')}
                 </button>
-                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={locked || !status.configured}>
+                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={locked || creationRunning || !status.configured}>
                   {t('backupNowWithoutBodies')}
                 </button>
                 <button type="button" className="button secondary" onClick={() => setRestoring({ mode: 'import' })} disabled={locked}>
@@ -504,6 +539,11 @@ export function BackupSection() {
                 </button>
               </div>
             </div>
+            {creating && (
+              <p className="setting-note" role="status">
+                {t(createPhaseKey(creating.phase))}
+              </p>
+            )}
             <div className="backup-verify-row">
               <Field
                 label={t('backupVerifyPhrase')}

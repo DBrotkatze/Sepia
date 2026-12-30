@@ -6,7 +6,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, any::AnyPoolOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -159,6 +159,16 @@ pub struct ProviderKeyInfo {
     pub id: i64,
     pub models: Option<Vec<String>>,
     pub endpoint_id: Option<i64>,
+}
+/// The keys, mode, addresses, model-sync state and monitor state that the
+/// provider list shows next to every provider, each read once for all
+/// providers and grouped by provider id.
+pub struct ProviderListDetails {
+    pub keys: HashMap<i64, Vec<ProviderKeyInfo>>,
+    pub modes: HashMap<i64, String>,
+    pub endpoints: HashMap<i64, Vec<ProviderEndpoint>>,
+    pub sync_states: HashMap<i64, (bool, Option<String>, String)>,
+    pub monitors: HashMap<i64, ProviderMonitor>,
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ProviderMonitor {
@@ -380,6 +390,81 @@ pub struct Store {
     /// Lets one retention sweep run at a time (`enforce_retention`).
     pub(crate) retention_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// Runs `migrations` before the gateway listens, naming in the log each
+/// upgrade migration it applies and how long that one took: an index build
+/// or a column type change on a large table can keep the gateway from
+/// listening for a while, and the log is the only place that time is
+/// accounted for.
+async fn migrate(
+    pool: &crate::database::DatabasePool,
+    migrations: &sqlx::migrate::Migrator,
+) -> Result<(), String> {
+    use sqlx::migrate::Migrate;
+
+    /// Every applied migration as `(version, execution time in nanoseconds)`.
+    /// The table is created first, as the migrator itself does, so a database
+    /// without it yet reads as nothing applied.
+    async fn applied(pool: &crate::database::DatabasePool) -> Result<Vec<(i64, i64)>, String> {
+        let mut connection = pool.raw().acquire().await.map_err(|e| e.to_string())?;
+        connection
+            .ensure_migrations_table()
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = sqlx::query("SELECT version, execution_time FROM _sqlx_migrations")
+            .fetch_all(pool.raw())
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let version: i64 = row.get("version");
+                let nanoseconds: i64 = row.get("execution_time");
+                (version, nanoseconds)
+            })
+            .collect())
+    }
+
+    let before = applied(pool).await?;
+    let pending: Vec<(i64, String)> = migrations
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .filter(|migration| {
+            !before
+                .iter()
+                .any(|(version, _)| *version == migration.version)
+        })
+        .map(|migration| (migration.version, migration.description.to_string()))
+        .collect();
+    if !pending.is_empty() {
+        if before.is_empty() {
+            println!("creating the database schema: {} migrations", pending.len());
+        } else {
+            for (version, description) in &pending {
+                println!("applying database migration {version} ({description})");
+            }
+        }
+    }
+    migrations
+        .run(pool.raw())
+        .await
+        .map_err(|e| e.to_string())?;
+    if before.is_empty() {
+        return Ok(());
+    }
+    let after = applied(pool).await?;
+    for (version, description) in pending {
+        match after.iter().find(|(done, _)| *done == version) {
+            Some((_, nanoseconds)) => println!(
+                "database migration {version} ({description}) applied in {:.1}s",
+                *nanoseconds as f64 / 1_000_000_000.0
+            ),
+            None => println!("database migration {version} ({description}) applied"),
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn acquire_instance_lock(
         &self,
@@ -442,32 +527,19 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         let pool = crate::database::DatabasePool::new(pool, kind);
-        match kind {
-            crate::database::DatabaseKind::Sqlite => {
-                crate::MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            crate::database::DatabaseKind::Postgres => {
-                crate::POSTGRES_MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            crate::database::DatabaseKind::MySql => {
-                crate::MYSQL_MIGRATIONS
-                    .run(pool.raw())
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        let migrations = match kind {
+            crate::database::DatabaseKind::Sqlite => &crate::MIGRATIONS,
+            crate::database::DatabaseKind::Postgres => &crate::POSTGRES_MIGRATIONS,
+            crate::database::DatabaseKind::MySql => &crate::MYSQL_MIGRATIONS,
+        };
+        migrate(&pool, migrations).await?;
         Ok(Self {
             pool,
             rollup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             retention_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
+
     pub async fn verify_keystore(&self, keys: &KeyStore) -> Result<(), String> {
         let marker = sqlx::query("SELECT nonce, ciphertext FROM keystore_metadata WHERE id = 1")
             .fetch_optional(&self.pool)
@@ -1102,6 +1174,7 @@ impl Store {
         enabled: bool,
         group: &str,
     ) -> Result<Provider, String> {
+        self.ensure_channel_group(group).await?;
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let id = self
             .insert_provider_tx(&mut transaction, input, keys, key_store, enabled, group)
@@ -1129,6 +1202,7 @@ impl Store {
                 input.plugin_id.as_deref(),
             )?;
         }
+        self.ensure_channel_group(options.group).await?;
         let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
         let id = self
             .insert_provider_tx(
@@ -1261,25 +1335,30 @@ impl Store {
     }
     pub async fn providers(&self) -> Result<Vec<Provider>, String> {
         let rows = sqlx::query("SELECT p.id, p.name, p.protocol, p.endpoint, p.group_id, p.enabled, p.plugin_id, p.headers, p.param_replace, p.prompt_replace, p.param_defaults, p.proxy_pool_id, COUNT(k.id) key_count FROM providers p LEFT JOIN provider_keys k ON k.provider_id = p.id AND k.disabled = 0 WHERE p.deleting_at IS NULL GROUP BY p.id ORDER BY p.id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
-        let mut providers = Vec::new();
+        // Every provider's models in one read, grouped by provider in model
+        // order, instead of one read per provider.
+        let mut models: HashMap<i64, Vec<String>> = HashMap::with_capacity(rows.len());
+        for row in sqlx::query(
+            "SELECT provider_id, model FROM provider_models ORDER BY provider_id, model",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?
+        {
+            models
+                .entry(row.get("provider_id"))
+                .or_default()
+                .push(row.get("model"));
+        }
+        let mut providers = Vec::with_capacity(rows.len());
         for row in rows {
-            let id = row.get("id");
-            let models = sqlx::query(
-                "SELECT model FROM provider_models WHERE provider_id = ? ORDER BY model",
-            )
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|r| r.get("model"))
-            .collect();
+            let id: i64 = row.get("id");
             providers.push(Provider {
                 id,
                 name: row.get("name"),
                 protocol: ProviderProtocol::parse(row.get("protocol"))?,
                 endpoint: row.get("endpoint"),
-                models,
+                models: models.remove(&id).unwrap_or_default(),
                 key_count: row.get("key_count"),
                 group_id: row.get("group_id"),
                 enabled: row.get("enabled"),
@@ -1295,7 +1374,7 @@ impl Store {
         }
         Ok(providers)
     }
-    fn default_provider_monitor(provider_id: i64) -> ProviderMonitor {
+    pub(crate) fn default_provider_monitor(provider_id: i64) -> ProviderMonitor {
         ProviderMonitor {
             provider_id,
             enabled: false,
@@ -1803,6 +1882,7 @@ impl Store {
                 crate::updates::validate_provider_endpoint(&endpoint.endpoint, input.plugin_id)?;
             }
         }
+        self.check_provider_group(id, input.group).await?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
@@ -1846,6 +1926,31 @@ impl Store {
         }
         // Reconcile addresses first so a removed key cannot be replaced and a
         // newly inserted duplicate is visible in the same transaction.
+        // The replacement checks and the model scopes below read one copy of
+        // the provider's keys, each decrypted once: replacing many keys no
+        // longer rescans and decrypts the whole address for every one of
+        // them while the write transaction is open.
+        let mut stored: Vec<(i64, i64, Zeroizing<String>)> = Vec::new();
+        if !replacements.is_empty() || !key_scopes.is_empty() {
+            let rows = sqlx::query(
+                "SELECT id, endpoint_id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
+            )
+            .bind(id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            for row in rows {
+                let endpoint_id: Option<i64> = row.get("endpoint_id");
+                stored.push((
+                    row.get("id"),
+                    endpoint_id.unwrap_or(0),
+                    key_store.decrypt(
+                        &row.get::<String, _>("nonce"),
+                        &row.get::<String, _>("ciphertext"),
+                    )?,
+                ));
+            }
+        }
         let mut replaced = HashSet::new();
         for change in replacements {
             let secret = change.secret.trim();
@@ -1855,45 +1960,39 @@ impl Store {
             {
                 return Err("invalid provider key replacement".into());
             }
-            let rows = sqlx::query("SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ? AND COALESCE(endpoint_id, 0) = (SELECT COALESCE(endpoint_id, 0) FROM provider_keys WHERE id = ? AND provider_id = ?)")
-                .bind(id).bind(change.key_id).bind(id).fetch_all(&mut tx).await.map_err(|e| e.to_string())?;
-            if rows.is_empty() {
-                return Err("provider key address was removed".into());
-            }
-            for row in rows {
-                if row.get::<i64, _>("id") != change.key_id
-                    && key_store
-                        .decrypt(row.get("nonce"), row.get("ciphertext"))?
-                        .as_str()
-                        == secret
-                {
-                    return Err("duplicate provider key on this address".into());
-                }
+            let address = match stored
+                .iter()
+                .find(|(key_id, _, _)| *key_id == change.key_id)
+            {
+                Some((_, address, _)) => *address,
+                None => return Err("provider key address was removed".into()),
+            };
+            if stored.iter().any(|(key_id, endpoint_id, existing)| {
+                *key_id != change.key_id && *endpoint_id == address && existing.as_str() == secret
+            }) {
+                return Err("duplicate provider key on this address".into());
             }
             let (nonce, ciphertext) = key_store.encrypt(secret)?;
             sqlx::query("UPDATE provider_keys SET nonce = ?, ciphertext = ? WHERE provider_id = ? AND id = ?")
                 .bind(nonce).bind(ciphertext).bind(id).bind(change.key_id).execute(&mut tx).await.map_err(|e| e.to_string())?;
+            if let Some((_, _, existing)) = stored
+                .iter_mut()
+                .find(|(key_id, _, _)| *key_id == change.key_id)
+            {
+                *existing = Zeroizing::new(secret.to_string());
+            }
         }
         if !key_scopes.is_empty() {
-            let keys = sqlx::query(
-                "SELECT id, nonce, ciphertext FROM provider_keys WHERE provider_id = ?",
-            )
-            .bind(id)
-            .fetch_all(&mut tx)
-            .await
-            .map_err(|e| e.to_string())?;
-            for row in keys {
-                let secret = key_store.decrypt(
-                    &row.get::<String, _>("nonce"),
-                    &row.get::<String, _>("ciphertext"),
-                )?;
-                if let Some((_, models)) = key_scopes
-                    .iter()
-                    .find(|(key, _)| key.as_str() == secret.as_str())
-                {
+            // The first scope listed for a secret is the one that applies.
+            let mut scopes = std::collections::HashMap::with_capacity(key_scopes.len());
+            for (secret, models) in key_scopes {
+                scopes.entry(secret.as_str()).or_insert(models.as_slice());
+            }
+            for (key_id, _, secret) in &stored {
+                if let Some(models) = scopes.get(secret.as_str()) {
                     sqlx::query("UPDATE provider_keys SET models = ? WHERE id = ?")
                         .bind(serde_json::to_string(models).map_err(|e| e.to_string())?)
-                        .bind(row.get::<i64, _>("id"))
+                        .bind(*key_id)
                         .execute(&mut tx)
                         .await
                         .map_err(|e| e.to_string())?;
@@ -2224,13 +2323,118 @@ impl Store {
             })
             .collect()
     }
+    /// Every provider's enabled keys by provider id, each list in key order.
+    pub async fn provider_keys_map(&self) -> Result<HashMap<i64, Vec<ProviderKeyInfo>>, String> {
+        let rows = sqlx::query("SELECT provider_id, id, models, endpoint_id FROM provider_keys WHERE disabled = 0 ORDER BY provider_id, id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut keys: HashMap<i64, Vec<ProviderKeyInfo>> = HashMap::new();
+        for row in rows {
+            let models: Option<String> = row.get("models");
+            keys.entry(row.get("provider_id"))
+                .or_default()
+                .push(ProviderKeyInfo {
+                    id: row.get("id"),
+                    endpoint_id: row.get("endpoint_id"),
+                    models: models
+                        .map(|models| serde_json::from_str(&models))
+                        .transpose()
+                        .map_err(|e| e.to_string())?,
+                });
+        }
+        Ok(keys)
+    }
+
+    /// Every provider's channel mode by provider id.
+    pub async fn provider_modes(&self) -> Result<HashMap<i64, String>, String> {
+        sqlx::query("SELECT id, mode FROM providers")
+            .fetch_all(&self.pool)
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| (row.get("id"), row.get("mode")))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// Every provider's addresses by provider id, each list in address order.
+    pub async fn provider_endpoints_map(
+        &self,
+    ) -> Result<HashMap<i64, Vec<ProviderEndpoint>>, String> {
+        let rows = sqlx::query("SELECT provider_id, id, endpoint FROM provider_endpoints ORDER BY provider_id, position, id")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut endpoints: HashMap<i64, Vec<ProviderEndpoint>> = HashMap::new();
+        for row in rows {
+            endpoints
+                .entry(row.get("provider_id"))
+                .or_default()
+                .push(ProviderEndpoint {
+                    id: row.get("id"),
+                    endpoint: row.get("endpoint"),
+                });
+        }
+        Ok(endpoints)
+    }
+
+    /// Every stored model-sync state by provider id; a provider without a
+    /// row is missing from the map.
+    pub async fn provider_model_sync_states(
+        &self,
+    ) -> Result<HashMap<i64, (bool, Option<String>, String)>, String> {
+        // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
+        let rows = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
+            "SELECT provider_id, CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync"
+        } else {
+            "SELECT provider_id, enabled, last_attempt_at, last_error FROM provider_model_sync"
+        })
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get("provider_id"),
+                    (
+                        row.get("enabled"),
+                        row.get("last_attempt_at"),
+                        row.get("last_error"),
+                    ),
+                )
+            })
+            .collect())
+    }
+
+    /// [`Self::provider_list_details`] in one call: one read per table.
+    pub async fn provider_list_details(&self) -> Result<ProviderListDetails, String> {
+        Ok(ProviderListDetails {
+            keys: self.provider_keys_map().await?,
+            modes: self.provider_modes().await?,
+            endpoints: self.provider_endpoints_map().await?,
+            sync_states: self.provider_model_sync_states().await?,
+            monitors: self
+                .provider_monitors()
+                .await?
+                .into_iter()
+                .map(|monitor| (monitor.provider_id, monitor))
+                .collect(),
+        })
+    }
+
     pub async fn provider_model_sync_state(
         &self,
         provider_id: i64,
     ) -> Result<(bool, Option<String>, String), String> {
-        let row = sqlx::query(
-            "SELECT enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?",
-        )
+        // SQLx Any cannot decode MySQL TINYINT(1). Keep the alias for normalize_row.
+        let row = sqlx::query(if self.pool.kind() == crate::database::DatabaseKind::MySql {
+            "SELECT CAST(enabled AS SIGNED) AS enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?"
+        } else {
+            "SELECT enabled, last_attempt_at, last_error FROM provider_model_sync WHERE provider_id = ?"
+        })
         .bind(provider_id)
         .fetch_optional(&self.pool)
         .await

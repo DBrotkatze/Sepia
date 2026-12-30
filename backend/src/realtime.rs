@@ -128,8 +128,9 @@ pub async fn realtime_upgrade(
             );
         }
     };
+    // Answered like an unknown key: the response must not say the key exists.
     if !crate::Store::ip_allowed(&policy, peer) {
-        return error(StatusCode::FORBIDDEN, "client IP is not allowed");
+        return error(StatusCode::UNAUTHORIZED, "invalid API key");
     }
     let model = query
         .model

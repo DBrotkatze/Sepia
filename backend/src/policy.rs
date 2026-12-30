@@ -294,6 +294,7 @@ impl Store {
         Ok(())
     }
     pub async fn set_provider_group(&self, provider_id: i64, group_id: &str) -> Result<(), String> {
+        self.ensure_channel_group(group_id).await?;
         sqlx::query("UPDATE providers SET group_id = ? WHERE id = ?")
             .bind(group_id)
             .bind(provider_id)

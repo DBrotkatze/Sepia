@@ -1089,3 +1089,54 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
         .unwrap();
     assert_eq!(finished["phase"], "done");
 }
+#[tokio::test]
+async fn concurrent_syncs_of_one_provider_probe_its_keys_once() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let probes = Arc::new(AtomicUsize::new(0));
+    let upstream_probes = probes.clone();
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(move || {
+            let probes = upstream_probes.clone();
+            async move {
+                probes.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"data":[{"id":"synced-model"}]}))
+            }
+        }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("model-sync-concurrent-starts.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "concurrent".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["synced-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "concurrent-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    // Started together, as the hourly sweep and a manual sync that both find
+    // no running job: one of them probes, the other waits for that job.
+    let (first, second) = tokio::join!(
+        sepia_gateway::model_sync::sync_provider(&state, provider.id),
+        sepia_gateway::model_sync::sync_provider(&state, provider.id),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+}

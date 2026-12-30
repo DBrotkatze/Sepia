@@ -117,6 +117,86 @@ async fn provider_patch_rolls_back_metadata_and_pruning_when_endpoint_sync_fails
 }
 
 #[tokio::test]
+async fn provider_writes_assign_only_a_channel_group_that_exists() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("provider-channel-groups.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    // A group that was never saved is refused at creation, as the console
+    // and MCP both create providers.
+    let missing = store
+        .create_provider_without_keys_with_options(
+            provider_input("orphan", "http://127.0.0.1:9/v1/"),
+            true,
+            "missing-group",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing.contains("channel group not found"),
+        "unexpected error: {missing}"
+    );
+    let provider = store
+        .create_provider(
+            provider_input("relay", "http://127.0.0.1:9/v1/"),
+            "secret",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider.group_id, "official");
+    store
+        .set_group("contractors", "Contractors", "")
+        .await
+        .unwrap();
+
+    // Moving onto a group that does not exist changes nothing; a saved group
+    // and a built-in one are both accepted.
+    let rejected = store
+        .patch_provider(
+            provider.id,
+            ProviderPatch {
+                group: Some("missing-group"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.contains("channel group not found"),
+        "unexpected error: {rejected}"
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().group_id,
+        "official"
+    );
+    let moved = store
+        .patch_provider(
+            provider.id,
+            ProviderPatch {
+                group: Some("contractors"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.group_id, "contractors");
+    store.set_provider_group(provider.id, "free").await.unwrap();
+    assert_eq!(store.provider(provider.id).await.unwrap().group_id, "free");
+    let rejected = store
+        .set_provider_group(provider.id, "missing-group")
+        .await
+        .unwrap_err();
+    assert!(
+        rejected.contains("channel group not found"),
+        "unexpected error: {rejected}"
+    );
+    assert_eq!(store.provider(provider.id).await.unwrap().group_id, "free");
+}
+
+#[tokio::test]
 async fn provider_patch_commits_address_and_metadata_together_and_keeps_key_identity() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("atomic-provider-ok.db"))
