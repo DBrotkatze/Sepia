@@ -57,3 +57,31 @@ test('forced refresh retires the prior GET without letting its cleanup detach th
   await last
   assert.deepEqual(events, [2])
 })
+
+test('independent live reads can resume together and ignore pre-hide success and failure', async () => {
+  const { client, requests } = delayedClient()
+  const events = []
+  const lane = (path) => createPoll(
+    (options) => client(path, options),
+    (value) => events.push(value),
+    (error) => events.push(error.message),
+  )
+  const live = lane('/live')
+  const routing = lane('/routing')
+  const before = [live.poll(), routing.poll()]
+  void live.poll()
+  void routing.poll()
+  const after = [live.refresh(), routing.refresh()]
+  assert.deepEqual(requests.map((r) => r.url), ['/live', '/routing', '/live', '/routing'])
+  requests[0].resolve(Response.json(9))
+  requests[1].reject(new Error('obsolete'))
+  await Promise.all(before)
+  assert.deepEqual(events, [])
+  requests[2].resolve(Response.json(28))
+  await after[0]
+  void routing.poll()
+  assert.equal(requests.length, 4)
+  requests[3].resolve(Response.json('current'))
+  await after[1]
+  assert.deepEqual(events, [28, 'current'])
+})

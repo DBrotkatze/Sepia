@@ -20,6 +20,7 @@ import {
 import type { CSSProperties, RefObject } from 'react'
 import { AlertTriangle, Code, Globe, KeyRound } from 'lucide-react'
 import { api } from '../api'
+import { createPoll } from '../polling'
 import type { TranslationKey } from '../i18n'
 import { ModelAvatar } from '../model-brand'
 import { getClientGlyph } from '../client-brand'
@@ -96,6 +97,33 @@ const LABELS: ReadonlyArray<{ key: string; label: TranslationKey }> = [
 const nodeKey = (node: RoutingNode) => node.id
 const edgeKey = (edge: RoutingEdge) => edge.id
 
+// Records and figures refresh independently. A visible tab always starts
+// a fresh minute on resume, even if a pre-hide request is still pending.
+function startLivePoll<T>(url: string, apply: (value: T) => void, setFailed: (failed: boolean) => void) {
+  const reader = createPoll<T>(
+    (options) => api(url, options),
+    (value) => {
+      apply(value)
+      setFailed(false)
+    },
+    () => setFailed(true),
+  )
+  const poll = () => {
+    if (document.visibilityState === 'visible') void reader.poll()
+  }
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') void reader.refresh()
+  }
+  poll()
+  const timer = window.setInterval(poll, LIVE_POLL_MS)
+  document.addEventListener('visibilitychange', onVisibility)
+  return () => {
+    reader.invalidate()
+    window.clearInterval(timer)
+    document.removeEventListener('visibilitychange', onVisibility)
+  }
+}
+
 export function OverviewRouting(props: {
   /** Card activation: client cards → Insights (client grouping), model cards → 'Routing', provider cards → 'Providers'. */
   onNavigate: (page: 'Routing' | 'Providers' | 'Insights?group=client') => void
@@ -115,36 +143,15 @@ export function OverviewRouting(props: {
   // failed records lane too, not only the pulse figures.
   const [retryNonce, setRetryNonce] = useState(0)
 
-  useEffect(() => {
-    let latestRequest = 0
-    const load = () => {
-      if (document.visibilityState !== 'visible') return
-      const request = ++latestRequest
-      api<UsageRoutingResponse>('/api/v1/usage/routing?window=60')
-        .then((response) => {
-          if (request !== latestRequest) return
-          setRecords(routingRecordsOf(response.records, (id) => providerNames.get(id) ?? `#${id}`))
-          setCooldowns(new Map(response.cooldowns.map((entry) => [entry.provider_key_id, Date.parse(entry.until)])))
-          setRecordsFailed(false)
-        })
-        .catch(() => {
-          if (request === latestRequest) setRecordsFailed(true)
-        })
-    }
-    load()
-    const timer = window.setInterval(load, LIVE_POLL_MS)
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') load()
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      latestRequest++
-      window.clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibility)
-    }
-    // The gateway's event stream bumps analytics on every finished request: a
-    // burst refreshes the map at once instead of waiting for the next poll.
-  }, [providerNames, analytics.requests, analytics.successful, retryNonce])
+  // Gateway activity refreshes the map between timer ticks.
+  useEffect(() => startLivePoll<UsageRoutingResponse>(
+    '/api/v1/usage/routing?window=60',
+    (response) => {
+      setRecords(routingRecordsOf(response.records, (id) => providerNames.get(id) ?? `#${id}`))
+      setCooldowns(new Map(response.cooldowns.map((entry) => [entry.provider_key_id, Date.parse(entry.until)])))
+    },
+    setRecordsFailed,
+  ), [providerNames, analytics.requests, analytics.successful, retryNonce])
 
   /* ---- The rolling minute: an exact-expiry clock, nothing while hidden ---- */
 
@@ -203,29 +210,11 @@ export function OverviewRouting(props: {
   const [pulse, setPulse] = useState<LivePulse | null>(null)
   const [pulseFailed, setPulseFailed] = useState(false)
 
-  useEffect(() => {
-    let latestRequest = 0
-    const load = () => {
-      // A hidden tab would only burn requests; the next visible tick catches up.
-      if (document.visibilityState !== 'visible') return
-      const request = ++latestRequest
-      api<LiveUsageResponse>('/api/v1/usage/live?window=60')
-        .then((response) => {
-          if (request !== latestRequest) return
-          setPulse(routingPulseOf(response.groups))
-          setPulseFailed(false)
-        })
-        .catch(() => {
-          if (request === latestRequest) setPulseFailed(true)
-        })
-    }
-    load()
-    const timer = window.setInterval(load, LIVE_POLL_MS)
-    return () => {
-      latestRequest++
-      window.clearInterval(timer)
-    }
-  }, [retryNonce])
+  useEffect(() => startLivePoll<LiveUsageResponse>(
+    '/api/v1/usage/live?window=60',
+    (response) => setPulse(routingPulseOf(response.groups)),
+    setPulseFailed,
+  ), [retryNonce])
 
   const figures = pulse
     ? [
