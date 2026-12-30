@@ -1,4 +1,4 @@
-use crate::{ProviderProtocol, Store};
+use crate::{ProviderProtocol, Store, database::DatabaseKind};
 use chrono::Utc;
 use serde::Serialize;
 use sqlx::Row;
@@ -643,7 +643,7 @@ impl Store {
         let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
             "SELECT id, client_key_id, key_name, tool, write, ok, error, args_summary, client_ip, created_at FROM mcp_audit WHERE 1 = 1",
         );
-        push_audit_filters(&mut query, filters);
+        push_audit_filters(&mut query, self.pool.kind(), filters);
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
             .push_bind(page_size + 1)
@@ -874,7 +874,7 @@ impl Store {
             query.push(" WHERE r.id = ").push_bind(id);
         } else if let Some((limit, offset)) = page {
             query.push(" WHERE 1 = 1");
-            push_request_filters(&mut query, filters);
+            push_request_filters(&mut query, self.pool.kind(), filters);
             query
                 .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
                 .push_bind(limit)
@@ -968,6 +968,7 @@ const SERVING_PROVIDER: &str = "(SELECT p.name FROM attempts a JOIN providers p 
 
 fn push_request_filters<'a>(
     query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    kind: DatabaseKind,
     filters: RequestFilters<'a>,
 ) {
     if let Some(from) = filters.from {
@@ -996,6 +997,7 @@ fn push_request_filters<'a>(
     if let Some(search) = filters.search {
         push_contains(
             query,
+            kind,
             search,
             &[
                 "r.id",
@@ -1011,6 +1013,7 @@ fn push_request_filters<'a>(
 
 fn push_audit_filters<'a>(
     query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,
+    kind: DatabaseKind,
     filters: AuditFilters<'a>,
 ) {
     if let Some(from) = filters.from {
@@ -1028,21 +1031,30 @@ fn push_audit_filters<'a>(
     if let Some(search) = filters.search {
         push_contains(
             query,
+            kind,
             search,
             &["tool", "key_name", "args_summary", "error", "client_ip"],
         );
     }
 }
-fn push_contains(query: &mut sqlx::QueryBuilder<'_, sqlx::Any>, search: &str, columns: &[&str]) {
+fn push_contains(
+    query: &mut sqlx::QueryBuilder<'_, sqlx::Any>,
+    kind: DatabaseKind,
+    search: &str,
+    columns: &[&str],
+) {
     if search.is_empty() {
         return;
     }
     let literal = search
-        .to_lowercase()
         .replace('!', "!!")
         .replace('%', "!%")
         .replace('_', "!_");
-    let pattern = format!("%{literal}%");
+    let original = format!("%{literal}%");
+    let pattern = original.to_lowercase();
+    // SQLite's built-in LOWER only folds ASCII. Keep the original spelling
+    // searchable when Rust also lowercases a non-ASCII character.
+    let match_original = kind == DatabaseKind::Sqlite && !original.eq_ignore_ascii_case(&pattern);
     query.push(" AND (");
     for (index, column) in columns.iter().enumerate() {
         if index > 0 {
@@ -1054,6 +1066,14 @@ fn push_contains(query: &mut sqlx::QueryBuilder<'_, sqlx::Any>, search: &str, co
             .push(") LIKE ")
             .push_bind(pattern.clone())
             .push(" ESCAPE '!'");
+        if match_original {
+            query
+                .push(" OR ")
+                .push(*column)
+                .push(" LIKE ")
+                .push_bind(original.clone())
+                .push(" ESCAPE '!'");
+        }
     }
     query.push(")");
 }

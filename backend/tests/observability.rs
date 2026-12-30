@@ -5,6 +5,7 @@
 use axum::{Router, routing::post};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
+    observability::{AuditFilters, RequestFilters},
     server::{AppState, app},
 };
 use serde_json::{Value, json};
@@ -175,6 +176,76 @@ async fn deleting_a_client_key_uses_the_audit_index_and_detaches_the_row() {
         .await
         .unwrap();
     assert_eq!(key_id, None);
+}
+
+#[tokio::test]
+async fn sqlite_search_finds_original_unicode_and_preserves_literal_patterns() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("search.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "search.db").await;
+    for (i, name) in ["ÉCHO", "écho", "Ascii中文", "É!%_", "É!xy"]
+        .into_iter()
+        .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO requests (id, protocol, model, status, created_at)
+             VALUES (?, 'openai', ?, 'success', '2026-01-01T00:00:00Z')",
+        )
+        .bind(i.to_string())
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mcp_audit (key_name, tool, ok, created_at)
+             VALUES ('test', ?, 1, '2026-01-01T00:00:00Z')",
+        )
+        .bind(name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for (term, count) in [
+        ("écho", 1),
+        ("aSCII", 1),
+        ("中文", 1),
+        ("!", 2),
+        ("%", 1),
+        ("_", 1),
+        ("ÉCHO", 2), // The original spelling and the existing lowercase match.
+        ("É!%_", 1), // The literal branch must exclude É!xy.
+    ] {
+        let requests = store
+            .requests_page(
+                1,
+                10,
+                RequestFilters {
+                    search: Some(term),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let audit = store
+            .mcp_audit_page(
+                1,
+                10,
+                AuditFilters {
+                    search: Some(term),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (requests.items.len(), audit.items.len()),
+            (count, count),
+            "request and audit matches for {term:?}"
+        );
+    }
 }
 
 #[tokio::test]
