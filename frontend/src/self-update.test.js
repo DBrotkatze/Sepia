@@ -143,3 +143,27 @@ test('followUpdate tolerates reads that fail while the gateway restarts', async 
   ])
   assert.deepEqual(await run.result, { kind: 'restarted' })
 })
+
+test('followUpdate stops before reading if the page leaves during the wait', async () => {
+  const controller = new AbortController()
+  let reads = 0
+  const outcome = await followUpdate('0.1.0', async () => {
+    reads++
+    return { status: null, version: '0.2.0' }
+  }, { signal: controller.signal, sleep: async () => controller.abort() })
+  assert.equal(reads, 0)
+  assert.deepEqual(outcome, { kind: 'cancelled' })
+})
+
+test('followUpdate discards a new version and status received after leaving the page', async () => {
+  const controller = new AbortController()
+  const outcome = await followUpdate('0.1.0', async () => {
+    controller.abort()
+    return { status: status({ phase: 'idle' }), version: '0.2.0' }
+  }, {
+    signal: controller.signal,
+    sleep: async () => {},
+    onStatus: () => assert.fail('stale status'),
+  })
+  assert.deepEqual(outcome, { kind: 'cancelled' })
+})
