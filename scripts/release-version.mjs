@@ -56,13 +56,21 @@ function synchronizeExamples(text) {
   for (const pattern of examplePatterns) {
     let found = false
     text = text.replace(pattern, (match, prefix, field) => {
-      // Ignore rolling tags, paths and placeholders, but reject bare prefixes.
-      if (field && !/^\d/.test(field)) return match
+      // Image prefixes already consume one optional v. Keep any extra
+      // v's in numeric tags so that version validation rejects them.
+      const isPath = prefix === 'Sepia/'
+      const candidateStart = isPath ? /^v?\d/ : /^v*\d/
+      if (field && !candidateStart.test(field)) return match
 
       // A final prose period is punctuation. Interior dots and suffixes
       // (including unsupported metadata) belong to the version field.
       const current = field.endsWith('.') ? field.slice(0, -1) : field
-      if (!isReleaseVersion(current)) throw new Error(`invalid README.md version after ${prefix}`)
+      const versionPath = isPath && current.startsWith('v')
+      if (!isReleaseVersion(versionPath ? current.slice(1) : current)) {
+        throw new Error(`invalid README.md version after ${prefix}`)
+      }
+      // Validate Sepia/v... paths without counting or rewriting them.
+      if (versionPath) return match
       found = true
       return prefix + version + field.slice(current.length)
     })
