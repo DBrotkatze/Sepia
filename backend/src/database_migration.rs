@@ -335,7 +335,7 @@ where
             return Err(error);
         }
     };
-    if let Err(error) = reset_identity_sequences(&mut transaction).await {
+    if let Err(error) = reset_import_sequences(&mut transaction).await {
         let _ = transaction.rollback().await;
         return Err(error);
     }
@@ -768,10 +768,34 @@ fn primary_key_order(columns: &[SourceColumn]) -> String {
 /// Advance every identity sequence in the same transaction as the import.
 /// `ALTER SEQUENCE ... RESTART` is transactional, unlike `setval`, so a
 /// failure here rolls the imported rows back with the sequence changes.
+fn import_identity_tables() -> impl Iterator<Item = &'static str> {
+    // Only full imports replace realtime events. Replica sync keeps them local.
+    IDENTITY_TABLES.iter().copied().chain(["realtime_events"])
+}
+
+#[test]
+fn only_full_imports_reset_the_realtime_sequence() {
+    assert!(!IDENTITY_TABLES.contains(&"realtime_events"));
+    assert!(import_identity_tables().any(|table| table == "realtime_events"));
+}
+
+pub(crate) async fn reset_import_sequences(
+    transaction: &mut DatabaseTransaction<'_>,
+) -> Result<(), String> {
+    reset_sequences_for_tables(transaction, import_identity_tables()).await
+}
+
 pub(crate) async fn reset_identity_sequences(
     transaction: &mut DatabaseTransaction<'_>,
 ) -> Result<(), String> {
-    for table in IDENTITY_TABLES {
+    reset_sequences_for_tables(transaction, IDENTITY_TABLES.iter().copied()).await
+}
+
+async fn reset_sequences_for_tables(
+    transaction: &mut DatabaseTransaction<'_>,
+    tables: impl Iterator<Item = &'static str>,
+) -> Result<(), String> {
+    for table in tables {
         let max_sql = format!(
             "SELECT MAX({}) FROM {}",
             quote_identifier("id"),
@@ -787,7 +811,7 @@ pub(crate) async fn reset_identity_sequences(
                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
               WHERE c.oid = pg_get_serial_sequence(?, ?)::regclass",
         )
-        .bind(*table)
+        .bind(table)
         .bind("id")
         .fetch_optional(&mut *transaction)
         .await
