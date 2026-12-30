@@ -553,31 +553,20 @@ impl Store {
     async fn prune_requests_with(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
         let mut days = days;
         let mut cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
-        // The cutoff of the last batch that deleted rows: the rollup is
-        // pruned with it. The setting may change while the sweep runs, and
-        // a later cutoff (retention switched to "keep forever") must not
-        // drop rollup hours whose requests are kept.
-        let mut deleted_through: Option<chrono::DateTime<Utc>> = None;
+        // A full batch can be the last one if retention is relaxed. Its
+        // cutoff is only an upper bound on the hours that were emptied.
+        let mut last_delete_cutoff = None;
         let mut deleted = 0;
         while days != 0 {
-            let cutoff = cutoff_time.to_rfc3339();
             // Batches keep each write short, and the pause between batches hands the
             // write lock to inference: with multi-GiB captured bodies a back-to-back
             // loop outlasts sqlx's 5 s busy_timeout and every concurrent
             // `begin_request` fails with `database is locked` (production incident
-            // 2026-12-06).
-            // Deleting an in-flight parent would cascade to its open realtime session and frames.
-            let affected = sqlx::query(
-                "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') LIMIT 100)",
-            )
-            .bind(&cutoff)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .rows_affected();
+            // 2026-12-06). Each batch also marks the hours it emptied.
+            let affected = self.prune_request_batch(&cutoff_time.to_rfc3339()).await?;
             deleted += affected;
             if affected > 0 {
-                deleted_through = Some(cutoff_time);
+                last_delete_cutoff = Some(cutoff_time);
             }
             if affected < 100 {
                 break;
@@ -595,6 +584,51 @@ impl Store {
         }
         Ok(deleted)
     }
+
+    // A sweep can stop after any commit. Persist every affected hour with
+    // the deletion so a restart or late history cannot hide a partial hour.
+    async fn prune_request_batch(&self, cutoff: &str) -> Result<u64, String> {
+        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        // In-flight parents are kept: deleting one would cascade to its open
+        // realtime session and frames.
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, created_at FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') ORDER BY created_at LIMIT 100",
+        )
+        .bind(cutoff)
+        .fetch_all(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if rows.is_empty() {
+            tx.commit().await.map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+
+        let placeholders = vec!["?"; rows.len()].join(", ");
+        let sql = format!("DELETE FROM requests WHERE id IN ({placeholders})");
+        let mut query = sqlx::query(&sql);
+        let mut hours = std::collections::BTreeSet::new();
+        for (id, created_at) in &rows {
+            query = query.bind(id);
+            hours.insert(hour_key(
+                hour_of(created_at).ok_or("invalid request creation time")?,
+            ));
+        }
+        let affected = query
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+        remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(affected)
+    }
+
     async fn retention_days(&self) -> Result<u64, String> {
         Ok(self
             .settings()
