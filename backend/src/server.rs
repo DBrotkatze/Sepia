@@ -527,10 +527,10 @@ async fn gemini(
     axum::extract::connect_info::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some((model, action)) = path.split_once(':') else {
+    let Some((model, action)) = path.rsplit_once(':') else {
         return error(StatusCode::NOT_FOUND, "unknown Gemini action");
     };
-    if action != "generateContent" && action != "streamGenerateContent" {
+    if model.is_empty() || !matches!(action, "generateContent" | "streamGenerateContent") {
         return error(StatusCode::NOT_FOUND, "unknown Gemini action");
     }
     let credential_query = query.get("key").map(|key| format!("key={key}"));
