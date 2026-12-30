@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Fingerprint,
   KeyRound,
@@ -342,6 +342,7 @@ export function UserManagementSection() {
   const t = useTranslation()
   const locale = useLocale()
   const [users, setUsers] = useState<ConsoleUser[]>([])
+  const listRequest = useRef(0)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<UserRole>('viewer')
@@ -360,15 +361,21 @@ export function UserManagementSection() {
   }))
 
   const load = async () => {
+    const request = ++listRequest.current
     try {
-      setUsers((await api<{ users: ConsoleUser[] }>('/api/v1/users')).users)
+      const result = await api<{ users: ConsoleUser[] }>('/api/v1/users')
+      if (request === listRequest.current) setUsers(result.users)
     } catch (cause) {
+      if (request !== listRequest.current) return
       notify(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
   useEffect(() => {
     void load()
+    return () => {
+      listRequest.current++
+    }
   }, [])
 
   const createUser = async () => {
