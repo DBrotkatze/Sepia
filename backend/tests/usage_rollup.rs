@@ -293,6 +293,121 @@ async fn custom_analytics_keeps_partial_hours_inside_each_window() {
 }
 
 #[tokio::test]
+async fn dirty_hour_exposes_settled_cost_while_another_request_is_in_flight() {
+    use chrono::{Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("in-flight.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store.create_client_key(key_input("client")).await.unwrap();
+    let hour = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(2);
+    for id in ["finished", "pending"] {
+        store
+            .begin_request_with_id(id, key.id, ProviderProtocol::OpenAI, "m")
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE requests SET created_at = ?")
+        .bind((hour + Duration::minutes(5)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    store
+        .finish_request_with_cost("finished", "success", 1, 1, Some(37), 10)
+        .await
+        .unwrap();
+
+    let from = hour.to_rfc3339();
+    let to = (hour + Duration::hours(1)).to_rfc3339();
+    let totals = store
+        .analytics_for("custom", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(totals["successful"], 1);
+    assert_eq!(totals["in_flight"], 1);
+    assert_eq!(totals["cost_micros"], 37);
+    let usage = store
+        .usage_for("custom", "key", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(usage["groups"][0]["client_key_id"], key.id);
+    assert_eq!(usage["groups"][0]["cost_micros"], 37);
+}
+
+async fn check_dirty_hours_beyond_limit(settle_all: bool) {
+    use chrono::{Duration, DurationRound, Utc};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("many-dirty.db");
+    let store = Store::connect(&path).await.unwrap();
+    let pool = sqlite_pool(&path).await;
+    let key = store.create_client_key(key_input("client")).await.unwrap();
+    let end = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(1);
+    let first = end - Duration::hours(65);
+    for i in 0..65 {
+        let at = first + Duration::hours(i) + Duration::minutes(5);
+        backdated(&pool, &i.to_string(), key.id, "pending", at).await;
+    }
+    while store.maintain_usage_rollup_step().await.unwrap() {}
+    let dirty = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_hourly_dirty")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(dirty().await, 65);
+    store
+        .finish_request_with_cost("64", "success", 1, 1, Some(37), 10)
+        .await
+        .unwrap();
+
+    if settle_all {
+        sqlx::query(
+            "UPDATE requests SET status = 'success', cost_micros = 1 WHERE status = 'pending'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let to = end.to_rfc3339();
+    let wide = store
+        .usage_for(
+            "custom",
+            "model",
+            Some(&first.to_rfc3339()),
+            Some(&to),
+            None,
+        )
+        .await
+        .unwrap();
+    let earlier = if settle_all { 64 } else { 0 };
+    assert_eq!(wide["totals"]["requests"], earlier + 1);
+    assert_eq!(wide["totals"]["cost_micros"], earlier + 37);
+    assert_eq!(dirty().await, 65 - earlier);
+    // Only the requested hour should compete for the repair budget.
+    let from = (end - Duration::hours(1)).to_rfc3339();
+    let last = store
+        .usage_for("custom", "model", Some(&from), Some(&to), None)
+        .await
+        .unwrap();
+    assert_eq!(last["totals"]["requests"], 1);
+    assert_eq!(last["totals"]["cost_micros"], 37);
+    assert_eq!(dirty().await, 64 - earlier);
+}
+
+#[tokio::test]
+async fn dirty_hour_after_sixty_four_in_flight_hours_is_visible_and_repaired_in_its_own_window() {
+    check_dirty_hours_beyond_limit(false).await;
+}
+
+#[tokio::test]
+async fn dirty_hour_beyond_the_repair_limit_counts_even_if_all_requests_settled() {
+    check_dirty_hours_beyond_limit(true).await;
+}
+
+#[tokio::test]
 async fn rolled_windows_return_the_same_numbers_as_the_raw_request_rows() {
     use sqlx::Row;
     use std::collections::{BTreeMap, BTreeSet, HashMap};

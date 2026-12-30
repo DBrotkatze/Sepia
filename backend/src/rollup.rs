@@ -10,7 +10,8 @@
 //!   after it settles, so the hour stays correct until retention removes its
 //!   rows. The one exception is a request that was still in flight when the
 //!   hour was rolled: such hours are listed in `usage_hourly_dirty` and
-//!   re-aggregated once no in-flight request remains inside them.
+//!   re-aggregated once no in-flight request remains inside them. A read
+//!   whose rolled hours still contain a dirty hour uses the raw rows.
 //! * The part hours at the two edges of a window (before the first full hour
 //!   and from the last full hour, which includes the current hour) are read
 //!   from the raw rows, so the newest requests are always exact.
@@ -738,8 +739,8 @@ impl Store {
     /// the caller reads everything else raw. The coverage only ever spans
     /// hours that were rolled in full (each hour in its own short write):
     /// `rolled_through` advances only after an hour's write committed.
-    /// Hours that still held in-flight requests are remembered for
-    /// re-aggregation once they have none.
+    /// Repair dirty hours inside the intersection. If any remain, return
+    /// an empty rolled range so this read uses the raw rows throughout.
     pub(crate) async fn ensure_rolled(
         &self,
         first: DateTime<Utc>,
@@ -783,10 +784,14 @@ impl Store {
                 .unwrap_or_else(|| hour_key(rolled_at)),
         )?;
         let history = hour_of_key(&history_stored.unwrap_or_else(|| hour_key(after)))?;
-        // Hours remembered as holding in-flight requests: re-aggregate the
-        // ones inside the rolled coverage that no longer do.
-        let coverage_from = hour_key(history);
-        let coverage_to = hour_key(after);
+        // Only hours this read would actually use can spend its repair budget.
+        let start = first.max(history);
+        let end = last.min(after);
+        if start >= end {
+            return Ok((first, first));
+        }
+        let coverage_from = hour_key(start);
+        let coverage_to = hour_key(end);
         let dirty: Vec<String> = sqlx::query(
             "SELECT hour FROM usage_hourly_dirty WHERE hour >= ? AND hour < ? ORDER BY hour LIMIT 64",
         )
@@ -798,6 +803,9 @@ impl Store {
         .into_iter()
         .map(|row| row.get::<String, _>("hour"))
         .collect();
+        if dirty.is_empty() {
+            return Ok((start, end));
+        }
         for key in dirty {
             let start = hour_of_key(&key)?;
             let mut transaction = self
@@ -829,7 +837,19 @@ impl Store {
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        Ok((first.max(history), last.min(after)))
+        // An in-flight hour may already contain newly settled requests.
+        // The repair limit can also leave settled hours untouched.
+        let remaining =
+            sqlx::query("SELECT 1 FROM usage_hourly_dirty WHERE hour >= ? AND hour < ? LIMIT 1")
+                .bind(&coverage_from)
+                .bind(&coverage_to)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?;
+        if remaining.is_some() {
+            return Ok((first, first));
+        }
+        Ok((start, end))
     }
 
     /// Aggregates the whole hours in `[from, to)`, one transaction per hour,
