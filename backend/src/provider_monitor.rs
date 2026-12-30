@@ -22,6 +22,25 @@ fn http_status_succeeded(status_code: u16, exempt_codes: &[u16]) -> bool {
     (100..400).contains(&status_code) || exempt_codes.contains(&status_code)
 }
 
+fn is_connect_407(error: &reqwest::Error) -> bool {
+    use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+    use std::error::Error;
+
+    // hyper-util exposes TunnelError through Service, without re-exporting it.
+    type TunnelError = <Tunnel<HttpConnector> as tower::Service<http::Uri>>::Error;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if matches!(
+            cause.downcast_ref::<TunnelError>(),
+            Some(TunnelError::ProxyAuthRequired)
+        ) {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 fn is_due(monitor: &ProviderMonitor, interval_seconds: i64) -> bool {
     let Some(last_checked_at) = monitor.last_checked_at.as_deref() else {
         return true;
@@ -88,27 +107,17 @@ pub async fn check_provider(
         for (name, value) in crate::rewrite::header_pairs(&provider.rewrite) {
             request = request.header(name, value);
         }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(error) => {
-                let latency = started.elapsed().as_millis() as i64;
-                let message = error.to_string();
-                // As in the relay, only connection or handshake failures implicate
-                // the proxy. Waiting for upstream headers can also time out here.
-                if error.is_connect() {
-                    state
-                        .proxies
-                        .record(&state.store, &selection, false, latency, &message)
-                        .await;
-                }
-                last_latency = Some(latency);
-                last_error = Some(message);
-                continue;
-            }
-        };
+        let result = request.send().await;
         let latency = started.elapsed().as_millis() as i64;
+        // CONNECT challenges arrive as connector errors, ordinary proxy
+        // challenges as responses. Neither is a provider observation.
         if selection.entry_id.is_some()
-            && response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            && match &result {
+                Ok(response) => {
+                    response.status() == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                }
+                Err(error) => is_connect_407(error),
+            }
         {
             state
                 .proxies
@@ -123,6 +132,23 @@ pub async fn check_provider(
             proxy_auth_failures += 1;
             continue;
         }
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                let message = error.to_string();
+                // As in the relay, only connection or handshake failures implicate
+                // the proxy. Waiting for upstream headers can also time out here.
+                if error.is_connect() {
+                    state
+                        .proxies
+                        .record(&state.store, &selection, false, latency, &message)
+                        .await;
+                }
+                last_latency = Some(latency);
+                last_error = Some(message);
+                continue;
+            }
+        };
         let status_code = response.status().as_u16();
         let ok = http_status_succeeded(status_code, exempt_codes);
         let error = (!ok).then(|| format!("provider endpoint returned HTTP {status_code}"));

@@ -5,7 +5,10 @@ use sepia_gateway::{
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 
 #[tokio::test]
 async fn provider_monitor_history_keeps_latest_checks_for_enabled_monitors() {
@@ -205,9 +208,15 @@ impl MonitorFixture {
     async fn new(router: Router) -> Self {
         // The same listener can answer both absolute-form proxy requests and
         // origin-form requests when the pool falls back to a direct connection.
+        let (fixture, listener) = Self::loopback(2).await;
+        tokio::spawn(axum::serve(listener, router).into_future());
+        fixture.seed_failure().await;
+        fixture
+    }
+
+    async fn loopback(fail_threshold: i64) -> (Self, TcpListener) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(axum::serve(listener, router).into_future());
 
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&directory.path().join("monitor.db"))
@@ -217,7 +226,10 @@ impl MonitorFixture {
             .set_setting("proxy_pool_enabled", &Value::Bool(true))
             .await
             .unwrap();
-        let pool = store.create_proxy_pool("monitor", 2, 60).await.unwrap();
+        let pool = store
+            .create_proxy_pool("monitor", fail_threshold, 60)
+            .await
+            .unwrap();
         let mut provider = store
             .create_provider_without_keys(NewProvider {
                 name: "monitored".into(),
@@ -250,25 +262,40 @@ impl MonitorFixture {
             )
             .await
             .unwrap();
-        state
+        (
+            Self {
+                state,
+                provider,
+                pool_id: pool.id,
+                entry_id: entry.id,
+                _directory: directory,
+            },
+            listener,
+        )
+    }
+
+    async fn seed_failure(&self) {
+        self.state
             .store
-            .record_proxy_outcome(
-                entry.id,
-                false,
-                5,
-                "previous failure",
-                pool.fail_threshold,
-                pool.cooldown_seconds,
-            )
+            .record_proxy_outcome(self.entry_id, false, 5, "previous failure", 2, 60)
             .await
             .unwrap();
-        Self {
-            state,
-            provider,
-            pool_id: pool.id,
-            entry_id: entry.id,
-            _directory: directory,
-        }
+    }
+
+    async fn set_probes(&self, schemes: &[&str]) {
+        let endpoints = schemes
+            .iter()
+            .enumerate()
+            .map(|(index, scheme)| {
+                let base = self.provider.endpoint.replacen("http:", scheme, 1);
+                format!("{base}/probe-{index}")
+            })
+            .collect::<Vec<_>>();
+        self.state
+            .store
+            .sync_provider_endpoints(self.provider.id, &endpoints)
+            .await
+            .unwrap();
     }
 
     async fn with_responses(statuses: &[StatusCode]) -> Self {
@@ -280,15 +307,7 @@ impl MonitorFixture {
             );
         }
         let fixture = Self::new(router).await;
-        let endpoints = (0..statuses.len())
-            .map(|index| format!("{}/probe-{index}", fixture.provider.endpoint))
-            .collect::<Vec<_>>();
-        fixture
-            .state
-            .store
-            .sync_provider_endpoints(fixture.provider.id, &endpoints)
-            .await
-            .unwrap();
+        fixture.set_probes(&vec!["http:"; statuses.len()]).await;
         fixture
     }
 
@@ -346,22 +365,116 @@ async fn connected_proxy_timeout_only_counts_against_provider() {
     assert_eq!(monitor.consecutive_failures, 1);
 }
 
-#[tokio::test]
-async fn rejected_proxy_connect_handshake_still_counts_against_proxy() {
-    let fixture =
-        MonitorFixture::new(Router::new().fallback(|| async { StatusCode::FORBIDDEN })).await;
-    let endpoint = fixture.provider.endpoint.replacen("http:", "https:", 1);
-    fixture
-        .state
-        .store
-        .sync_provider_endpoints(fixture.provider.id, &[endpoint])
-        .await
-        .unwrap();
+async fn proxy_request(listener: &TcpListener, prefix: &str) -> TcpStream {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with(prefix));
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+        }
+        reader.into_inner()
+    })
+    .await
+    .expect("expected a complete proxy request")
+}
 
-    fixture.check(&[]).await;
+async fn reply(socket: &mut TcpStream, status: StatusCode) {
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+async fn assert_only_proxy_challenges(second_scheme: &str, second_request: &str) {
+    let (fixture, listener) = MonitorFixture::loopback(2).await;
+    fixture.set_probes(&["https:", second_scheme]).await;
+    let before = fixture.monitor().await;
+    let serve = async {
+        for prefix in ["CONNECT ", second_request] {
+            let mut socket = proxy_request(&listener, prefix).await;
+            reply(&mut socket, StatusCode::PROXY_AUTHENTICATION_REQUIRED).await;
+        }
+    };
+    let (changed, ()) = tokio::join!(fixture.check(&[407]), serve);
+    assert!(!changed);
     let health = fixture.health().await;
     assert_eq!(health.consecutive_failures, 2);
     assert!(health.cooldown_until.is_some());
+    assert!(health.last_error.contains("407"));
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, before.status);
+    assert_eq!(monitor.consecutive_failures, 0);
+    assert_eq!(monitor.last_checked_at, before.last_checked_at);
+    assert!(
+        fixture
+            .state
+            .store
+            .provider_monitor_history(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn two_connect_407s_cool_proxy_without_checking_provider() {
+    assert_only_proxy_challenges("https:", "CONNECT ").await;
+}
+
+#[tokio::test]
+async fn mixed_connect_407_and_http_407_skip_provider() {
+    assert_only_proxy_challenges("http:", "GET http:").await;
+}
+
+#[tokio::test]
+async fn trailing_connect_407_preserves_provider_503_and_latency() {
+    let (fixture, listener) = MonitorFixture::loopback(2).await;
+    fixture.set_probes(&["http:", "https:"]).await;
+    let serve = async {
+        let mut first = proxy_request(&listener, "GET http:").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        reply(&mut first, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut second = proxy_request(&listener, "CONNECT ").await;
+        reply(&mut second, StatusCode::PROXY_AUTHENTICATION_REQUIRED).await;
+    };
+    let (changed, ()) = tokio::join!(fixture.check(&[]), serve);
+    assert!(changed);
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.consecutive_failures, 1);
+    assert!(monitor.last_error.contains("503"));
+    assert!(monitor.last_latency_ms.unwrap() >= 100);
+    let history = fixture
+        .state
+        .store
+        .provider_monitor_history(2)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].error, monitor.last_error);
+    assert_eq!(history[0].latency_ms, monitor.last_latency_ms);
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 1);
+    assert!(health.last_error.contains("407"));
+}
+
+#[tokio::test]
+async fn rejected_proxy_connect_handshake_still_counts_against_proxy() {
+    for status in [StatusCode::FORBIDDEN, StatusCode::BAD_GATEWAY] {
+        let (fixture, listener) = MonitorFixture::loopback(1).await;
+        fixture.set_probes(&["https:"]).await;
+        let serve = async {
+            let mut socket = proxy_request(&listener, "CONNECT ").await;
+            reply(&mut socket, status).await;
+        };
+        let (changed, ()) = tokio::join!(fixture.check(&[]), serve);
+        assert!(changed);
+        let health = fixture.health().await;
+        assert_eq!(health.consecutive_failures, 1);
+        assert!(health.cooldown_until.is_some());
+        assert_eq!(fixture.monitor().await.consecutive_failures, 1);
+    }
 }
 
 #[tokio::test]
