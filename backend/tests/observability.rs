@@ -598,6 +598,64 @@ async fn startup_recovery_cancels_orphaned_inflight_rows_and_placeholders() {
     assert_eq!(restarted.recover_orphaned_requests().await.unwrap(), 0);
 }
 
+async fn check_audit_retention_after_request_batch(new_days: u64) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("audit-retention.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "audit-retention.db").await;
+    store
+        .set_setting("body_retention_days", &json!(1))
+        .await
+        .unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+    sqlx::query(
+        "WITH RECURSIVE batch(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM batch WHERE n < 100)
+         INSERT INTO requests (id, protocol, model, status, created_at)
+         SELECT 'old-' || n, 'openai', 'm', 'success', ? FROM batch",
+    )
+    .bind(&old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_audit (key_name, tool, ok, created_at) VALUES ('test', 'list', 1, ?)",
+    )
+    .bind(&old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Commit the change with the last deletion, before the inter-batch pause.
+    // This avoids racing the sweep's timer on a busy test host.
+    sqlx::query(&format!(
+        "CREATE TRIGGER change_retention AFTER DELETE ON requests
+         WHEN NOT EXISTS (SELECT 1 FROM requests)
+         BEGIN
+             UPDATE workspace_settings SET value = '{new_days}' WHERE key = 'body_retention_days';
+         END"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let events = sepia_gateway::events::Events::new();
+    let deleted = store.enforce_retention(&events).await.unwrap();
+    assert_eq!(store.mcp_audit(1).await.unwrap().len(), 1);
+    assert_eq!(deleted, 100);
+    // An explicit cutoff still takes precedence outside a settings-driven sweep.
+    assert_eq!(store.prune_mcp_audit(1, false).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn audit_retention_honors_longer_window_after_request_batch() {
+    check_audit_retention_after_request_batch(30).await;
+}
+
+#[tokio::test]
+async fn audit_retention_honors_keep_forever_after_request_batch() {
+    check_audit_retention_after_request_batch(0).await;
+}
+
 /// A sweep re-reads the retention setting between batches (issue #27): after
 /// the operator switches the history back to "keep forever", a running sweep
 /// stops at its next batch instead of finishing the old cutoff's work.
