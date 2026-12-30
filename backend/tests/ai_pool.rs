@@ -154,6 +154,11 @@ async fn ai_upstream_flags(
                         candidates.push(json!({"provider_id":999,"model":"ghost-model"}));
                         candidates
                             .push(json!({"provider_id":provider_id,"model":"not-in-catalog"}));
+                        // A real model on a keyless provider and a case variant
+                        // of an offered model are both outside the catalog.
+                        candidates.push(json!({"provider_id":2,"model":model}));
+                        candidates
+                            .push(json!({"provider_id":provider_id,"model":model.to_uppercase()}));
                     }
                     let family = line
                         .split_whitespace()
@@ -560,6 +565,169 @@ async fn pool_mutations_are_admin_only_but_generation_allows_editors() {
     assert_eq!(response.status(), 403);
 }
 
+async fn test_db(directory: &tempfile::TempDir, name: &str) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(directory.path().join(name)),
+    )
+    .await
+    .unwrap()
+}
+
+type ReleaseCall = tokio::sync::oneshot::Sender<()>;
+type UpstreamCalls = tokio::sync::mpsc::UnboundedReceiver<ReleaseCall>;
+
+async fn next_call(calls: &mut UpstreamCalls) -> ReleaseCall {
+    tokio::time::timeout(Duration::from_secs(5), calls.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn gated_pool_service(
+    client: &reqwest::Client,
+    base: &str,
+    cookie: &str,
+) -> (i64, String, UpstreamCalls) {
+    // Each arrival hands the test a way to release just that upstream call.
+    let (arrived, calls) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = serve(Router::new().fallback(any(move || {
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        arrived.send(release).unwrap();
+        async move {
+            wait.await.unwrap();
+            axum::Json(json!({"choices":[{"message":{"content":r#"{"routes":[]}"#}}]}))
+        }
+    })))
+    .await;
+    let endpoint = format!("http://{upstream}");
+    let created: Value = client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", cookie)
+        .json(&service_body(&endpoint, "planner-x", 2))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    (id, endpoint, calls)
+}
+
+#[tokio::test]
+async fn generation_rolls_back_failed_readback_then_limits_old_batches() {
+    let (address, state, directory) =
+        gateway(&["alpha", "beta", "gamma", "delta"].map(String::from)).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+
+    let (id, endpoint, mut calls) = gated_pool_service(&client, &base, &cookie).await;
+    let request = tokio::spawn(
+        client
+            .post(format!("{base}/api/v1/ai/routes/generate"))
+            .header("cookie", &cookie)
+            .json(&json!({"instruction":"group","batch_size":1}))
+            .send(),
+    );
+    let first = next_call(&mut calls).await;
+    let second = next_call(&mut calls).await;
+
+    // Corrupt this row after UPDATE but before the transactional readback.
+    let db = test_db(&directory, "ai.db").await;
+    sqlx::query(
+        "CREATE TRIGGER break_readback AFTER UPDATE OF concurrency ON ai_pool_services
+         BEGIN UPDATE ai_pool_services SET models = 'invalid' WHERE id = NEW.id; END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let lower = || {
+        client
+            .put(format!("{base}/api/v1/ai/pool/{id}"))
+            .header("cookie", &cookie)
+            .json(&service_body(&endpoint, "planner-x", 1))
+            .send()
+    };
+    assert_eq!(lower().await.unwrap().status(), 400);
+    assert_eq!(
+        state.store.ai_pool_services().await.unwrap()[0].concurrency,
+        2
+    );
+    // The failed edit must also leave the old worker's second slot usable.
+    first.send(()).unwrap();
+    let third = next_call(&mut calls).await;
+
+    sqlx::query("DROP TRIGGER break_readback")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(lower().await.unwrap().status(), 200);
+    assert_eq!(
+        state.store.ai_pool_services().await.unwrap()[0].concurrency,
+        1
+    );
+    second.send(()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), calls.recv())
+            .await
+            .is_err(),
+        "old worker started batch four while batch three held the only permit"
+    );
+    third.send(()).unwrap();
+    let fourth = next_call(&mut calls).await;
+    fourth.send(()).unwrap();
+    let result: Value = request.await.unwrap().unwrap().json().await.unwrap();
+    assert_eq!(result["errors"], json!([]));
+    assert_eq!(result["batches"], 4);
+}
+
+#[tokio::test]
+async fn generation_reloads_lower_limit_after_external_update() {
+    let (address, state, directory) = gateway(&["m-a".into()]).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, &state).await;
+    enable_pool(&client, &base, &cookie).await;
+
+    let (id, _, mut calls) = gated_pool_service(&client, &base, &cookie).await;
+    let generate = || {
+        tokio::spawn(
+            client
+                .post(format!("{base}/api/v1/ai/routes/generate"))
+                .header("cookie", &cookie)
+                .json(&json!({"instruction":"group"}))
+                .send(),
+        )
+    };
+    let first = generate();
+    let release_first = next_call(&mut calls).await;
+
+    // A fresh generation must still pick up an out-of-band database edit.
+    let db = test_db(&directory, "ai.db").await;
+    sqlx::query("UPDATE ai_pool_services SET concurrency = 1 WHERE id = ?")
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let second = generate();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), calls.recv())
+            .await
+            .is_err(),
+        "second request reached the upstream while the first still held the only permit"
+    );
+    release_first.send(()).unwrap();
+    let release_second = next_call(&mut calls).await;
+    release_second.send(()).unwrap();
+    for request in [first, second] {
+        let result: Value = request.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(result["errors"], json!([]));
+        assert_eq!(result["batches"], 1);
+    }
+}
+
 #[tokio::test]
 async fn generation_dispatches_batches_dynamically_and_retries_failures() {
     let models: Vec<String> = (0..6).map(|index| format!("m-{index}")).collect();
@@ -727,9 +895,195 @@ async fn generated_routes_replace_slug_shaped_and_missing_names() {
     );
 }
 
+async fn scoped_gateway() -> (SocketAddr, AppState, tempfile::TempDir) {
+    let (address, state, directory) = gateway(&["m-ok".into(), "m-out".into()]).await;
+    let first = state.store.provider_keys(1).await.unwrap()[0].id;
+    state
+        .store
+        .set_provider_key_models(1, first, Some(&["m-ok".into()]))
+        .await
+        .unwrap();
+    (address, state, directory)
+}
+
+async fn add_m_out_key(store: &Store, endpoint: Option<i64>) -> i64 {
+    store
+        .add_provider_key(
+            1,
+            "fixture-second",
+            Some(&["m-out".into()]),
+            endpoint,
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn generate_with_scoped_keys(address: SocketAddr, state: &AppState) -> (String, Value) {
+    // Always propose both models, even if the prompt omitted one of them.
+    let (prompts, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = serve(Router::new().fallback(any(
+        move |axum::Json(body): axum::Json<Value>| {
+            let content = body["messages"][1]["content"].as_str().unwrap().to_owned();
+            prompts.send(content).unwrap();
+            async {
+                let reply = json!({"routes":[{"slug":"shared","candidates":[
+                    {"provider_id":1,"model":"m-ok"},
+                    {"provider_id":1,"model":"m-out"}
+                ]}]});
+                axum::Json(json!({"choices":[{"message":{"content":reply.to_string()}}]}))
+            }
+        },
+    )))
+    .await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(&base, state).await;
+    enable_pool(&client, &base, &cookie).await;
+    client
+        .post(format!("{base}/api/v1/ai/pool"))
+        .header("cookie", &cookie)
+        .json(&service_body(&format!("http://{upstream}"), "planner-x", 1))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let result: Value = client
+        .post(format!("{base}/api/v1/ai/routes/generate"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "instruction":"group",
+            "families":[{"provider_id":1,"model":"m-out","family":"m-ok"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["errors"], json!([]));
+    assert_eq!(result["routes"].as_array().unwrap().len(), 1);
+    (
+        received.try_recv().unwrap(),
+        result["routes"][0]["candidates"].clone(),
+    )
+}
+
+async fn assert_only_m_ok(address: SocketAddr, state: &AppState) {
+    let (prompt, candidates) = generate_with_scoped_keys(address, state).await;
+    assert_eq!(
+        candidates,
+        json!([{"provider_id":1,"provider":"relay","model":"m-ok"}])
+    );
+    assert!(prompt.contains("model=m-ok "));
+    assert!(!prompt.contains("model=m-out "));
+}
+
+#[tokio::test]
+async fn generation_excludes_models_outside_enabled_key_scopes() {
+    let (address, state, _directory) = scoped_gateway().await;
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_ignores_malformed_scope_on_deleting_provider() {
+    let (address, state, directory) =
+        gateway_with(&[("relay", &["m-ok"]), ("retiring", &["m-out"])]).await;
+    assert!(state.store.begin_delete_provider(2).await.unwrap());
+    let db = test_db(&directory, "ai_multi.db").await;
+    let corrupted = sqlx::query(
+        "UPDATE provider_keys SET models = 'invalid' WHERE provider_id = 2 AND disabled = 0",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert_eq!(corrupted.rows_affected(), 1);
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_skips_only_malformed_scope_on_active_provider() {
+    let (address, state, directory) = scoped_gateway().await;
+    let bad = add_m_out_key(&state.store, None).await;
+    let db = test_db(&directory, "ai.db").await;
+    // JSON null is not a string array and must never act like SQL NULL.
+    sqlx::query("UPDATE provider_keys SET models = 'null' WHERE id = ?")
+        .bind(bad)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(state.store.provider_keys_map().await.is_err());
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_excludes_model_only_allowed_by_null_endpoint_key() {
+    let (address, state, directory) = scoped_gateway().await;
+    let endpoint = state.store.provider_endpoints(1).await.unwrap()[0].id;
+    let orphan = add_m_out_key(&state.store, Some(endpoint)).await;
+    let db = test_db(&directory, "ai.db").await;
+    sqlx::query("UPDATE provider_keys SET endpoint_id = NULL WHERE id = ?")
+        .bind(orphan)
+        .execute(&db)
+        .await
+        .unwrap();
+    let selected = state
+        .store
+        .upstream_key_for_attempt(
+            1,
+            Some(endpoint),
+            "m-out",
+            0,
+            &Default::default(),
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    assert!(selected.is_none());
+    assert_only_m_ok(address, &state).await;
+}
+
+#[tokio::test]
+async fn generation_includes_model_only_allowed_on_second_address() {
+    let (address, state, _directory) = scoped_gateway().await;
+    let second = state
+        .store
+        .append_provider_endpoint(1, "https://second.invalid")
+        .await
+        .unwrap();
+    add_m_out_key(&state.store, Some(second)).await;
+    let (prompt, candidates) = generate_with_scoped_keys(address, &state).await;
+    assert!(prompt.contains("model=m-out "));
+    assert_eq!(
+        candidates,
+        json!([
+            {"provider_id":1,"provider":"relay","model":"m-ok"},
+            {"provider_id":1,"provider":"relay","model":"m-out"}
+        ])
+    );
+}
+
 #[tokio::test]
 async fn generation_drops_invented_candidates_and_reports_dead_services() {
     let (address, state, _directory) = gateway(&["m-a".into(), "m-hallucinated".into()]).await;
+    let keyless = state
+        .store
+        .create_provider_without_keys(NewProvider {
+            name: "keyless".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "https://keyless.invalid".into(),
+            models: vec!["m-hallucinated".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(keyless.id, 2);
+    assert!(keyless.enabled && keyless.key_count == 0);
+    assert_eq!(keyless.models, ["m-hallucinated"]);
     let base = format!("http://{address}");
     let (client, cookie) = admin(&base, &state).await;
     enable_pool(&client, &base, &cookie).await;

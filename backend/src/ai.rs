@@ -19,10 +19,14 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PoolConcurrency {
+    // Bind workers to the same service lifetime as their configuration read.
+    // Pool edits take the write lock, never held while waiting for a permit.
+    configuration: Arc<tokio::sync::RwLock<()>>,
     services: std::sync::Mutex<std::collections::HashMap<i64, Arc<ServiceConcurrency>>>,
 }
 
 struct ServiceConcurrency {
+    configuration: Arc<tokio::sync::RwLock<()>>,
     counts: std::sync::Mutex<(usize, usize)>, // (active, limit)
     changed: tokio::sync::Notify,
 }
@@ -37,36 +41,49 @@ impl Drop for PoolConcurrencyPermit {
 }
 
 impl PoolConcurrency {
-    fn service(&self, service_id: i64, limit: usize) -> Arc<ServiceConcurrency> {
-        self.services
+    // Only bind from a fresh snapshot under the configuration lock. Workers
+    // keep the returned Arc and never reapply their batch's original limit.
+    fn bind_service(&self, service_id: i64, limit: usize) -> Arc<ServiceConcurrency> {
+        let service = self
+            .services
             .lock()
             .unwrap()
             .entry(service_id)
             .or_insert_with(|| {
                 Arc::new(ServiceConcurrency {
+                    configuration: self.configuration.clone(),
                     counts: std::sync::Mutex::new((0, limit)),
                     changed: tokio::sync::Notify::new(),
                 })
             })
-            .clone()
+            .clone();
+
+        // Publish the new limit on the counter already held by older workers.
+        let previous = std::mem::replace(&mut service.counts.lock().unwrap().1, limit);
+        if previous != limit {
+            service.changed.notify_waiters();
+        }
+        service
     }
 
-    fn set_limit(&self, service_id: i64, limit: usize) {
-        let service = self.service(service_id, limit);
-        service.counts.lock().unwrap().1 = limit;
-        service.changed.notify_waiters();
+    fn remove(&self, service_id: i64) {
+        self.services.lock().unwrap().remove(&service_id);
     }
+}
 
-    async fn acquire(&self, service_id: i64, limit: usize) -> PoolConcurrencyPermit {
-        let service = self.service(service_id, limit);
+impl ServiceConcurrency {
+    async fn acquire(self: &Arc<Self>) -> PoolConcurrencyPermit {
         loop {
             // notify_waiters also wakes futures created but not yet polled.
-            let notified = service.changed.notified();
+            let notified = self.changed.notified();
             {
-                let mut counts = service.counts.lock().unwrap();
+                // A commit can become visible before its future returns. Fence
+                // even previously bound workers until the writer publishes it.
+                let _snapshot = self.configuration.read().await;
+                let mut counts = self.counts.lock().unwrap();
                 if counts.0 < counts.1 {
                     counts.0 += 1;
-                    return PoolConcurrencyPermit(service.clone());
+                    return PoolConcurrencyPermit(self.clone());
                 }
             }
             notified.await;
@@ -93,6 +110,25 @@ pub struct AiPoolService {
     pub provider_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl AiPoolService {
+    fn from_row(row: sqlx::any::AnyRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            endpoint: row.try_get("endpoint")?,
+            model: row.try_get("model")?,
+            models: serde_json::from_str(row.try_get("models")?)
+                .map_err(|e| sqlx::Error::Decode(e.into()))?,
+            timeout_seconds: row.try_get("timeout_seconds")?,
+            concurrency: row.try_get("concurrency")?,
+            enabled: row.try_get("enabled")?,
+            provider_id: row.try_get("provider_id")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -207,22 +243,9 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
         rows.into_iter()
-            .map(|row| {
-                Ok(AiPoolService {
-                    id: row.get("id"),
-                    name: row.get("name"),
-                    endpoint: row.get("endpoint"),
-                    model: row.get("model"),
-                    models: serde_json::from_str(row.get("models")).map_err(|e| e.to_string())?,
-                    timeout_seconds: row.get("timeout_seconds"),
-                    concurrency: row.get("concurrency"),
-                    enabled: row.get("enabled"),
-                    provider_id: row.get("provider_id"),
-                    created_at: row.get("created_at"),
-                    updated_at: row.get("updated_at"),
-                })
-            })
-            .collect()
+            .map(AiPoolService::from_row)
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())
     }
 
     pub async fn create_ai_pool_service(
@@ -332,6 +355,7 @@ impl Store {
                 )
             }
         };
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         sqlx::query("UPDATE ai_pool_services SET name = ?, endpoint = ?, nonce = ?, ciphertext = ?, model = ?, models = ?, timeout_seconds = ?, concurrency = ?, enabled = ?, provider_id = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(input.name.trim())
             .bind(endpoint)
@@ -344,14 +368,23 @@ impl Store {
             .bind(input.enabled)
             .bind(input.provider_id)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
-        self.ai_pool_services()
-            .await?
-            .into_iter()
-            .find(|service| service.id == id)
-            .ok_or("service not saved".into())
+        let readback = sqlx::query("SELECT id, name, endpoint, model, models, timeout_seconds, concurrency, enabled, provider_id, created_at, updated_at FROM ai_pool_services WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut tx)
+            .await
+            .and_then(AiPoolService::from_row);
+        let service = match readback {
+            Ok(service) => service,
+            Err(error) => {
+                tx.rollback().await.map_err(|e| e.to_string())?;
+                return Err(error.to_string());
+            }
+        };
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(service)
     }
 
     pub async fn delete_ai_pool_service(&self, id: i64) -> Result<(), String> {
@@ -557,12 +590,17 @@ async fn create_pool_service(
     State(state): State<AppState>,
     Json(body): Json<PoolServiceBody>,
 ) -> Response {
+    let _edit = state.ai_concurrency.configuration.write().await;
     match state
         .store
         .create_ai_pool_service(body.into_input(), &state.keys)
         .await
     {
-        Ok(service) => Json(service).into_response(),
+        Ok(service) => {
+            // SQLite can reuse the rowid of a deleted service.
+            state.ai_concurrency.remove(service.id);
+            Json(service).into_response()
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -572,24 +610,39 @@ async fn update_pool_service(
     Path(id): Path<i64>,
     Json(body): Json<PoolServiceBody>,
 ) -> Response {
-    match state
-        .store
-        .update_ai_pool_service(id, body.into_input(), &state.keys)
-        .await
-    {
-        Ok(service) => {
-            state
-                .ai_concurrency
-                .set_limit(service.id, service.concurrency as usize);
-            Json(service).into_response()
-        }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    // Once admitted, the edit owns the lock independently of the HTTP
+    // request. Dropping the JoinHandle cannot interrupt commit or publication.
+    let edit = state
+        .ai_concurrency
+        .configuration
+        .clone()
+        .write_owned()
+        .await;
+    let update = tokio::spawn(async move {
+        let _edit = edit;
+        let service = state
+            .store
+            .update_ai_pool_service(id, body.into_input(), &state.keys)
+            .await?;
+        state
+            .ai_concurrency
+            .bind_service(service.id, service.concurrency as usize);
+        Ok::<_, String>(service)
+    });
+    match update.await {
+        Ok(Ok(service)) => Json(service).into_response(),
+        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "pool update task failed"),
     }
 }
 
 async fn delete_pool_service(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let _edit = state.ai_concurrency.configuration.write().await;
     match state.store.delete_ai_pool_service(id).await {
-        Ok(()) => Json(json!({"deleted":true})).into_response(),
+        Ok(()) => {
+            state.ai_concurrency.remove(id);
+            Json(json!({"deleted":true})).into_response()
+        }
         Err(message) => error(StatusCode::NOT_FOUND, message),
     }
 }
@@ -957,7 +1010,7 @@ fn name_repeats_slug(name: &str, raw_slug: &str, slug: &str) -> bool {
 /// Validate planner output against the real catalog and existing routes.
 ///
 /// Proposals are first validated independently (candidates restricted to real
-/// enabled provider-owned pairs, slug/name/patterns sanitized), then merged by
+/// catalog pairs, slug/name/patterns sanitized), then merged by
 /// family: batches are packed so a family is never split, but the planner may
 /// still split one family across replies, and two batches may propose the same
 /// slug. Proposals sharing the family of their first validated candidate are
@@ -987,6 +1040,7 @@ fn sanitize_proposals(
         let raw_slug = object.get("slug").and_then(Value::as_str).unwrap_or("");
         let slug = slugify(raw_slug);
         let mut candidates = Vec::new();
+        let mut family = None;
         let mut seen = std::collections::HashSet::new();
         for candidate in object
             .get("candidates")
@@ -1000,33 +1054,28 @@ fn sanitize_proposals(
             let Some(model) = candidate.get("model").and_then(Value::as_str) else {
                 continue;
             };
+            // Only exact pairs offered to the planner have a family. An
+            // enabled provider may own a model outside all enabled key scopes.
+            let pair = (provider_id, model.to_owned());
+            let Some(candidate_family) = families.get(&pair) else {
+                continue;
+            };
             let Some(provider) = providers
                 .iter()
                 .find(|provider| provider.id == provider_id && provider.enabled)
             else {
                 continue;
             };
-            if !provider.models.iter().any(|owned| owned == model) {
-                continue;
-            }
-            if seen.insert((provider_id, model.to_string())) {
+            if seen.insert(pair) {
+                family.get_or_insert(candidate_family);
                 candidates.push(
                     json!({"provider_id":provider_id,"provider":provider.name,"model":model}),
                 );
             }
         }
-        let Some(first) = candidates.first() else {
+        let Some(family) = family.cloned() else {
             continue;
         };
-        let family = families
-            .get(&(
-                first["provider_id"].as_i64().unwrap_or_default(),
-                first["model"].as_str().unwrap_or_default().to_string(),
-            ))
-            .cloned()
-            .unwrap_or_else(|| {
-                crate::metadata::base_model(first["model"].as_str().unwrap_or_default())
-            });
         let raw_name = object
             .get("name")
             .and_then(Value::as_str)
@@ -1047,6 +1096,7 @@ fn sanitize_proposals(
             .chars()
             .take(500)
             .collect::<String>();
+        let mut seen_patterns = std::collections::HashSet::new();
         let mut patterns = object
             .get("patterns")
             .and_then(Value::as_array)
@@ -1054,7 +1104,7 @@ fn sanitize_proposals(
             .flatten()
             .filter_map(Value::as_str)
             .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
+            .filter(|pattern| !pattern.is_empty() && seen_patterns.insert(*pattern))
             .take(8)
             .map(str::to_owned)
             .collect::<Vec<_>>();
@@ -1180,6 +1230,7 @@ pub async fn generate_routes(
         }
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
+    let configuration = state.ai_concurrency.configuration.read().await;
     let services = match state.store.ai_pool_services().await {
         Ok(services) => services,
         Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -1200,7 +1251,11 @@ pub async fn generate_routes(
             .await
         {
             Ok(PoolServiceResolution::Ready { endpoint, secret }) => {
-                active.push((service, secret, endpoint));
+                // Later batches must not look up a recycled id after deletion.
+                let concurrency = state
+                    .ai_concurrency
+                    .bind_service(service.id, service.concurrency as usize);
+                active.push((service, secret, endpoint, concurrency));
             }
             Ok(PoolServiceResolution::Skipped(reason)) => skipped.push(SkippedAiPoolService {
                 id: service.id,
@@ -1210,6 +1265,7 @@ pub async fn generate_routes(
             Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
         }
     }
+    drop(configuration);
     if active.is_empty() {
         if skipped.is_empty() {
             return error(
@@ -1232,9 +1288,11 @@ pub async fn generate_routes(
         )
             .into_response();
     }
-    // Frontend-supplied family hints win over the server-side derivation; both
-    // sides are restricted to real (enabled provider, owned model) pairs so a
-    // hint can never invent a family for a model that is not routable.
+    let scopes = match state.store.routable_model_scopes().await {
+        Ok(scopes) => scopes,
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    // Hints can group eligible models but cannot add pairs to the catalog.
     let hint_map: std::collections::HashMap<(i64, String), String> = body
         .families
         .iter()
@@ -1243,11 +1301,19 @@ pub async fn generate_routes(
             Some(((hint.provider_id, hint.model.clone()), family))
         })
         .collect();
-    let mut catalog: Vec<CatalogEntry> = providers
-        .iter()
-        .filter(|provider| provider.enabled && provider.key_count > 0)
-        .flat_map(|provider| {
-            provider.models.iter().map(|model| CatalogEntry {
+    let mut catalog = Vec::new();
+    for provider in providers.iter().filter(|provider| provider.enabled) {
+        let Some(scope) = scopes.get(&provider.id) else {
+            continue;
+        };
+        for model in &provider.models {
+            if scope
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(model))
+            {
+                continue;
+            }
+            catalog.push(CatalogEntry {
                 provider_id: provider.id,
                 provider: provider.name.clone(),
                 model: model.clone(),
@@ -1258,9 +1324,9 @@ pub async fn generate_routes(
                     .get(&(provider.id, model.clone()))
                     .cloned()
                     .unwrap_or_else(|| crate::metadata::base_model(model)),
-            })
-        })
-        .collect();
+            });
+        }
+    }
     if catalog.is_empty() {
         return error(
             StatusCode::CONFLICT,
@@ -1371,7 +1437,7 @@ pub async fn generate_routes(
     let mut assignment_txs = Vec::new();
     let mut worker_services: Vec<usize> = Vec::new();
     let mut workers = tokio::task::JoinSet::new();
-    for (service_index, (service, secret, endpoint)) in active.iter().enumerate() {
+    for (service_index, (service, secret, endpoint, concurrency)) in active.iter().enumerate() {
         for _ in 0..service.concurrency {
             // Channels are indexed by global worker id, never by service
             // index: several workers share one service, and the scheduler
@@ -1381,9 +1447,7 @@ pub async fn generate_routes(
             assignment_txs.push(assign_tx);
             worker_services.push(service_index);
             let events = event_tx.clone();
-            let concurrency = state.ai_concurrency.clone();
-            let service_id = service.id;
-            let service_limit = service.concurrency as usize;
+            let concurrency = concurrency.clone();
             let client = state.http();
             let endpoint = endpoint.to_string();
             let model = service.model.clone();
@@ -1394,7 +1458,7 @@ pub async fn generate_routes(
                     let Some(Assignment { batch }) = assign_rx.recv().await else {
                         break;
                     };
-                    let permit = concurrency.acquire(service_id, service_limit).await;
+                    let permit = concurrency.acquire().await;
                     let result =
                         pool_chat(&client, &endpoint, &secret, &model, timeout, &batch.content)
                             .await
@@ -1567,20 +1631,106 @@ pub fn routes() -> axum::Router<AppState> {
 #[cfg(test)]
 mod concurrency_tests {
     use super::*;
+    use futures_util::FutureExt;
+
+    fn service_body(name: &str, concurrency: i64) -> Json<PoolServiceBody> {
+        Json(PoolServiceBody {
+            name: name.into(),
+            endpoint: "https://planner.invalid".into(),
+            provider_id: None,
+            secret: uuid::Uuid::new_v4().to_string(),
+            model: "planner".into(),
+            models: vec![],
+            timeout_seconds: 10,
+            concurrency,
+            enabled: true,
+        })
+    }
+
+    #[tokio::test]
+    async fn cancelling_admitted_update_still_publishes_limit_to_bound_workers() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("ai.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let created = create_pool_service(State(state.clone()), service_body("A", 2)).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let id = state.store.ai_pool_services().await.unwrap()[0].id;
+        let bound = state.ai_concurrency.bind_service(id, 2);
+        let held = bound.acquire().await;
+
+        // On this single-threaded runtime the spawned edit cannot run until
+        // we yield. Drop the handler as soon as it hands off the write guard.
+        let update = update_pool_service(State(state.clone()), Path(id), service_body("A", 1));
+        assert!(update.now_or_never().is_none());
+        assert!(bound.acquire().now_or_never().is_none());
+        let published = state.ai_concurrency.configuration.read().await;
+        assert_eq!(
+            state.store.ai_pool_services().await.unwrap()[0].concurrency,
+            1
+        );
+        drop(published);
+        assert!(bound.acquire().now_or_never().is_none());
+        drop(held);
+        assert!(bound.acquire().now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn sqlite_reused_service_id_gets_independent_permits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("ai.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let create = async |name: &str, limit| {
+            let response =
+                create_pool_service(State(state.clone()), service_body(name, limit)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            state.store.ai_pool_services().await.unwrap().pop().unwrap()
+        };
+        let pool = &state.ai_concurrency;
+        let a = create("A", 1).await;
+        let old = pool.bind_service(a.id, a.concurrency as usize);
+        let held = old.acquire().await;
+        let deleted = delete_pool_service(State(state.clone()), Path(a.id)).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let b = create("B", 2).await;
+        assert_eq!(b.id, a.id);
+
+        let current = pool.bind_service(b.id, b.concurrency as usize);
+        let acquire = || current.acquire().now_or_never();
+        let first = acquire().expect("A's in-flight work must not block B");
+        let second = acquire().expect("B must get its configured second slot");
+        drop(held);
+        let _late_batch = old.acquire().now_or_never().unwrap();
+        assert!(acquire().is_none());
+
+        let updated =
+            update_pool_service(State(state.clone()), Path(b.id), service_body("B", 1)).await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        drop(first);
+        assert!(acquire().is_none());
+        drop(second);
+        assert!(acquire().is_some());
+    }
 
     #[tokio::test]
     async fn service_permits_are_shared_and_follow_live_limit_changes() {
         let pool = PoolConcurrency::default();
-        let first = pool.acquire(7, 1).await;
-        let second_request = pool.acquire(7, 1);
+        let service = pool.bind_service(7, 1);
+        let first = service.acquire().await;
+        let other_request = pool.bind_service(7, 1);
+        let second_request = other_request.acquire();
         tokio::pin!(second_request);
         assert!(futures_util::poll!(&mut second_request).is_pending());
         // A different service is independent of the saturated service.
-        let other_service = pool.acquire(8, 1).await;
-        pool.set_limit(7, 2);
+        let other_service = pool.bind_service(8, 1).acquire().await;
+        let stale = pool.bind_service(7, 2);
         let second = second_request.await;
-        pool.set_limit(7, 1);
-        let next = pool.acquire(7, 2); // an old request cannot restore an old limit
+        pool.bind_service(7, 1);
+        // An already bound worker cannot restore its old limit.
+        let next = stale.acquire();
         tokio::pin!(next);
         assert!(futures_util::poll!(&mut next).is_pending());
         drop(first);
@@ -1590,12 +1740,53 @@ mod concurrency_tests {
         drop(next);
         drop(other_service);
         // A cancelled waiter owns no slot and cannot strand the next attempt.
-        let held = pool.acquire(7, 1).await;
-        let mut cancelled = Box::pin(pool.acquire(7, 1));
+        let held = service.acquire().await;
+        let mut cancelled = Box::pin(service.acquire());
         assert!(futures_util::poll!(&mut cancelled).is_pending());
         drop(cancelled);
         drop(held);
-        let _replacement = pool.acquire(7, 1).await;
+        let _replacement = service.acquire().await;
+    }
+}
+
+#[cfg(test)]
+mod proposal_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_cap_counts_only_unique_valid_aliases_in_order() {
+        let provider = Provider {
+            id: 1,
+            name: "relay".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: String::new(),
+            models: vec!["model".into()],
+            key_count: 1,
+            group_id: String::new(),
+            enabled: true,
+            plugin_id: None,
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        };
+        let sanitize = |patterns: Value| {
+            let routes = sanitize_proposals(
+                vec![json!({
+                    "slug": "route",
+                    "candidates": [{"provider_id": 1, "model": "model"}],
+                    "patterns": patterns
+                })],
+                std::slice::from_ref(&provider),
+                &std::collections::HashMap::from([((1, "model".into()), "model".into())]),
+                &mut Default::default(),
+            );
+            routes[0]["patterns"].clone()
+        };
+        assert_eq!(
+            sanitize(json!([" a ", "b", "a", "c", "d", "e", "f", "g", "h", "i"])),
+            json!(["a", "b", "c", "d", "e", "f", "g", "h"])
+        );
+        assert_eq!(sanitize(json!([null, " ", " x ", "x"])), json!(["x"]));
+        assert_eq!(sanitize(json!([null, " "])), json!(["route"]));
     }
 }
 
