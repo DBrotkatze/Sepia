@@ -1,6 +1,7 @@
 use super::model::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
+use std::num::NonZeroU64;
 
 fn content_block(value: &Value) -> Result<ContentBlock, String> {
     let part = object(value)?;
@@ -382,6 +383,28 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
     )?;
     Ok(response)
 }
+
+#[derive(Default, serde::Serialize)]
+struct NativeUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read_input_tokens: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation_input_tokens: Option<NonZeroU64>,
+}
+
+impl NativeUsage {
+    fn new(input: u64, output: u64, cached: u64, cache_write: u64) -> Self {
+        Self {
+            input_tokens: input.saturating_sub(cached.saturating_add(cache_write)),
+            output_tokens: output,
+            cache_read_input_tokens: NonZeroU64::new(cached),
+            cache_creation_input_tokens: NonZeroU64::new(cache_write),
+        }
+    }
+}
+
 pub fn encode_response(response: &ChatResponse) -> Value {
     let (stop_reason, stop_sequence) =
         match (&response.native_stop_sequence, response.finish_reason) {
@@ -390,7 +413,13 @@ pub fn encode_response(response: &ChatResponse) -> Value {
             }
             _ => (anthropic_finish(response.finish_reason), Value::Null),
         };
-    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":{"input_tokens":response.input_tokens.saturating_sub(response.cached_tokens.saturating_add(response.cache_write_tokens)),"output_tokens":response.output_tokens}})
+    let usage = NativeUsage::new(
+        response.input_tokens,
+        response.output_tokens,
+        response.cached_tokens,
+        response.cache_write_tokens,
+    );
+    json!({"id":response.id,"type":"message","role":"assistant","model":response.model,"content":response.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>(),"stop_reason":stop_reason,"stop_sequence":stop_sequence,"usage":usage})
 }
 #[derive(Default)]
 pub struct Encoder {
@@ -399,7 +428,7 @@ pub struct Encoder {
     next_index: usize,
     text_index: Option<usize>,
     calls: std::collections::BTreeMap<usize, usize>,
-    usage: (u64, u64),
+    usage: NativeUsage,
 }
 
 impl Encoder {
@@ -441,9 +470,11 @@ impl Encoder {
                 cached_tokens,
                 cache_write_tokens,
                 ..
-            } => Some((
-                input_tokens.saturating_sub((*cached_tokens).saturating_add(*cache_write_tokens)),
+            } => Some(NativeUsage::new(
+                *input_tokens,
                 *output_tokens,
+                *cached_tokens,
+                *cache_write_tokens,
             )),
             _ => None,
         });
@@ -455,8 +486,7 @@ impl Encoder {
             match event {
                 StreamEvent::Start { id, model } if !self.started => {
                     self.started = true;
-                    let (input_tokens, output_tokens) = self.usage;
-                    output.push((Some("message_start"), json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}}})));
+                    output.push((Some("message_start"), json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"stop_reason":null,"stop_sequence":null,"usage":self.usage}})));
                     self.text_index =
                         Some(self.start_block(&mut output, json!({"type":"text","text":""})));
                 }
@@ -501,8 +531,7 @@ impl Encoder {
                     for (_, index) in std::mem::take(&mut self.calls) {
                         Self::stop_block(&mut output, index);
                     }
-                    let (input_tokens, output_tokens) = self.usage;
-                    output.push((Some("message_delta"), json!({"type":"message_delta","delta":{"stop_reason":anthropic_finish(*reason)},"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens}})));
+                    output.push((Some("message_delta"), json!({"type":"message_delta","delta":{"stop_reason":anthropic_finish(*reason)},"usage":self.usage})));
                     output.push((Some("message_stop"), json!({"type":"message_stop"})));
                     self.stopped = true;
                     break;

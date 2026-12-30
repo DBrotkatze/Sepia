@@ -120,13 +120,12 @@ fn anthropic_cache_usage_normalizes_to_inclusive_input_and_splits_back_on_the_wi
     assert_eq!(decoded.input_tokens, 140);
     assert_eq!(decoded.cached_tokens, 80);
     assert_eq!(decoded.cache_write_tokens, 40);
-    // The native encoder returns the exclusive convention to the client.
-    // It does not emit cache detail (existing wire contract), so re-parsing
-    // that wire sees only the raw input.
     let encoded = encode_response(Protocol::Anthropic, &decoded);
-    assert_eq!(encoded["usage"]["input_tokens"], 20);
+    let expected = json!({"input_tokens":20,"output_tokens":7,
+        "cache_read_input_tokens":80,"cache_creation_input_tokens":40});
+    assert_eq!(encoded["usage"], expected);
     let reparsed = decode_response(Protocol::Anthropic, encoded).unwrap();
-    assert_eq!(reparsed.input_tokens, 20);
+    assert_eq!(reparsed, decoded);
 
     let sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude\",\"usage\":{\"input_tokens\":20,\"output_tokens\":1,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":40}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     let events = decode_sse(Protocol::Anthropic, sse).unwrap();
@@ -151,19 +150,40 @@ fn anthropic_cache_usage_normalizes_to_inclusive_input_and_splits_back_on_the_wi
         .iter()
         .find(|frame| frame["type"] == "message_start")
         .unwrap();
-    assert_eq!(start["message"]["usage"]["input_tokens"], 20);
-    // Same wire contract for SSE: the encoder emits exclusive input without
-    // cache detail, so a re-decode of OUR wire sees the raw 20.
-    let redecoded = decode_sse(Protocol::Anthropic, &wire).unwrap();
-    let reparsed_usage = redecoded
+    assert_eq!(start["message"]["usage"], expected);
+    let delta = frames
         .iter()
-        .rev()
-        .find_map(|event| match event {
-            StreamEvent::Usage { input_tokens, .. } => Some(*input_tokens),
-            _ => None,
-        })
+        .find(|frame| frame["type"] == "message_delta")
         .unwrap();
-    assert_eq!(reparsed_usage, 20);
+    assert_eq!(delta["usage"], expected);
+    assert_eq!(decode_sse(Protocol::Anthropic, &wire).unwrap(), events);
+}
+
+#[test]
+fn anthropic_cache_usage_omits_unused_fields() {
+    for (usage, input) in [
+        (json!({"input_tokens":10,"output_tokens":2}), 10),
+        (
+            json!({"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":4}),
+            14,
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":3}),
+            13,
+        ),
+        (
+            json!({"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":4,"cache_creation_input_tokens":3}),
+            17,
+        ),
+    ] {
+        let native = json!({"content":[],"usage":usage});
+        let decoded = decode_response(Protocol::Anthropic, native).unwrap();
+        assert_eq!(decoded.input_tokens, input);
+        assert_eq!(
+            encode_response(Protocol::Anthropic, &decoded)["usage"],
+            usage
+        );
+    }
 }
 
 #[test]
@@ -209,14 +229,9 @@ fn anthropic_encoding_has_required_start_usage_and_single_content_block_lifecycl
             "message_stop",
         ]
     );
-    assert_eq!(
-        payloads[0]["message"]["usage"]["input_tokens"].as_u64(),
-        Some(25)
-    );
-    assert_eq!(
-        payloads[0]["message"]["usage"]["output_tokens"].as_u64(),
-        Some(15)
-    );
+    let expected = json!({"input_tokens":25,"output_tokens":15});
+    assert_eq!(payloads[0]["message"]["usage"], expected);
+    assert_eq!(payloads[5]["usage"], expected);
     assert_eq!(decode_sse(Protocol::Anthropic, &wire).unwrap(), events);
 }
 
@@ -865,6 +880,7 @@ fn anthropic_usage_frame_waits_for_block_close_and_terminal() {
     assert_eq!(delta["delta"]["stop_reason"], "end_turn");
     assert_eq!(
         delta["usage"],
-        json!({"input_tokens":22,"output_tokens":12})
+        json!({"input_tokens":22,"output_tokens":12,
+            "cache_read_input_tokens":5,"cache_creation_input_tokens":3})
     );
 }
