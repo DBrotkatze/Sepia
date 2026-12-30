@@ -1,5 +1,8 @@
-use axum::{Router, routing::get};
-use sepia_gateway::{NewProvider, ProviderProtocol, Store};
+use axum::{Router, http::StatusCode, routing::get};
+use sepia_gateway::{
+    NewProvider, Provider, ProviderProtocol, Store, provider_monitor::check_provider,
+    proxy::ProxyHealth, server::AppState, store::ProviderMonitor,
+};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -188,4 +191,154 @@ async fn monitor_checks_the_base_address_instead_of_the_version_path() {
     let monitor = state.store.provider_monitor(provider.id).await.unwrap();
     assert_eq!(monitor.status, "online");
     assert!(monitor.last_checked_at.is_some());
+}
+
+struct MonitorFixture {
+    state: AppState,
+    provider: Provider,
+    pool_id: i64,
+    entry_id: i64,
+    _directory: tempfile::TempDir,
+}
+
+impl MonitorFixture {
+    async fn new(router: Router) -> Self {
+        // The same listener can answer both absolute-form proxy requests and
+        // origin-form requests when the pool falls back to a direct connection.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, router).into_future());
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("monitor.db"))
+            .await
+            .unwrap();
+        store
+            .set_setting("proxy_pool_enabled", &Value::Bool(true))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("monitor", 2, 60).await.unwrap();
+        let mut provider = store
+            .create_provider_without_keys(NewProvider {
+                name: "monitored".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{address}"),
+                models: vec!["model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+        provider.proxy_pool_id = Some(pool.id);
+        store
+            .update_provider_monitor(provider.id, true, 5, 10, 1, 1)
+            .await
+            .unwrap();
+
+        let state = AppState::for_testing(store).await;
+        let entry = state
+            .store
+            .add_proxy_entry(
+                pool.id,
+                "http",
+                "127.0.0.1",
+                i64::from(address.port()),
+                "",
+                None,
+                &state.keys,
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .record_proxy_outcome(
+                entry.id,
+                false,
+                5,
+                "previous failure",
+                pool.fail_threshold,
+                pool.cooldown_seconds,
+            )
+            .await
+            .unwrap();
+        Self {
+            state,
+            provider,
+            pool_id: pool.id,
+            entry_id: entry.id,
+            _directory: directory,
+        }
+    }
+
+    async fn monitor(&self) -> ProviderMonitor {
+        self.state
+            .store
+            .provider_monitor(self.provider.id)
+            .await
+            .unwrap()
+    }
+
+    async fn check(&self, exempt_codes: &[u16]) -> bool {
+        check_provider(
+            &self.state,
+            self.provider.clone(),
+            self.monitor().await,
+            1,
+            exempt_codes,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn health(&self) -> ProxyHealth {
+        self.state
+            .store
+            .proxy_health(self.pool_id)
+            .await
+            .unwrap()
+            .remove(&self.entry_id)
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn connected_proxy_timeout_only_counts_against_provider() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let forwarded = Arc::new(AtomicBool::new(false));
+    let observed = forwarded.clone();
+    let fixture = MonitorFixture::new(Router::new().fallback(move |uri: axum::http::Uri| {
+        observed.store(uri.authority().is_some(), Ordering::SeqCst);
+        async { tokio::time::sleep(std::time::Duration::from_secs(5)).await }
+    }))
+    .await;
+
+    assert!(fixture.check(&[]).await);
+    assert!(forwarded.load(Ordering::SeqCst));
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 1);
+    assert!(health.cooldown_until.is_none());
+    assert_eq!(health.last_error, "previous failure");
+    let monitor = fixture.monitor().await;
+    assert_eq!(monitor.status, "offline");
+    assert_eq!(monitor.consecutive_failures, 1);
+}
+
+#[tokio::test]
+async fn rejected_proxy_connect_handshake_still_counts_against_proxy() {
+    let fixture =
+        MonitorFixture::new(Router::new().fallback(|| async { StatusCode::FORBIDDEN })).await;
+    let endpoint = fixture.provider.endpoint.replacen("http:", "https:", 1);
+    fixture
+        .state
+        .store
+        .sync_provider_endpoints(fixture.provider.id, &[endpoint])
+        .await
+        .unwrap();
+
+    fixture.check(&[]).await;
+    let health = fixture.health().await;
+    assert_eq!(health.consecutive_failures, 2);
+    assert!(health.cooldown_until.is_some());
 }

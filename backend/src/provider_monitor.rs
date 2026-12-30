@@ -92,10 +92,14 @@ pub async fn check_provider(
             Err(error) => {
                 let latency = started.elapsed().as_millis() as i64;
                 let message = error.to_string();
-                state
-                    .proxies
-                    .record(&state.store, &selection, false, latency, &message)
-                    .await;
+                // As in the relay, only connection or handshake failures implicate
+                // the proxy. Waiting for upstream headers can also time out here.
+                if error.is_connect() {
+                    state
+                        .proxies
+                        .record(&state.store, &selection, false, latency, &message)
+                        .await;
+                }
                 last_latency = Some(latency);
                 last_error = Some(message);
                 continue;
