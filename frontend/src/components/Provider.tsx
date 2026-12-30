@@ -8,7 +8,7 @@ import { KEY_PROBE_CONCURRENCY, addSelectedModels, filterModels, mergeDetectedMo
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
-import { detectedKeyScope, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
+import { applyKeyScopeDetection, detectedKeyScope, invalidateEndpointKeys, planProviderKeySave, updateProviderKeyValue, type ProviderEndpointDraftState, type ProviderKeyDraftState } from '../key-drafts'
 import { copyText } from '../clipboard'
 export type { Provider } from '../workspace'
 export type { ProviderKeyDraft } from '../api'
@@ -21,7 +21,7 @@ let keyDraftId = 0
 let endpointDraftId = 0
 /** How often the dialog reads a running model sync job. */
 const MODEL_SYNC_POLL_MS = 1500
-const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, error: null, check: null, probe: null, endpointId, storedId })
+const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', sourceRevision: 0, configured, models, error: null, check: null, probe: null, endpointId, storedId })
 const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]; keys: KeyDraft[] } => {
   if (!provider) {
     const first = ++endpointDraftId
@@ -166,26 +166,26 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   // A key can only serve the provider models its own catalog lists, so a
   // limited scope starts from that intersection instead of every model.
-  // A detection that settles after the limit was cleared must not limit the
-  // key again, and one that fails leaves the manual checkboxes in place.
+  // A failed detection leaves the manual checkboxes in place.
   const detectKeyScope = async (key: KeyDraft) => {
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
     setScopeDetecting((current) => [...current, key.id])
     try {
       const detected = await discoverKey(key, address)
       const scope = detectedKeyScope(models, detected)
-      setKeyDrafts((current) => current.map((item) => item.id !== key.id || item.models === null ? item : { ...item, models: scope, error: scope.length ? null : t('keyScopeNoMatch') }))
+      setKeyDrafts((current) => applyKeyScopeDetection(current, key, { models: scope, error: scope.length ? null : t('keyScopeNoMatch') }))
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause)
-      setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, error: message } : item))
+      setKeyDrafts((current) => applyKeyScopeDetection(current, key, { error: message }))
     } finally {
       setScopeDetecting((current) => current.filter((id) => id !== key.id))
     }
   }
   const limitKeyModels = (key: KeyDraft) => {
-    setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: [], error: null } : item))
+    const scope: string[] = []
+    setKeyDrafts((current) => current.map((item) => item.id === key.id ? { ...item, models: scope, error: null } : item))
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
-    if (canDiscover && (pluginId || address.trim())) void detectKeyScope(key)
+    if (canDiscover && (pluginId || address.trim())) void detectKeyScope({ ...key, models: scope })
   }
   const runFetch = async () => {
     setFetching(true)
@@ -387,7 +387,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setEndpointDrafts((current) => [...current, { id, storedId: null, endpoint: '' }])
     setKeyDrafts((current) => [...current, createKeyDraft(id)])
   }
-  const updateEndpoint = (id: number, value: string) => setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value } : entry))
+  const updateEndpoint = (id: number, value: string) => {
+    setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value } : entry))
+    setKeyDrafts((current) => invalidateEndpointKeys(current, id))
+  }
   const removeEndpoint = (id: number) => {
     if (endpointDrafts.length <= 1) return
     const removed = keyDrafts.filter((key) => key.endpointId === id).flatMap((key) => key.storedId === null ? [] : [key.storedId])
