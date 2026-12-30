@@ -445,18 +445,26 @@ fn windows_replace_file(source: &Path, destination: &Path) -> Result<(), String>
 /// the installation (e.g. a rebuilt container image) moved past the staged
 /// update, so the stale staging is removed instead.
 pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
-    let marker = read_marker(data_directory)?;
+    let Some(marker) = read_marker(data_directory) else {
+        cleanup_update_work(data_directory, None);
+        return None;
+    };
     let staged = semver::Version::parse(&marker.version).ok()?;
     let current = current_version();
     if staged < current {
         let _ = std::fs::remove_file(marker_path(data_directory));
         if let Some(directory) = marker_stage_directory(data_directory, &marker) {
-            let _ = std::fs::remove_dir_all(directory);
+            if directory != version_directory(data_directory, &current.to_string()) {
+                let _ = std::fs::remove_dir_all(directory);
+            }
         }
-        let _ = std::fs::remove_dir_all(version_directory(data_directory, &staged.to_string()));
+        cleanup_update_work(data_directory, None);
         return None;
     }
     if staged == current {
+        let active_directory = marker_stage_directory(data_directory, &marker);
+        let _ = std::fs::remove_file(marker_path(data_directory));
+        cleanup_update_work(data_directory, active_directory.as_deref());
         return None;
     }
     let directory = marker_stage_directory(data_directory, &marker)?;
@@ -467,6 +475,7 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     if !binary.is_file() || !frontend.join("index.html").is_file() {
         return None;
     }
+    cleanup_update_work(data_directory, Some(&directory));
     Some((binary, frontend))
 }
 
@@ -477,6 +486,7 @@ pub async fn validate_staged_binary(
     binary: &Path,
     frontend_directory: &Path,
     data_directory: &Path,
+    expected_version: &str,
 ) -> Result<(), String> {
     let mut command = tokio::process::Command::new(binary);
     command
@@ -495,7 +505,14 @@ pub async fn validate_staged_binary(
         .map_err(|_| "staged gateway startup check timed out".to_string())?
         .map_err(|error| format!("staged gateway could not start: {error}"))?;
     if output.status.success() {
-        return Ok(());
+        let version = String::from_utf8_lossy(&output.stdout);
+        let version = version.trim();
+        if version == expected_version {
+            return Ok(());
+        }
+        return Err(format!(
+            "staged gateway version mismatch: expected {expected_version}, got {version:?}"
+        ));
     }
     let detail = String::from_utf8_lossy(&output.stderr);
     let detail = detail.trim();
@@ -510,6 +527,42 @@ pub async fn validate_staged_binary(
             output.status,
             detail.chars().take(512).collect::<String>()
         ))
+    }
+}
+
+fn cleanup_update_work(data_directory: &Path, keep: Option<&Path>) {
+    let updates = updates_directory(data_directory);
+    let Ok(entries) = std::fs::read_dir(&updates) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.is_some_and(|keep| keep == path) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".download-") || name.starts_with(".stage-") {
+            let _ = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir_all(&path));
+            continue;
+        }
+        if name.starts_with(".current-") && name.ends_with(".json") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let staged_version = name
+            .rsplit_once('-')
+            .filter(|(_, suffix)| {
+                suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .map_or(name.as_str(), |(version, _)| version);
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && semver::Version::parse(staged_version)
+                .is_ok_and(|version| version < current_version())
+        {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -603,13 +656,29 @@ pub fn schedule_restart(
     proxies: crate::proxy::ProxyRuntime,
     operation: crate::maintenance::OperationGuard,
     updates: UpdateJobs,
+    maintenance: crate::maintenance::Maintenance,
 ) {
     tokio::spawn(async move {
         let _operation = operation;
         // Let the HTTP response flush before the process is replaced.
         tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+        let freeze = match maintenance.enter(std::time::Duration::from_secs(60)).await {
+            Ok(freeze) => freeze,
+            Err(message) => {
+                let report = format!("self-update restart cancelled: {message}");
+                report_handoff_failure(&mut std::io::stderr(), &report);
+                discard_staged_update(&data_directory);
+                updates.fail(report.clone());
+                tunnels.resume_after_handoff(Some(report)).await;
+                return;
+            }
+        };
         if let Some((binary, frontend)) = handoff_target(&data_directory) {
-            if let Err(message) = validate_staged_binary(&binary, &frontend, &data_directory).await
+            let expected = read_marker(&data_directory)
+                .map(|marker| marker.version)
+                .unwrap_or_default();
+            if let Err(message) =
+                validate_staged_binary(&binary, &frontend, &data_directory, &expected).await
             {
                 let report = format!("self-update handoff rejected: {message}");
                 report_handoff_failure(&mut std::io::stderr(), &report);
@@ -632,7 +701,12 @@ pub fn schedule_restart(
                 updates.fail(report.clone());
                 tunnels.resume_after_handoff(Some(report)).await;
             }
+        } else {
+            let report = "self-update restart cancelled: staged update is no longer available";
+            updates.fail(report);
+            tunnels.resume_after_handoff(Some(report.into())).await;
         }
+        drop(freeze);
     });
 }
 
@@ -956,8 +1030,13 @@ pub async fn stage_release(
                 && previous_directory != destination
                 && previous_directory != legacy
             {
-                let _ = tokio::fs::remove_dir_all(previous_directory).await;
+                let active = previous_directory
+                    == version_directory(data_directory, &current_version().to_string());
+                if !active {
+                    let _ = tokio::fs::remove_dir_all(previous_directory).await;
+                }
             }
+            cleanup_update_work(data_directory, Some(&destination));
             Ok(())
         }
         .await;
@@ -1111,6 +1190,7 @@ async fn install_update(
                 state.proxies.clone(),
                 operation,
                 state.self_update.clone(),
+                state.maintenance().clone(),
             );
         }
         Err(message) => state.self_update.fail(message),
