@@ -118,6 +118,8 @@ pub enum ToolChoice {
     Auto,
     None,
     Required,
+    /// Gemini permits either text or a schema-validated function call.
+    Validated,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -175,6 +177,26 @@ pub fn thinking_level(level: Option<&Value>, budget: Option<&Value>) -> Option<S
 }
 
 impl ChatRequest {
+    /// Other protocols can keep VALIDATED calls optional by exposing only
+    /// the allowed functions, without forcing a particular tool.
+    pub(super) fn non_gemini_tools(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.iter().filter(|tool| {
+            self.tool_choice != ToolChoice::Validated
+                || self.allowed_tools.is_empty()
+                || self.allowed_tools.contains(&tool.name)
+        })
+    }
+
+    pub(super) fn non_gemini_tool_mode(&self, required: &'static str) -> Option<&'static str> {
+        match self.tool_choice {
+            ToolChoice::Validated => None,
+            ToolChoice::Auto if self.allowed_tools.is_empty() => None,
+            ToolChoice::Auto => Some("auto"),
+            ToolChoice::None => Some("none"),
+            ToolChoice::Required => Some(required),
+        }
+    }
+
     /// The thinking level the client asked for, read from the passthrough
     /// controls of its own protocol: OpenAI `reasoning_effort`, Anthropic
     /// `thinking` (`budget_tokens` or `output_config.effort`), the vendor

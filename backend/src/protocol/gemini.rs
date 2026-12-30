@@ -94,23 +94,28 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                 .get("functionCallingConfig")
                 .or_else(|| config.get("function_calling_config"))
         });
+    let allowed_names = || {
+        config
+            .and_then(|config| {
+                config
+                    .get("allowedFunctionNames")
+                    .or_else(|| config.get("allowed_function_names"))
+            })
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
     let (tool_choice, allowed_tools) = match config
         .and_then(|config| config.get("mode"))
         .and_then(Value::as_str)
     {
         None | Some("AUTO" | "MODE_UNSPECIFIED") => (ToolChoice::Auto, Vec::new()),
         Some("NONE") => (ToolChoice::None, Vec::new()),
-        Some("ANY" | "VALIDATED") => (
-            ToolChoice::Required,
-            config
-                .and_then(|config| config.get("allowedFunctionNames"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-        ),
+        Some("ANY") => (ToolChoice::Required, allowed_names()),
+        Some("VALIDATED") => (ToolChoice::Validated, allowed_names()),
         _ => return Err("invalid function calling mode".into()),
     };
     Ok(ChatRequest {
@@ -339,7 +344,13 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         value["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters})).collect::<Vec<_>>()}]);
     }
     if request.tool_choice != ToolChoice::Auto || !request.allowed_tools.is_empty() {
-        value["toolConfig"] = json!({"functionCallingConfig":{"mode":match request.tool_choice { ToolChoice::Auto => "AUTO", ToolChoice::None => "NONE", ToolChoice::Required => "ANY" },"allowedFunctionNames":request.allowed_tools}});
+        let mode = match request.tool_choice {
+            ToolChoice::Auto => "AUTO",
+            ToolChoice::None => "NONE",
+            ToolChoice::Required => "ANY",
+            ToolChoice::Validated => "VALIDATED",
+        };
+        value["toolConfig"] = json!({"functionCallingConfig":{"mode":mode,"allowedFunctionNames":request.allowed_tools}});
     }
     value
         .as_object_mut()

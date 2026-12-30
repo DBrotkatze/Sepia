@@ -112,6 +112,88 @@ fn function_tools_and_media_survive_every_provider_mapping() {
 }
 
 #[test]
+fn gemini_function_calling_modes_round_trip() {
+    for (mode, openai, anthropic) in [
+        ("AUTO", None, None),
+        ("ANY", Some("required"), Some("any")),
+        ("NONE", Some("none"), Some("none")),
+        ("VALIDATED", None, None),
+    ] {
+        let input = json!({
+            "contents":[{"role":"user","parts":[{"text":"hello"}]}],
+            "tools":[{"functionDeclarations":[{"name":"lookup"}]}],
+            "toolConfig":{"functionCallingConfig":{"mode":mode}}
+        });
+        let request = decode_request(Protocol::Gemini, input, Some("alias")).unwrap();
+        let native = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+        if mode == "AUTO" {
+            assert!(native.get("toolConfig").is_none());
+        } else {
+            assert_eq!(native["toolConfig"]["functionCallingConfig"]["mode"], mode);
+        }
+        for protocol in [Protocol::OpenAI, Protocol::OpenAIResponses] {
+            let wire = encode_request(protocol, &request, "upstream").unwrap();
+            assert_eq!(wire.get("tool_choice").cloned(), openai.map(Value::from));
+        }
+        let wire = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+        assert_eq!(
+            wire.get("tool_choice").cloned(),
+            anthropic.map(|mode| json!({"type":mode}))
+        );
+    }
+}
+
+#[test]
+fn gemini_function_calling_validated_keeps_tool_use_optional_and_restricted() {
+    let input = json!({
+        "contents":[{"role":"user","parts":[{"text":"hello"}]}],
+        "tools":[{"functionDeclarations":[{"name":"lookup"},{"name":"other"}]}],
+        "toolConfig":{"functionCallingConfig":{"mode":"VALIDATED","allowedFunctionNames":["lookup"]}}
+    });
+    assert_validated_tool_restriction(input, "lookup");
+}
+
+#[test]
+fn gemini_validated_accepts_snake_case_config() {
+    let input = json!({
+        "contents":[{"parts":[{"text":"hello"}]}],
+        "tools":[{"function_declarations":[{"name":"a"},{"name":"b"}]}],
+        "tool_config":{"function_calling_config":{"mode":"VALIDATED","allowed_function_names":["a"]}}
+    });
+    assert_validated_tool_restriction(input, "a");
+}
+
+#[test]
+fn gemini_validated_accepts_snake_case_allowed_function_names() {
+    let input = json!({
+        "contents":[{"parts":[{"text":"hello"}]}],
+        "tools":[{"functionDeclarations":[{"name":"a"},{"name":"b"}]}],
+        "toolConfig":{"functionCallingConfig":{"mode":"VALIDATED","allowed_function_names":["a"]}}
+    });
+    assert_validated_tool_restriction(input, "a");
+}
+
+fn assert_validated_tool_restriction(input: Value, allowed_name: &str) {
+    let request = decode_request(Protocol::Gemini, input, Some("alias")).unwrap();
+    let native = encode_request(Protocol::Gemini, &request, "upstream").unwrap();
+    assert_eq!(
+        native["toolConfig"],
+        json!({"functionCallingConfig":{"mode":"VALIDATED","allowedFunctionNames":[allowed_name]}})
+    );
+    for (protocol, name_path) in [
+        (Protocol::OpenAI, "/tools/0/function/name"),
+        (Protocol::OpenAIResponses, "/tools/0/name"),
+        (Protocol::Anthropic, "/tools/0/name"),
+    ] {
+        let wire = encode_request(protocol, &request, "upstream").unwrap();
+        assert!(wire.get("toolConfig").is_none());
+        assert_eq!(wire["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(wire.pointer(name_path).unwrap(), allowed_name);
+        assert!(wire.get("tool_choice").is_none());
+    }
+}
+
+#[test]
 fn function_call_json_and_streaming_preserve_ids_arguments_and_finish_reason() {
     for protocol in [
         Protocol::OpenAI,
