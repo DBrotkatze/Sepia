@@ -1,4 +1,5 @@
 import type { Provider, RouteRule } from './workspace'
+import type { KeyPolicyDraft } from './key-policy'
 
 /// Virtual built-in model group served by the gateway (policy.rs
 /// ALL_ROUTES_GROUP_ID): every enabled route slug plus its candidate models,
@@ -9,6 +10,18 @@ export function setVisibleMembers(members: string[], visible: string[], selected
   if (selected) return [...new Set([...members, ...visible])]
   const visibleSet = new Set(visible)
   return members.filter((member) => !visibleSet.has(member))
+}
+
+export function setVisibleKeyModels(
+  draft: KeyPolicyDraft,
+  field: 'routeModels' | 'providerModels',
+  visible: string[],
+  groupGranted: ReadonlyMap<string, string>,
+  selected: boolean,
+): KeyPolicyDraft {
+  // Locked rows can also have an explicit grant. Leave that grant untouched.
+  const editable = visible.filter((model) => !groupGranted.has(model))
+  return { ...draft, [field]: setVisibleMembers(draft[field], editable, selected) }
 }
 
 export function scopedModels(providers: Pick<Provider, 'modelsList'>[], routes: Pick<RouteRule, 'id' | 'active' | 'slug' | 'name'>[]) {

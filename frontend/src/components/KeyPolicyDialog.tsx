@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ShieldCheck } from 'lucide-react'
 import { parseKeyPolicy, splitExcludedProviders, type KeyPolicy, type KeyPolicyDraft } from '../key-policy'
-import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels } from '../key-models'
+import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels, setVisibleKeyModels } from '../key-models'
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, InfoTip, Modal, Toggle } from './UI'
 
@@ -51,6 +51,11 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
     // so newly created routes/candidates show as granted immediately.
     const members = group.id === ALL_ROUTES_GROUP_ID ? allRouteModels(routes) : group.members
     for (const member of members) if (!groupGranted.has(member)) groupGranted.set(member, name)
+  }
+  const selectVisible = (field: 'routeModels' | 'providerModels', selected: boolean) => {
+    const visible = field === 'routeModels' ? routeModels : providerModels
+    setDraft((current) => setVisibleKeyModels(current, field, visible, groupGranted, selected))
+    setError('')
   }
   const close = () => { setError(''); onClose() }
   const submit = async (event: React.FormEvent) => {
@@ -149,8 +154,8 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           <fieldset className="key-policy-field" hidden={accessTab !== 'routeGroups'}>
             <legend className="sr-only">{t('routeGroups')}</legend>
             <div className="key-selection-actions">
-              <button type="button" onClick={() => update('routeModels', [...routeModels])}>{t('selectAll')}</button>
-              <button type="button" onClick={() => update('routeModels', [])}>{t('clear')}</button>
+              <button type="button" onClick={() => selectVisible('routeModels', true)}>{t('selectAll')}</button>
+              <button type="button" onClick={() => selectVisible('routeModels', false)}>{t('clear')}</button>
               <span>{routeModels.filter((model) => draft.routeModels.includes(model) || groupGranted.has(model)).length} / {routeModels.length}</span>
             </div>
             <div className="key-option-grid">
@@ -169,8 +174,8 @@ export default function KeyPolicyDialog({ open, onClose, onCreate, initial }: { 
           <fieldset className="key-policy-field" hidden={accessTab !== 'keyModels'}>
             <legend className="sr-only">{t('keyModels')}</legend>
             <div className="key-selection-actions">
-              <button type="button" onClick={() => update('providerModels', [...providerModels])}>{t('selectAll')}</button>
-              <button type="button" onClick={() => update('providerModels', [])}>{t('clear')}</button>
+              <button type="button" onClick={() => selectVisible('providerModels', true)}>{t('selectAll')}</button>
+              <button type="button" onClick={() => selectVisible('providerModels', false)}>{t('clear')}</button>
               <span>{providerModels.filter((model) => draft.providerModels.includes(model) || groupGranted.has(model)).length} / {providerModels.length}</span>
             </div>
             <div className="key-option-grid">
