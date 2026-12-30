@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { aiServiceInput, buildFamilyHints, emptyAiServiceDraft, filterGeneratedRoutes, generatedRouteRule, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft } from './ai-pool.ts'
+import { aiServiceInput, buildFamilyHints, createAiServiceDetection, emptyAiServiceDraft, filterGeneratedRoutes, generatedRouteRule, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft } from './ai-pool.ts'
 import { compileNormalizeRules } from './model-normalize.ts'
 import { routeInput } from './api.ts'
 
@@ -40,6 +40,64 @@ test('service mapping round-trips through the edit draft', () => {
   assert.equal(edit.concurrency, '3')
   assert.equal(validateAiServiceDraft(edit, true), null)
 })
+
+function serviceDetection() {
+  const state = { detecting: false, error: '', models: [] }
+  const detection = createAiServiceDetection((value) => { state.detecting = value }, (message) => { state.error = message })
+  const detect = (request) => detection.run(() => request.promise, (models) => { state.models = models })
+  return { state, detect, invalidate: detection.invalidate }
+}
+
+test('switching service sources discards a late catalog without another detection', async () => {
+  const { state, detect, invalidate } = serviceDetection()
+  const first = Promise.withResolvers()
+  const pending = detect(first)
+  assert.equal(state.detecting, true)
+  invalidate()
+  state.models = ['B']
+  assert.equal(state.detecting, false)
+  first.resolve({ models: ['A'] })
+  await pending
+  assert.deepEqual(state, { detecting: false, error: '', models: ['B'] })
+})
+
+test('a late service detection failure cannot report an error or finish the new detection', async () => {
+  const { state, detect, invalidate } = serviceDetection()
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  const old = detect(first)
+  invalidate()
+  const current = detect(second)
+  first.reject(new Error('offline'))
+  await old
+  assert.deepEqual(state, { detecting: true, error: '', models: [] })
+  second.resolve({ models: ['B'] })
+  await current
+  assert.deepEqual(state, { detecting: false, error: '', models: ['B'] })
+})
+
+for (const outcome of ['success', 'failure']) {
+  test(`unmounting a service form prevents state writes and notifications on late ${outcome}`, async () => {
+    const effects = []
+    const openForm = () => createAiServiceDetection(
+      (value) => effects.push(['detecting', value]),
+      (message) => effects.push(['error', message]),
+    )
+    const onModels = (models) => effects.push(['models', models], ['notify', models.length])
+    const form = openForm()
+    const request = Promise.withResolvers()
+    const pending = form.run(() => request.promise, onModels)
+    effects.length = 0
+    form.dispose()
+    if (outcome === 'success') request.resolve({ models: ['A'] })
+    else request.reject(new Error('offline'))
+    await pending
+    assert.deepEqual(effects, [])
+
+    await openForm().run(async () => ({ models: ['B'] }), onModels)
+    assert.deepEqual(effects, [['detecting', true], ['error', ''], ['models', ['B']], ['notify', 1], ['detecting', false]])
+  })
+}
 
 const proposal = (patch = {}) => ({ slug: 'gpt-x', name: 'GPT X', description: 'merged', patterns: ['gpt-x'], candidates: [{ provider_id: 1, provider: 'Alpha', model: 'gpt-x' }, { provider_id: 2, provider: 'Beta', model: 'gpt-x' }], ...patch })
 

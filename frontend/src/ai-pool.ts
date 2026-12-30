@@ -75,6 +75,34 @@ export function serviceDraftFrom(service: AiPoolService): AiPoolServiceDraft {
   return { name: service.name, providerId: service.providerId, endpoint: service.endpoint, secret: '', model: service.model, models: service.models, timeoutSeconds: String(service.timeoutSeconds), concurrency: String(service.concurrency), enabled: service.enabled }
 }
 
+// A source change supersedes a pending detection even if the user switches back.
+export function createAiServiceDetection(setDetecting: (value: boolean) => void, setDetectError: (message: string) => void) {
+  let sequence = 0
+  return {
+    dispose() {
+      ++sequence
+    },
+    invalidate() {
+      ++sequence
+      setDetecting(false)
+      setDetectError('')
+    },
+    async run(request: () => Promise<{ models: string[] }>, onModels: (models: string[]) => void) {
+      const current = ++sequence
+      setDetecting(true)
+      setDetectError('')
+      try {
+        const { models } = await request()
+        if (current === sequence) onModels(models)
+      } catch (cause) {
+        if (current === sequence) setDetectError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        if (current === sequence) setDetecting(false)
+      }
+    },
+  }
+}
+
 export type FamilyHint = { provider_id: number; model: string; family: string }
 
 // Family hints for the AI route generator. The frontend owns the configurable

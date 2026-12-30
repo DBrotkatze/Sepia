@@ -5,7 +5,7 @@ import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
-import { aiServiceInput, emptyAiServiceDraft, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft, type AiPoolService, type AiPoolServiceDraft, type ApiAiPoolService } from '../ai-pool'
+import { aiServiceInput, createAiServiceDetection, emptyAiServiceDraft, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft, type AiPoolService, type AiPoolServiceDraft, type ApiAiPoolService } from '../ai-pool'
 
 function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | null; onClose: () => void; onSaved: () => Promise<void> }) {
   const { notify, providers } = useWorkspace()
@@ -13,31 +13,35 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   const [draft, setDraft] = useState<AiPoolServiceDraft>(() => service ? serviceDraftFrom(service) : { ...emptyAiServiceDraft })
   const [detecting, setDetecting] = useState(false)
   const [detectError, setDetectError] = useState('')
+  const [detection] = useState(() => createAiServiceDetection(setDetecting, setDetectError))
   const [busy, setBusy] = useState(false)
-  const update = <K extends keyof AiPoolServiceDraft>(key: K, value: AiPoolServiceDraft[K]) => setDraft((current) => ({ ...current, [key]: value }))
+  useEffect(() => () => detection.dispose(), [detection])
+  const update = <K extends keyof AiPoolServiceDraft>(key: K, value: AiPoolServiceDraft[K]) => {
+    if (key === 'endpoint' || key === 'secret') detection.invalidate()
+    setDraft((current) => ({ ...current, [key]: value }))
+  }
   const providerBacked = draft.providerId !== null
   const canKeepSecret = service?.providerId === null
+  const source = draft.providerId === null ? 'custom' : String(draft.providerId)
   const sourceOptions = [
     { value: 'custom', label: t('aiServiceSourceCustom') },
     ...providers.filter((provider) => provider.enabled).map((provider) => ({ value: String(provider.id), label: provider.name })),
   ]
   const selectSource = (value: string) => {
+    if (value !== source) detection.invalidate()
     if (value === 'custom') { update('providerId', null); return }
     const provider = providers.find((item) => String(item.id) === value)
     if (!provider) return
     setDraft((current) => ({ ...current, providerId: provider.id, endpoint: provider.endpoint, secret: '', models: provider.modelsList, model: provider.modelsList.includes(current.model) ? current.model : provider.modelsList[0] || '' }))
   }
-  const detect = async () => {
-    setDetecting(true); setDetectError('')
-    try {
-      const path = service ? `/api/v1/ai/pool/${service.id}/test` : '/api/v1/ai/pool/test'
-      const body = providerBacked ? { provider_id: draft.providerId } : { endpoint: draft.endpoint.trim(), secret: draft.secret.trim() }
-      const { models } = await api<{ models: string[] }>(path, { method: 'POST', body: JSON.stringify(body) })
-      setDraft((current) => ({ ...current, models, model: models.includes(current.model) ? current.model : models[0] || '' }))
-      notify(t('keyTestCatalogOk', { count: models.length }))
-    } catch (cause) { setDetectError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setDetecting(false) }
-  }
+  const detect = () => detection.run(() => {
+    const path = service ? `/api/v1/ai/pool/${service.id}/test` : '/api/v1/ai/pool/test'
+    const body = providerBacked ? { provider_id: draft.providerId } : { endpoint: draft.endpoint.trim(), secret: draft.secret.trim() }
+    return api<{ models: string[] }>(path, { method: 'POST', body: JSON.stringify(body) })
+  }, (models) => {
+    setDraft((current) => ({ ...current, models, model: models.includes(current.model) ? current.model : models[0] || '' }))
+    notify(t('keyTestCatalogOk', { count: models.length }))
+  })
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
     event.stopPropagation()
@@ -54,7 +58,7 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   }
   return <form className="ai-service-form" onSubmit={save}>
     <Field label={t('aiServiceName')} value={draft.name} onChange={(v) => update('name', v)} placeholder="OpenRouter" required />
-    <Dropdown label={t('aiServiceSource')} value={draft.providerId === null ? 'custom' : String(draft.providerId)} options={sourceOptions} onChange={selectSource} />
+    <Dropdown label={t('aiServiceSource')} value={source} options={sourceOptions} onChange={selectSource} />
     <small className="field-hint">{t('aiServiceSourceHint')}</small>
     {!providerBacked && <Field label={t('baseUrl')} value={draft.endpoint} onChange={(v) => update('endpoint', v)} placeholder="https://openrouter.ai/api/v1" required />}
     {!providerBacked && <Field label={t('apiKey')} value={draft.secret} onChange={(v) => update('secret', v)} placeholder={canKeepSecret ? t('aiServiceKeyKept') : 'sk-…'} required={!canKeepSecret} hint={canKeepSecret ? t('aiServiceKeyKept') : undefined} />}
