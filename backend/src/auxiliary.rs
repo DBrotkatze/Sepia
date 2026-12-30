@@ -1413,6 +1413,9 @@ async fn forward(
                             .as_deref()
                             .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
                     {
+                        let input_tokens = input_estimate as u64;
+                        let output_tokens = 1024;
+                        let cost = pricing.charge(input_tokens, output_tokens, 0, 0);
                         if let Some(route) = route {
                             state.routing_stats.record(
                                 route.id,
@@ -1431,13 +1434,17 @@ async fn forward(
                                 model,
                                 status: "success",
                                 error: None,
-                                input_tokens: 0,
-                                output_tokens: 0,
+                                input_tokens,
+                                output_tokens,
                                 latency_ms: attempt_started.elapsed().as_millis() as i64,
                             },
                         )
                         .await;
-                        if guard.complete("success", 0, 0, Some(0)).await.is_err() {
+                        if guard
+                            .complete("success", input_tokens, output_tokens, cost)
+                            .await
+                            .is_err()
+                        {
                             return error(
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 "request settlement unavailable",

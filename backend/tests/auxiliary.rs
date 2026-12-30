@@ -666,6 +666,10 @@ async fn speech_returns_binary_verbatim() {
         )
         .await
         .unwrap();
+    store
+        .set_model_price(provider.id, "tts-1", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
     default_route(&store, vec![(provider.id, "tts-1".into())]).await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
     let address = serve(app(AppState::for_testing(store.clone()).await)).await;
@@ -687,6 +691,12 @@ async fn speech_returns_binary_verbatim() {
         response.bytes().await.unwrap().as_ref(),
         &[0x49, 0x44, 0x33, 0x04]
     );
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].status, "success");
+    assert!(requests[0].input_tokens > 0);
+    assert!(requests[0].output_tokens > 0);
+    assert!(requests[0].cost_micros > 0);
 }
 
 #[tokio::test]
