@@ -75,6 +75,36 @@ export function testRegex(pattern: string, replacement: string, sample: string) 
   return sample.replace(new RegExp(pattern, 'g'), browser)
 }
 
+function isUnsafeNumber(value: number): boolean {
+  return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))
+}
+
+function hasUnsafeNumber(value: unknown): boolean {
+  const stack = [value]
+  while (stack.length) {
+    const current = stack.pop()
+    if (typeof current === 'number' && isUnsafeNumber(current)) return true
+    if (current !== null && typeof current === 'object') {
+      for (const child of Object.values(current)) stack.push(child)
+    }
+  }
+  return false
+}
+
+// Compare signed significant digits and their decimal exponent without rounding
+// the mantissa. JSON treats all spellings of zero, including -0, as zero.
+function normalizedDecimal(literal: string): string {
+  const sign = literal.startsWith('-') ? '-' : ''
+  const [mantissa, exponent = '0'] = literal.slice(sign.length).split(/[eE]/)
+  const [integer, fraction = ''] = mantissa.split('.')
+  const digits = (integer + fraction).replace(/^0+/, '')
+  if (!digits) return '0'
+  let end = digits.length
+  while (digits[end - 1] === '0') end--
+  const power = Number(exponent) - fraction.length + (digits.length - end)
+  return sign + digits.slice(0, end) + 'e' + power
+}
+
 // Parameter defaults are arbitrary JSON values edited as text. The draft keeps
 // the raw text next to the parsed value so a half-typed object survives
 // re-renders; the wire payload sends the parsed value only.
@@ -82,7 +112,18 @@ export function parseParamValue(text: string): unknown {
   const trimmed = text.trim()
   if (!trimmed) return undefined
   try {
-    return JSON.parse(trimmed)
+    const value = JSON.parse(trimmed)
+    // JSON.parse has checked the grammar. Skip quoted strings and inspect the
+    // original numbers at every depth against what the request would send.
+    const literals = /"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g
+    for (const [literal] of trimmed.matchAll(literals)) {
+      if (literal.startsWith('"')) continue
+      const number = Number(literal)
+      if (isUnsafeNumber(number)) return undefined
+      const encoded = JSON.stringify(number)
+      if (literal !== encoded && normalizedDecimal(literal) !== normalizedDecimal(encoded)) return undefined
+    }
+    return value
   } catch {
     return undefined
   }
@@ -131,7 +172,10 @@ export function validateRewrite(config: RewriteSource): RewriteIssue[] {
   }
   for (const rule of rules.paramDefaults) {
     if (!rule.field.trim()) issues.push({ key: 'rewriteFieldRequired' })
-    if (rule.value === undefined) issues.push({ key: 'rewriteDefaultInvalid', values: { field: rule.field } })
+    if (rule.value === undefined || hasUnsafeNumber(rule.value) ||
+        (rule.text !== undefined && parseParamValue(rule.text) === undefined)) {
+      issues.push({ key: 'rewriteDefaultInvalid', values: { field: rule.field } })
+    }
   }
   return issues
 }
