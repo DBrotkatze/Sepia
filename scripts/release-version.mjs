@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -17,9 +18,17 @@ const checkOnly = args[0] === '--check'
 if (checkOnly) args.shift()
 if (args.length !== 1) usage()
 
+// Release tags allow SemVer prereleases, but exclude build metadata.
+function isReleaseVersion(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(value)
+  if (!match) return false
+  const [, major, minor, patch, prerelease] = match
+  const identifiers = [major, minor, patch, ...(prerelease?.split('.') ?? [])]
+  return identifiers.every(id => /^[0-9A-Za-z-]+$/.test(id) && !/^0\d+$/.test(id))
+}
+
 const version = args[0]
-// Build metadata (+…) is valid semver but not a valid git tag name; releases are plain vX.Y.Z[-prerelease].
-if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+if (!isReleaseVersion(version)) {
   console.error(`invalid release version: ${version}`)
   process.exit(2)
 }
@@ -31,6 +40,13 @@ const files = {
   cargoLock: path.join(root, 'backend', 'Cargo.lock'),
   readme: path.join(root, 'README.md'),
 }
+
+// Each example type is mandatory. Capture the prefix and version separately.
+const examplePatterns = [
+  /ghcr\.io\/lingyuins\/sepia:v/,
+  /lingyuins\/sepia:/,
+  /Sepia\//,
+].map(prefix => new RegExp(String.raw`(${prefix.source})(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?![0-9A-Za-z_+-])`, 'g'))
 
 function read(file) {
   return fs.readFileSync(file, 'utf8')
@@ -61,14 +77,66 @@ function update() {
   updates.set(files.cargoLock, text)
 
   text = read(files.readme)
-  text = replaceRequired(text, /(ghcr\.io\/lingyuins\/sepia:v)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
-  text = replaceRequired(text, /(lingyuins\/sepia:)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
-  text = replaceRequired(text, /(Sepia\/)\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/g, `$1${version}`, 'README.md version examples')
+  for (const pattern of examplePatterns) {
+    text = text.replace(pattern, (_, prefix) => prefix + version)
+  }
   updates.set(files.readme, text)
 
   check(file => updates.get(file))
-  for (const [file, contents] of updates) {
-    fs.writeFileSync(file, contents)
+  writeUpdates(updates)
+}
+
+function writeUpdates(updates) {
+  const id = randomUUID()
+  const staged = []
+  const cleanup = new Set()
+  try {
+    // Finish all writes in the destination directories before changing any original.
+    for (const [file, contents] of updates) {
+      const temp = `${file}.${id}.tmp`
+      const mode = fs.statSync(file).mode & 0o7777
+      const fd = fs.openSync(temp, 'wx', 0o600)
+      cleanup.add(temp)
+      try {
+        fs.writeFileSync(fd, contents)
+        fs.fchmodSync(fd, mode)
+        fs.fsyncSync(fd)
+      } finally {
+        fs.closeSync(fd)
+      }
+      staged.push({ file, temp, backup: `${file}.${id}.bak` })
+    }
+
+    // Hard links keep the old inodes available for rollback even on a full disk.
+    for (const { file, backup } of staged) {
+      fs.linkSync(file, backup)
+      cleanup.add(backup)
+    }
+    for (const entry of staged) {
+      fs.renameSync(entry.temp, entry.file)
+      cleanup.delete(entry.temp)
+      entry.replaced = true
+    }
+  } catch (error) {
+    for (const { file, backup, replaced } of staged.reverse()) {
+      if (!replaced) continue
+      cleanup.delete(backup)
+      try {
+        fs.renameSync(backup, file)
+      } catch (rollbackError) {
+        console.error(`Could not restore ${file}, original saved at ${backup}: ${rollbackError.message}`)
+      }
+    }
+    throw error
+  } finally {
+    for (const file of cleanup) {
+      try {
+        fs.unlinkSync(file)
+      } catch (error) {
+        console.error(`Could not remove ${file}: ${error.message}`)
+        process.exitCode = 1
+      }
+    }
   }
 }
 
@@ -92,12 +160,13 @@ function check(readText) {
   if (!packageVersion || packageVersion[1] !== version) errors.push('backend/Cargo.lock')
 
   const readme = readText(files.readme)
-  const examples = [
-    ...readme.matchAll(/ghcr\.io\/lingyuins\/sepia:v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g),
-    ...readme.matchAll(/lingyuins\/sepia:(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g),
-    ...readme.matchAll(/Sepia\/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g),
-  ]
-  if (examples.length === 0 || examples.some((match) => match[1] !== version)) errors.push('README.md')
+  for (const pattern of examplePatterns) {
+    const matches = [...readme.matchAll(pattern)]
+    if (matches.length === 0 || matches.some(match => match[2] !== version)) {
+      errors.push('README.md')
+      break
+    }
+  }
 
   if (errors.length > 0) {
     console.error(`release version mismatch for ${version}: ${errors.join(', ')}`)
