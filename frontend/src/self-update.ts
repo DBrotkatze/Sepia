@@ -102,21 +102,35 @@ export type FollowOutcome =
 export async function followUpdate(
   previousVersion: string,
   read: () => Promise<{ status: UpdateStatus | null; version: string }>,
-  options: { intervalMs?: number; restartTimeoutMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number; onStatus?: (status: UpdateStatus) => void } = {},
+  options: {
+    initialStatus?: UpdateStatus | null
+    intervalMs?: number
+    restartTimeoutMs?: number
+    sleep?: (ms: number) => Promise<void>
+    now?: () => number
+    onStatus?: (status: UpdateStatus) => void
+  } = {},
 ): Promise<FollowOutcome> {
   const intervalMs = options.intervalMs ?? 1500
   const restartTimeoutMs = options.restartTimeoutMs ?? 120000
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const now = options.now ?? Date.now
-  let deadline: number | null = null
+  let sawRestart = options.initialStatus?.phase === 'restarting'
+  let deadline = sawRestart ? now() + restartTimeoutMs : null
   for (;;) {
     await sleep(intervalMs)
     const { status, version } = await read()
     if (status) options.onStatus?.(status)
     if (status?.phase === 'failed') return { kind: 'failed', error: status.error ?? '' }
     if (restartFinished(previousVersion, version)) return { kind: 'restarted' }
-    if (status?.phase === 'restarting' || (!status && !version)) deadline ??= now() + restartTimeoutMs
-    else deadline = null
+    const restarting = status?.phase === 'restarting'
+    if (restarting || (!status && !version)) {
+      sawRestart ||= restarting
+      deadline ??= now() + restartTimeoutMs
+    } else if (!sawRestart || status?.phase === 'downloading' || status?.phase === 'verifying') {
+      sawRestart = false
+      deadline = null
+    }
     if (deadline !== null && now() >= deadline) return { kind: 'timeout' }
   }
 }

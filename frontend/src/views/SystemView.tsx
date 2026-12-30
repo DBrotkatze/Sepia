@@ -69,10 +69,11 @@ export function SystemView() {
   // answers or the update stops. Only one follow runs at a time: the System
   // page can be re-entered while an update is still in flight.
   const followRunningUpdate = useCallback(
-    async (previous: string) => {
+    async (previous: string, initialStatus?: UpdateStatus | null) => {
       if (following.current) return
       following.current = true
       const outcome = await followUpdate(previous, readUpdate, {
+        initialStatus,
         onStatus: (status) => {
           setUpdateJob(status)
           if (status.phase === 'restarting') setUpdatePhase('restarting')
@@ -103,7 +104,7 @@ export function SystemView() {
       if (phase === 'idle') return
       setUpdateJob(status)
       setUpdatePhase(phase)
-      void followRunningUpdate(version)
+      void followRunningUpdate(version, status)
     })()
   }, [checkUpdate, readUpdate, followRunningUpdate])
 
