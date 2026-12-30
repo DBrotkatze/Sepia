@@ -1,8 +1,8 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { ArrowRight, Check, Copy, Download, Plus, RotateCcw, Upload, X } from 'lucide-react'
 import { downloadFile, useTranslation, useWorkspace } from '../workspace'
 import { InfoTip } from './UI'
-import { BUILTIN_FUNCTIONAL_SUFFIXES, BUILTIN_ROUTER_PREFIXES, compileNormalizeRules, normalizeModelName, validateNormalizeRules, type ExplicitMapping, type RuleError } from '../model-normalize'
+import { BUILTIN_FUNCTIONAL_SUFFIXES, BUILTIN_ROUTER_PREFIXES, compileNormalizeRules, createModelNormalizer, normalizeModelName, validateNormalizeRules, type ExplicitMapping, type RuleError } from '../model-normalize'
 import { buildModelNamesExport, candidateCoverage, modelChannelsFilename, parseRulesFile, type WorkflowRules } from '../normalize-workflow'
 import type { TranslationKey } from '../i18n'
 
@@ -39,7 +39,7 @@ export default function ModelNormalizeEditor({ prefixes, suffixes, mappings, onC
   const fileInput = useRef<HTMLInputElement>(null)
   const [copied, setCopied] = useState(false)
   const [imported, setImported] = useState<{ rules: WorkflowRules; error: RuleError | null } | null>(null)
-  const names = providers.flatMap((provider) => provider.modelsList)
+  const names = useMemo(() => providers.flatMap((provider) => provider.modelsList), [providers])
   const copyPrompt = async () => {
     try {
       await navigator.clipboard.writeText(t('normalizeWorkflowPrompt'))
@@ -67,7 +67,8 @@ export default function ModelNormalizeEditor({ prefixes, suffixes, mappings, onC
     setImported(null)
     notify(t('normalizeImportApplied'))
   }
-  const importedCoverage = imported ? candidateCoverage(names, (name) => normalizeModelName(name, compileNormalizeRules(imported.rules))) : null
+  const importedNormalizer = useMemo(() => imported && createModelNormalizer(imported.rules), [imported])
+  const importedCoverage = useMemo(() => importedNormalizer && candidateCoverage(names, importedNormalizer), [names, importedNormalizer])
   const rules = compileNormalizeRules({ routerPrefixes: prefixes, functionalSuffixes: suffixes, explicitMappings: mappings })
   const addMapping = () => {
     const from = variant.trim()

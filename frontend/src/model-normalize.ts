@@ -91,6 +91,11 @@ export function compileNormalizeRules(rules: NormalizeRulesInput = {}): Compiled
 
 const DEFAULT_RULES = compileNormalizeRules()
 
+export function createModelNormalizer(rules: NormalizeRulesInput) {
+  const compiled = compileNormalizeRules(rules)
+  return (name: string) => normalizeModelName(name, compiled)
+}
+
 // explicitCanonical returns the operator-mapped canonical for this name, or
 // null when no explicit mapping covers it. Lookup mirrors normalizeModelName:
 // full router-base key first, then the functional-suffix-stripped base key.
