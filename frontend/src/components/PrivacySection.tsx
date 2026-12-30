@@ -14,6 +14,7 @@ import {
   privacyKinds,
   privacyKindEnabled,
   privacyPolicyInput,
+  privacyToggleInput,
   togglePrivacyKind,
   type PrivacyDryRun,
   type PrivacyKind,
@@ -53,15 +54,15 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
   const update = <K extends keyof PrivacyPolicy>(key: K, value: PrivacyPolicy[K]) =>
     setPolicy((current) => (current ? { ...current, [key]: value } : current))
 
-  const persist = async (next: PrivacyPolicy) => {
+  const persist = async (input: { privacy_enabled: boolean }) => {
     setBusy(true)
     try {
       await run(() =>
         api('/api/v1/settings', {
           method: 'POST',
-          body: JSON.stringify(privacyPolicyInput(next)),
+          body: JSON.stringify(input),
         }), ['settings'])
-      setPolicy(next)
+      update('enabled', input.privacy_enabled)
       setPreview(null)
       notify(t('settingsSaved'))
     } catch (cause) {
@@ -72,7 +73,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
   }
 
   const toggleEnabled = () => {
-    if (policy) void persist({ ...policy, enabled: !policy.enabled })
+    if (policy) void persist(privacyToggleInput(policy))
   }
 
   const dryRun = async () => {
@@ -206,7 +207,7 @@ export function PrivacySection({ isAdmin }: { isAdmin: boolean }) {
               </button>
             </div>
             <div className="privacy-actions">
-              <button type="button" className="button primary" disabled={busy} onClick={() => void persist(policy)}>
+              <button type="button" className="button primary" disabled={busy} onClick={() => void persist(privacyPolicyInput(policy))}>
                 <Save size={15} />
                 {t('privacySave')}
               </button>

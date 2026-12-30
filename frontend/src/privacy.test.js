@@ -10,6 +10,7 @@ import {
   privacyFindingRows,
   privacyKindEnabled,
   privacyPolicyInput,
+  privacyToggleInput,
   requestPrivacy,
   togglePrivacyKind,
 } from './privacy.ts'
@@ -33,6 +34,21 @@ test('stored settings round-trip through the settings request', () => {
   }
   const policy = parsePrivacyPolicy(stored)
   assert.deepEqual(privacyPolicyInput(policy), stored)
+})
+
+test('toggling privacy leaves a newer saved action and unfinished draft rules alone', () => {
+  const saved = { privacy_enabled: true, privacy_action: 'block' }
+  const draft = parsePrivacyPolicy({ privacy_enabled: true, privacy_action: 'warn' })
+  draft.customRules.push({ kind: 'account', pattern: '' })
+  for (const enabled of [false, true]) {
+    const patch = privacyToggleInput(draft)
+    assert.deepEqual(patch, { privacy_enabled: enabled })
+    Object.assign(saved, patch)
+    draft.enabled = patch.privacy_enabled
+    assert.deepEqual(saved, { privacy_enabled: enabled, privacy_action: 'block' })
+  }
+  assert.equal(draft.action, 'warn')
+  assert.deepEqual(draft.customRules, [{ kind: 'account', pattern: '' }])
 })
 
 test('unknown or malformed stored values fall back to defaults', () => {
