@@ -1041,14 +1041,28 @@ fn inspect_text(
     if findings.is_empty() {
         return false;
     }
-    for finding in &findings {
+    // The plan is resolved while the findings still borrow the text; the
+    // text is then rebuilt from it.
+    let replacements = plan(&findings, redact, allocator, counts, redactions);
+    rewrite_spans(text, &replacements);
+    true
+}
+
+/// Counts the findings and, with `redact`, resolves the placeholder for
+/// each span: `(start, end, placeholder)` in text offsets.
+fn plan(
+    findings: &[Finding<'_>],
+    redact: bool,
+    allocator: &mut Allocator<'_>,
+    counts: &mut BTreeMap<Kind, usize>,
+    redactions: &mut Vec<Redaction>,
+) -> Vec<(usize, usize, String)> {
+    for finding in findings {
         *counts.entry(finding.kind).or_default() += 1;
     }
     if !redact {
-        return true;
+        return Vec::new();
     }
-    // The plan is resolved while the findings still borrow the text; the
-    // text is then rebuilt from it.
     let mut replacements = Vec::with_capacity(findings.len());
     for finding in findings {
         let placeholder = allocator.placeholder(finding.kind, finding.value);
@@ -1063,17 +1077,24 @@ fn inspect_text(
         }
         replacements.push((finding.start, finding.end, placeholder));
     }
+    replacements
+}
+
+/// Replaces the planned spans of the text with their placeholders.
+fn rewrite_spans(text: &mut String, replacements: &[(usize, usize, String)]) {
+    if replacements.is_empty() {
+        return;
+    }
     let mut rewritten = String::with_capacity(text.len());
     let mut cursor = 0;
     let original = std::mem::take(text);
     for (start, end, placeholder) in replacements {
-        rewritten.push_str(&original[cursor..start]);
-        rewritten.push_str(&placeholder);
-        cursor = end;
+        rewritten.push_str(&original[cursor..*start]);
+        rewritten.push_str(placeholder);
+        cursor = *end;
     }
     rewritten.push_str(&original[cursor..]);
     *text = rewritten;
-    true
 }
 
 /// A single inspection shares counts and placeholder allocation across the
@@ -1176,6 +1197,9 @@ impl<'a> Inspection<'a> {
             return self.invalid_arguments(raw);
         }
         let before = self.outcome.counts.values().sum::<usize>();
+        // The string values of the document, at their offsets in the text
+        // once the values rewritten below are serialized again.
+        let mut string_values: Vec<(usize, usize)> = Vec::new();
         let mut rest = raw.as_str();
         let mut rewritten = String::new();
         let mut copied = 0;
@@ -1186,13 +1210,13 @@ impl<'a> Inspection<'a> {
             }
             // IgnoredAny also accepts numbers outside the f64 range. A
             // large number must not hide later escaped keys or values.
-            let mut values =
+            let mut scalars =
                 serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
-            let Some(Ok(_)) = values.next() else {
+            let Some(Ok(_)) = scalars.next() else {
                 return self.invalid_arguments(raw);
             };
             let start = raw.len() - rest.len();
-            let (literal, tail) = rest.split_at(values.byte_offset());
+            let (literal, tail) = rest.split_at(scalars.byte_offset());
             rest = tail;
             // Only strings need decoding. Inspect numbers in their original
             // spelling, including valid literals outside the f64 range.
@@ -1209,20 +1233,47 @@ impl<'a> Inspection<'a> {
                 self.protected(&text);
             } else if self.native_string(&mut text) {
                 rewritten.push_str(&raw[copied..start]);
-                rewritten.push_str(&Value::String(text).to_string());
+                let serialized = Value::String(text).to_string();
+                string_values.push((rewritten.len(), serialized.len()));
+                rewritten.push_str(&serialized);
                 copied = start + literal.len();
+            } else {
+                string_values.push((start + rewritten.len() - copied, literal.len()));
             }
         }
         if copied != 0 && self.outcome.decision != Decision::Block {
             rewritten.push_str(&raw[copied..]);
             *raw = rewritten;
         }
-        // Some rules need the assignment context (a key and its value).
-        // Never splice a cross-field match into the serialized JSON.
+        // Some rules need the assignment context (a key and its value): a
+        // login password or an API key behind its key is only a match when
+        // the two are read together. Such a match inside one string value
+        // rewrites that value like any other; a match anywhere else, or
+        // across two fields, cannot be rewritten.
         if self.outcome.counts.values().sum::<usize>() == before
             || (self.policy.action == Action::Redact && self.outcome.decision != Decision::Block)
         {
-            self.protected(raw);
+            let mut inside = Vec::new();
+            for finding in detect(self.policy, raw) {
+                if string_values
+                    .iter()
+                    .any(|&(start, len)| start < finding.start && finding.end < start + len)
+                {
+                    inside.push(finding);
+                } else {
+                    self.cannot_rewrite(finding.kind);
+                }
+            }
+            let replacements = plan(
+                &inside,
+                self.policy.action == Action::Redact,
+                &mut self.allocator,
+                &mut self.outcome.counts,
+                &mut self.outcome.redactions,
+            );
+            if self.outcome.decision != Decision::Block {
+                rewrite_spans(raw, &replacements);
+            }
         }
     }
 
@@ -2513,6 +2564,54 @@ mod tests {
                 id: "c".into(),
                 name: "send".into(),
                 arguments: sent,
+            }],
+            crate::protocol::FinishReason::ToolUse,
+            1,
+            1,
+        );
+        restore_response(&mut response, &outcome.redactions);
+        let ContentBlock::ToolCall { arguments, .. } = &response.content[0] else {
+            panic!("missing tool call");
+        };
+        assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), original);
+
+        // A login password matches only behind its key. A call replayed by
+        // the client carries it as a JSON value: that value is rewritten in
+        // place and the key and the other fields stay readable.
+        let original =
+            json!({"account":"alice","password":"hunter2","website":"https://example.com/login"});
+        let mut request = ChatRequest {
+            messages: vec![call(&original.to_string())],
+            ..ChatRequest::default()
+        };
+        let outcome = apply(&policy, &key, &mut request);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(
+            outcome.counts,
+            BTreeMap::from([(Kind::CommonSecret, 1), (Kind::Url, 1)])
+        );
+        let ContentBlock::ToolCall { arguments, .. } = &request.messages[0].content[0] else {
+            panic!("missing tool call");
+        };
+        let sent: Value = serde_json::from_str(arguments).unwrap();
+        assert_eq!(sent["account"], "alice");
+        let password = outcome
+            .redactions
+            .iter()
+            .find(|redaction| redaction.value == "hunter2")
+            .unwrap();
+        assert_eq!(
+            sent["password"].as_str(),
+            Some(password.placeholder.as_str())
+        );
+        assert!(sent["website"].as_str().unwrap().starts_with("<url_"));
+        let mut response = ChatResponse::from_content(
+            "r".into(),
+            "m".into(),
+            vec![ContentBlock::ToolCall {
+                id: "c".into(),
+                name: "login".into(),
+                arguments: arguments.clone(),
             }],
             crate::protocol::FinishReason::ToolUse,
             1,
