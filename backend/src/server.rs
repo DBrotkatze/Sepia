@@ -750,6 +750,18 @@ pub async fn relay(
         guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
     }
+    // Persistent requests replay native items that the chat model cannot
+    // represent. Build that body once, before inspection and all retries.
+    let mut persistent_body = match persistent
+        .map(|context| crate::responses::encode_persistent_request(&request, context))
+        .transpose()
+    {
+        Ok(body) => body,
+        Err(message) => {
+            guard.reject("invalid").await;
+            return error(StatusCode::BAD_REQUEST, message);
+        }
+    };
     // Local privacy protection inspects the request once, before any
     // candidate is tried: every failover leg then sends the same redacted
     // body, and one mapping restores the reply. The plaintext↔placeholder
@@ -758,7 +770,14 @@ pub async fn relay(
     let mut privacy_warning = None;
     if let Some(policy) = &snapshot.privacy {
         let key = crate::privacy::placeholder_key(&state.keys.backup_master_key());
-        let outcome = crate::privacy::apply(policy, &key, &mut request);
+        let outcome = if let Some(body) = &mut persistent_body {
+            let outcome = crate::privacy::apply_persistent(policy, &key, body);
+            // Per-provider prompt rewrites must start from the protected text.
+            request.system = body["instructions"].as_str().map(str::to_owned);
+            outcome
+        } else {
+            crate::privacy::apply(policy, &key, &mut request)
+        };
         if outcome.decision != crate::privacy::Decision::Allow {
             let findings: serde_json::Map<String, Value> = outcome
                 .counts
@@ -788,15 +807,21 @@ pub async fn relay(
         }
         if snapshot.log_bodies && defer_body_log {
             // Responses cannot re-encode assistant files that Chat can carry.
-            // Build every log format from the same privacy-checked request.
-            let body = crate::protocol::encode_request(inbound_protocol, &request, &request.model)
-                .or_else(|_| {
-                    crate::protocol::encode_request(Protocol::OpenAI, &request, &request.model)
-                })
-                .unwrap_or_else(|_| crate::plugin::request_json(&request));
+            // Build every log format from the same privacy-checked request; a
+            // persistent request logs its protected native body as sent.
+            let body = if let Some(body) = &persistent_body {
+                body.to_string()
+            } else {
+                crate::protocol::encode_request(inbound_protocol, &request, &request.model)
+                    .or_else(|_| {
+                        crate::protocol::encode_request(Protocol::OpenAI, &request, &request.model)
+                    })
+                    .unwrap_or_else(|_| crate::plugin::request_json(&request))
+                    .to_string()
+            };
             let _ = state
                 .store
-                .save_request_body(&request_id, &crate::relay::capped_body(&body.to_string()))
+                .save_request_body(&request_id, &crate::relay::capped_body(&body))
                 .await;
         }
     }
@@ -1061,11 +1086,21 @@ pub async fn relay(
                         let gemini_model = (*protocol == Protocol::Gemini)
                             .then(|| crate::rewrite::effective_model_for(model, &rewrite));
                         let encode_model = gemini_model.as_deref().unwrap_or(model);
-                        let mut encoded_body = match crate::protocol::encode_request(
-                            *protocol,
-                            &rewritten_request,
-                            encode_model,
-                        ) {
+                        let encoded = if let Some(body) = &persistent_body {
+                            let mut body = body.clone();
+                            body["model"] = encode_model.into();
+                            if let Some(system) = &rewritten_request.system {
+                                body["instructions"] = system.clone().into();
+                            }
+                            Ok(body)
+                        } else {
+                            crate::protocol::encode_request(
+                                *protocol,
+                                &rewritten_request,
+                                encode_model,
+                            )
+                        };
+                        let mut encoded_body = match encoded {
                             Ok(body) => body,
                             Err(message) => {
                                 // Local encoding does not spend an upstream attempt.
@@ -1090,9 +1125,6 @@ pub async fn relay(
                                 continue 'legs;
                             }
                         };
-                        if let Some(context) = persistent {
-                            crate::responses::encode_persistent_fields(&mut encoded_body, context);
-                        }
                         crate::rewrite::apply_params(&mut encoded_body, &rewrite, *protocol);
                         let effective_model = match gemini_model {
                             Some(rewritten) => rewritten,

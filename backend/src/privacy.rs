@@ -3,10 +3,10 @@
 //! upstream; the policy warns, blocks, or replaces each span with a
 //! request-scoped placeholder that the reply restores.
 //!
-//! Detection covers the shared `ChatRequest` text only: system text, message
-//! text, tool-call arguments and tool results. Opaque continuation data
-//! (`Message::responses_reasoning`, thinking blocks, plaintext reasoning) is
-//! protocol state the upstream signs or decrypts, so it is never inspected.
+//! Ordinary requests use shared `ChatRequest` text: system text, message text,
+//! tool-call arguments and tool results. Persistent Responses instead inspect
+//! the assembled native payload, including replayed items and tool schemas.
+//! Opaque continuation data must never be rewritten.
 //!
 //! A placeholder is derived from the gateway master key, so one value keeps
 //! one placeholder across turns and restarts. The plaintext↔placeholder map
@@ -290,7 +290,7 @@ enum Validator {
 }
 
 enum Boundary {
-    Number,
+    DottedNumber,
     Email,
     Ipv6,
     GenericSecret,
@@ -378,7 +378,7 @@ impl Spec {
                 continue;
             };
             let boundary_ok = match self.boundary {
-                Some(Boundary::Number) => number_boundary(text, start, end),
+                Some(Boundary::DottedNumber) => dotted_number_boundary(text, start, end),
                 Some(Boundary::Email) => email_boundary(text, end),
                 Some(Boundary::Ipv6) => ipv6_boundary(text, start, end),
                 Some(Boundary::GenericSecret) => generic_secret_boundary(text, end),
@@ -405,11 +405,14 @@ impl Spec {
 }
 
 fn builtin_specs() -> Vec<Spec> {
+    // These formats use ASCII word characters. Unicode \b treats adjacent
+    // CJK text as part of the same word. Scope ASCII mode to the boundaries
+    // so whitespace, punctuation and custom patterns keep their semantics.
     [
         // Known credential formats.
         Spec::new(
             Kind::CommonSecret,
-            r"\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+            r"(?-u:\b)(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})(?-u:\b)",
             None,
             None,
         ),
@@ -417,7 +420,7 @@ fn builtin_specs() -> Vec<Spec> {
         // Only the token is replaced; "Bearer" stays.
         Spec::new(
             Kind::CommonSecret,
-            r"(?i)\bbearer[ \t]+(?P<value>[A-Za-z0-9._~+/-]{16,}=*)",
+            r"(?i)(?-u:\b)bearer[ \t]+(?P<value>[A-Za-z0-9._~+/-]{16,}=*)",
             Some(Validator::GenericSecret),
             Some(Boundary::GenericSecret),
         ),
@@ -452,51 +455,51 @@ fn builtin_specs() -> Vec<Spec> {
         ),
         Spec::new(
             Kind::PaymentCard,
-            r"\b[0-9](?:[ -]?[0-9]){12,18}\b",
+            r"(?-u:\b)[0-9](?:[ -]?[0-9]){12,18}(?-u:\b)",
             Some(Validator::PaymentCard),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         // A numeric final domain label is typically a package version
         // (package@1.2.3), so the suffix must be alphabetic or punycode.
         Spec::new(
             Kind::Email,
-            r"(?i)\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:XN--[A-Z0-9](?:[A-Z0-9-]{0,57}[A-Z0-9])?|[A-Z]{2,63})\b",
+            r"(?i)(?-u:\b)[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?\.)+(?:XN--[A-Z0-9](?:[A-Z0-9-]{0,57}[A-Z0-9])?|[A-Z]{2,63})(?-u:\b)",
             None,
             Some(Boundary::Email),
         ),
         Spec::new(
             Kind::Account,
-            r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b",
+            r"(?-u:\b)[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}(?-u:\b)",
             Some(Validator::Iban),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Account,
-            r"(?i)\b(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9]\b",
+            r"(?i)(?-u:\b)(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9](?-u:\b)",
             Some(Validator::Account),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
-            r"\+[1-9][0-9 ()-]{8,20}[0-9]",
+            r"\+[1-9][0-9 ()-]{8,20}[0-9](?:[xX][0-9]+)?(?-u:\b)",
             Some(Validator::Phone),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
-            r"(?:\([0-9]{2,4}\)[- .]?|\b[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}\b",
+            r"(?:\([0-9]{2,4}\)[- .]?|(?-u:\b)[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}(?-u:\b)",
             Some(Validator::Phone),
-            None,
+            Some(Boundary::Number),
         ),
         // Mainland China mobile numbers.
-        Spec::new(Kind::CnMobile, r"\b1[3-9][0-9]{9}\b", None, None),
+        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::Number)),
         // Mainland China resident identity number (18 characters, GB 11643
         // checksum); the final character may be X.
         Spec::new(
             Kind::IdCard,
-            r"\b[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx]\b",
+            r"(?-u:\b)[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?-u:\b)",
             Some(Validator::IdCard),
-            None,
+            Some(Boundary::Number),
         ),
         Spec::new(Kind::Url, r#"https?://[^\s<>"'\p{Han}]+"#, None, None).map(|mut spec| {
             spec.adjust = Some(Adjust::UrlPunctuation);
@@ -504,9 +507,9 @@ fn builtin_specs() -> Vec<Spec> {
         }),
         Spec::new(
             Kind::IpAddress,
-            r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+            r"(?-u:\b)(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?-u:\b)",
             Some(Validator::IpAddress),
-            Some(Boundary::Number),
+            Some(Boundary::DottedNumber),
         ),
         Spec::new(
             Kind::IpAddress,
@@ -576,7 +579,19 @@ fn valid_payment_card(value: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
+// ASCII word boundaries allow CJK prose, but a fullwidth digit next to
+// an ASCII digit still extends the same number. A leading '+' separates it.
 fn number_boundary(text: &str, start: usize, end: usize) -> bool {
+    let fullwidth_digit = |ch: char| matches!(ch, '０'..='９');
+    let bytes = text.as_bytes();
+    !(bytes[start].is_ascii_digit() && text[..start].ends_with(fullwidth_digit)
+        || bytes[end - 1].is_ascii_digit() && text[end..].starts_with(fullwidth_digit))
+}
+
+fn dotted_number_boundary(text: &str, start: usize, end: usize) -> bool {
+    if !number_boundary(text, start, end) {
+        return false;
+    }
     // A card or address must not be just part of a longer dotted number.
     let bytes = text.as_bytes();
     if start >= 2 && bytes[start - 1] == b'.' && bytes[start - 2].is_ascii_digit() {
@@ -603,11 +618,14 @@ fn ipv6_boundary(text: &str, start: usize, end: usize) -> bool {
     let bytes = text.as_bytes();
     !(start > 0 && identifier(bytes[start - 1]))
         && bytes.get(end).is_none_or(|byte| !identifier(*byte))
-        && number_boundary(text, start, end)
+        && dotted_number_boundary(text, start, end)
 }
 
 fn valid_phone(value: &str) -> bool {
-    let digits = decimal_digits(value);
+    // The extension is private too, but only the main number counts
+    // towards the international length limit.
+    let main = value.split_once(['x', 'X']).map_or(value, |(main, _)| main);
+    let digits = decimal_digits(main);
     (10..=15).contains(&digits.len()) && !all_same(&digits)
 }
 
@@ -881,6 +899,9 @@ pub struct Outcome {
 impl Outcome {
     /// Error text for a blocked request: categories and counts, no values.
     pub fn block_message(&self) -> String {
+        if self.counts.is_empty() {
+            return "request blocked by the privacy policy: invalid function call arguments".into();
+        }
         let categories = self
             .counts
             .iter()
@@ -944,6 +965,18 @@ struct Finding<'t> {
     value: &'t str,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Half-open intervals in start order may touch at an endpoint.
+fn overlaps_in_order(left: &Finding<'_>, right: &Finding<'_>) -> bool {
+    #[cfg(test)]
+    OVERLAP_PROBES.set(OVERLAP_PROBES.get() + 1);
+    left.end > right.start
+}
+
 /// Every accepted, non-overlapping span of one text segment, in text order.
 fn detect<'t>(policy: &Policy, text: &'t str) -> Vec<Finding<'t>> {
     let mut candidates: Vec<Finding> = Vec::new();
@@ -973,17 +1006,24 @@ fn detect<'t>(policy: &Policy, text: &'t str) -> Vec<Finding<'t>> {
             .then_with(|| left.start.cmp(&right.start))
             .then_with(|| left.kind.cmp(&right.kind))
     });
-    let mut accepted: Vec<Finding> = Vec::new();
+    // Accepted spans are disjoint. Only the nearest earlier start and
+    // the first start at or after this one can conflict with the candidate.
+    let mut accepted = BTreeMap::<usize, Finding>::new();
     for candidate in candidates {
         if accepted
-            .iter()
-            .all(|finding| candidate.end <= finding.start || candidate.start >= finding.end)
+            .range(..candidate.start)
+            .next_back()
+            .is_some_and(|(_, left)| overlaps_in_order(left, &candidate))
+            || accepted
+                .range(candidate.start..)
+                .next()
+                .is_some_and(|(_, right)| overlaps_in_order(&candidate, right))
         {
-            accepted.push(candidate);
+            continue;
         }
+        accepted.insert(candidate.start, candidate);
     }
-    accepted.sort_by_key(|finding| finding.start);
-    accepted
+    accepted.into_values().collect()
 }
 
 /// Finds the sensitive spans of one text segment. With `redact` the text is
@@ -1036,29 +1076,228 @@ fn inspect_text(
     true
 }
 
+/// A single inspection shares counts and placeholder allocation across the
+/// fields of the request representation that will actually be sent.
+struct Inspection<'a> {
+    policy: &'a Policy,
+    allocator: Allocator<'a>,
+    outcome: Outcome,
+}
+
+impl<'a> Inspection<'a> {
+    fn new(policy: &'a Policy, key: &'a [u8; 32]) -> Self {
+        Self {
+            policy,
+            allocator: Allocator {
+                key,
+                issued: HashMap::new(),
+            },
+            outcome: Outcome {
+                decision: Decision::Allow,
+                counts: BTreeMap::new(),
+                redactions: Vec::new(),
+            },
+        }
+    }
+
+    fn text(&mut self, text: &mut String) -> bool {
+        inspect_text(
+            self.policy,
+            self.policy.action == Action::Redact,
+            &mut self.allocator,
+            &mut self.outcome.counts,
+            &mut self.outcome.redactions,
+            text,
+        )
+    }
+
+    // A placeholder in a JSON key, number or opaque payload would break
+    // the schema or corrupt continuation data. Fail closed on a match.
+    fn cannot_rewrite(&mut self, kind: Kind) {
+        *self.outcome.counts.entry(kind).or_default() += 1;
+        if self.policy.action == Action::Redact {
+            self.outcome.decision = Decision::Block;
+        }
+    }
+
+    fn protected(&mut self, text: &str) {
+        for finding in detect(self.policy, text) {
+            self.cannot_rewrite(finding.kind);
+        }
+    }
+
+    // Check the logical text before rewriting individual parts. A match
+    // spanning multiple parts cannot be replaced safely in any one of them.
+    fn check_text_parts(&mut self, items: &[Value]) {
+        let mut parts = items.iter().filter_map(|item| item["text"].as_str());
+        let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let mut joined = first.to_owned();
+        let mut boundaries = Vec::new();
+        for part in std::iter::once(second).chain(parts) {
+            boundaries.push(joined.len());
+            joined.push_str(part);
+        }
+        for finding in detect(self.policy, &joined) {
+            let next = boundaries.partition_point(|&end| end <= finding.start);
+            if boundaries.get(next).is_some_and(|&end| end < finding.end) {
+                self.cannot_rewrite(finding.kind);
+            }
+        }
+    }
+
+    fn native_string(&mut self, text: &mut String) -> bool {
+        // A data URI is opaque regardless of the field carrying it.
+        if text
+            .trim_start()
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            self.protected(text);
+            return false;
+        }
+        self.text(text) && self.policy.action == Action::Redact
+    }
+
+    fn invalid_arguments(&mut self, raw: &str) {
+        // A raw scan cannot see values hidden behind JSON escapes.
+        match self.policy.action {
+            Action::Warn => self.protected(raw),
+            Action::Block | Action::Redact => self.outcome.decision = Decision::Block,
+        }
+    }
+
+    fn arguments(&mut self, raw: &mut String) {
+        // Validate the document first. Read scalars with their original byte
+        // offsets so replacing a string never rounds numbers, collapses
+        // duplicate keys or changes the rest of the JSON.
+        if serde_json::from_str::<serde::de::IgnoredAny>(raw).is_err() {
+            return self.invalid_arguments(raw);
+        }
+        let before = self.outcome.counts.values().sum::<usize>();
+        let mut rest = raw.as_str();
+        let mut rewritten = String::new();
+        let mut copied = 0;
+        while !rest.is_empty() {
+            rest = rest.trim_start_matches([' ', '\t', '\r', '\n', '{', '}', '[', ']', ':', ',']);
+            if rest.is_empty() {
+                break;
+            }
+            // IgnoredAny also accepts numbers outside the f64 range. A
+            // large number must not hide later escaped keys or values.
+            let mut values =
+                serde_json::Deserializer::from_str(rest).into_iter::<serde::de::IgnoredAny>();
+            let Some(Ok(_)) = values.next() else {
+                return self.invalid_arguments(raw);
+            };
+            let start = raw.len() - rest.len();
+            let (literal, tail) = rest.split_at(values.byte_offset());
+            rest = tail;
+            // Only strings need decoding. Inspect numbers in their original
+            // spelling, including valid literals outside the f64 range.
+            if !literal.starts_with('"') {
+                if !matches!(literal, "true" | "false" | "null") {
+                    self.protected(literal);
+                }
+                continue;
+            }
+            let Ok(mut text) = serde_json::from_str::<String>(literal) else {
+                return self.invalid_arguments(raw);
+            };
+            if rest.trim_start().starts_with(':') {
+                self.protected(&text);
+            } else if self.native_string(&mut text) {
+                rewritten.push_str(&raw[copied..start]);
+                rewritten.push_str(&Value::String(text).to_string());
+                copied = start + literal.len();
+            }
+        }
+        if copied != 0 && self.outcome.decision != Decision::Block {
+            rewritten.push_str(&raw[copied..]);
+            *raw = rewritten;
+        }
+        // Some rules need the assignment context (a key and its value).
+        // Never splice a cross-field match into the serialized JSON.
+        if self.outcome.counts.values().sum::<usize>() == before
+            || (self.policy.action == Action::Redact && self.outcome.decision != Decision::Block)
+        {
+            self.protected(raw);
+        }
+    }
+
+    fn native(&mut self, value: &mut Value) {
+        match value {
+            Value::String(text) => {
+                self.native_string(text);
+            }
+            Value::Array(items) => {
+                for item in items {
+                    self.native(item);
+                }
+            }
+            Value::Object(fields) => {
+                let kind = fields.get("type").and_then(Value::as_str);
+                let function_call = kind == Some("function_call");
+                let media = matches!(kind, Some("input_image" | "input_file"));
+                for (name, field) in fields {
+                    self.protected(name);
+                    if matches!(name.as_str(), "output" | "content" | "summary")
+                        && let Value::Array(parts) = field
+                    {
+                        self.check_text_parts(parts);
+                    }
+                    match (name.as_str(), field) {
+                        ("arguments", Value::String(raw)) if function_call => self.arguments(raw),
+                        // A placeholder would point to a different resource.
+                        ("image_url" | "file_url" | "file_id", Value::String(reference))
+                            if media =>
+                        {
+                            self.protected(reference)
+                        }
+                        (
+                            "encrypted_content" | "file_data" | "data" | "model",
+                            Value::String(data),
+                        ) => {
+                            self.protected(data);
+                        }
+                        (_, field) => self.native(field),
+                    }
+                }
+            }
+            Value::Number(number) => self.protected(&number.to_string()),
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Outcome {
+        if !self.outcome.counts.is_empty() && self.outcome.decision == Decision::Allow {
+            self.outcome.decision = match self.policy.action {
+                Action::Warn => Decision::Warn,
+                Action::Block => Decision::Block,
+                Action::Redact => Decision::Redact,
+            };
+        }
+        if !self.policy.restore || self.outcome.decision != Decision::Redact {
+            self.outcome.redactions.clear();
+        }
+        self.outcome
+    }
+}
+
+pub(crate) fn apply_persistent(policy: &Policy, key: &[u8; 32], body: &mut Value) -> Outcome {
+    let mut inspection = Inspection::new(policy, key);
+    inspection.native(body);
+    inspection.finish()
+}
+
 /// Inspects a decoded request. With `redact` the request is rewritten in
 /// place before it is encoded for any upstream; the other actions leave it
 /// untouched.
 pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outcome {
-    let mut outcome = Outcome {
-        decision: Decision::Allow,
-        counts: BTreeMap::new(),
-        redactions: Vec::new(),
-    };
-    let mut allocator = Allocator {
-        key,
-        issued: HashMap::new(),
-    };
-    let redact = policy.action == Action::Redact;
+    let mut inspection = Inspection::new(policy, key);
     if let Some(system) = request.system.as_mut() {
-        inspect_text(
-            policy,
-            redact,
-            &mut allocator,
-            &mut outcome.counts,
-            &mut outcome.redactions,
-            system,
-        );
+        inspection.text(system);
     }
     for message in &mut request.messages {
         let mut changed = false;
@@ -1074,14 +1313,7 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
             let Some(text) = text else {
                 continue;
             };
-            changed |= inspect_text(
-                policy,
-                redact,
-                &mut allocator,
-                &mut outcome.counts,
-                &mut outcome.redactions,
-                text,
-            );
+            changed |= inspection.text(text);
         }
         if changed {
             message.text = message
@@ -1091,17 +1323,7 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
                 .collect();
         }
     }
-    if !outcome.counts.is_empty() {
-        outcome.decision = match policy.action {
-            Action::Warn => Decision::Warn,
-            Action::Block => Decision::Block,
-            Action::Redact => Decision::Redact,
-        };
-    }
-    if !policy.restore {
-        outcome.redactions.clear();
-    }
-    outcome
+    inspection.finish()
 }
 
 /// A dry run over one text: the categories and spans it would hit, plus the
@@ -1127,25 +1349,53 @@ pub fn dry_run(policy: &Policy, key: &[u8; 32], text: &str) -> Vec<(Kind, usize,
 /// Replaces placeholders with their original values. Values re-enter a
 /// Rust string, so quoting is handled by the protocol encoder.
 pub fn restore_text(text: &str, redactions: &[Redaction]) -> String {
+    replace_all(redactions, text.to_owned(), RestoreAs::Text)
+}
+
+enum RestoreAs {
+    Text,
+    JsonString,
+}
+
+fn replace_all(redactions: &[Redaction], mut text: String, context: RestoreAs) -> String {
     if !text.contains('<') {
-        return text.to_owned();
+        return text;
     }
-    redactions.iter().fold(text.to_owned(), |text, redaction| {
-        text.replace(&redaction.placeholder, &redaction.value)
-    })
+    for redaction in redactions {
+        if !text.contains(&redaction.placeholder) {
+            continue;
+        }
+        let encoded;
+        let replacement = match context {
+            RestoreAs::Text => redaction.value.as_str(),
+            RestoreAs::JsonString => {
+                // The argument document already supplies the surrounding
+                // quotes. Only insert the escaped contents, even in a delta.
+                encoded = serde_json::to_string(&redaction.value).expect("serialize JSON string");
+                &encoded[1..encoded.len() - 1]
+            }
+        };
+        text = text.replace(&redaction.placeholder, replacement);
+    }
+    text
 }
 
 // String fields of a native Responses output item that carry model text.
-const NATIVE_TEXT_FIELDS: [&str; 2] = ["text", "arguments"];
+const NATIVE_TEXT_FIELDS: [&str; 5] = ["text", "arguments", "refusal", "input", "output"];
 
 fn restore_native_item(value: &mut Value, redactions: &[Redaction]) {
     match value {
         Value::Object(map) => {
             for (name, field) in map.iter_mut() {
                 if NATIVE_TEXT_FIELDS.contains(&name.as_str())
-                    && let Some(text) = field.as_str()
+                    && let Value::String(text) = field
                 {
-                    *field = Value::String(restore_text(text, redactions));
+                    let context = if name == "arguments" {
+                        RestoreAs::JsonString
+                    } else {
+                        RestoreAs::Text
+                    };
+                    *text = replace_all(redactions, std::mem::take(text), context);
                 } else {
                     restore_native_item(field, redactions);
                 }
@@ -1168,9 +1418,12 @@ pub fn restore_response(response: &mut ChatResponse, redactions: &[Redaction]) {
     }
     for block in &mut response.content {
         match block {
-            ContentBlock::Text(text) => *text = restore_text(text, redactions),
+            ContentBlock::Text(text) | ContentBlock::OpenAIReasoning(text) => {
+                *text = restore_text(text, redactions)
+            }
             ContentBlock::ToolCall { arguments, .. } => {
-                *arguments = restore_text(arguments, redactions)
+                *arguments =
+                    replace_all(redactions, std::mem::take(arguments), RestoreAs::JsonString)
             }
             _ => {}
         }
@@ -1187,17 +1440,8 @@ pub fn restore_response(response: &mut ChatResponse, redactions: &[Redaction]) {
     }
 }
 
-fn replace_all(redactions: &[Redaction], text: String) -> String {
-    if !text.contains('<') {
-        return text;
-    }
-    redactions.iter().fold(text, |text, redaction| {
-        text.replace(&redaction.placeholder, &redaction.value)
-    })
-}
-
 /// Appends a delta to `pending` and returns the part that can be sent.
-fn push(redactions: &[Redaction], pending: &mut String, delta: &str) -> String {
+fn push(redactions: &[Redaction], pending: &mut String, delta: &str, context: RestoreAs) -> String {
     pending.push_str(delta);
     if let Some(position) = pending.rfind('<') {
         let tail = &pending[position..];
@@ -1207,10 +1451,10 @@ fn push(redactions: &[Redaction], pending: &mut String, delta: &str) -> String {
         }) {
             let head = pending[..position].to_owned();
             pending.drain(..position);
-            return replace_all(redactions, head);
+            return replace_all(redactions, head, context);
         }
     }
-    replace_all(redactions, std::mem::take(pending))
+    replace_all(redactions, std::mem::take(pending), context)
 }
 
 /// An empty restored text carries no event.
@@ -1230,6 +1474,7 @@ impl IntoEvent for String {
 pub struct Restorer {
     redactions: Vec<Redaction>,
     pending_text: String,
+    pending_reasoning: String,
     /// Tool-call argument tails, per tool-call index. Arguments are a JSON
     /// document assembled from deltas, so a tail is released before the
     /// call's closing event.
@@ -1245,18 +1490,23 @@ impl Restorer {
         Some(Self {
             redactions: redactions.to_vec(),
             pending_text: String::new(),
+            pending_reasoning: String::new(),
             pending_arguments: BTreeMap::new(),
         })
     }
 
     fn restore_arguments(&mut self, index: usize, delta: &str) -> Option<StreamEvent> {
         let pending = self.pending_arguments.entry(index).or_default();
-        push(&self.redactions, pending, delta)
+        push(&self.redactions, pending, delta, RestoreAs::JsonString)
             .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
     }
 
     fn settle_text(&mut self) -> Vec<StreamEvent> {
-        replace_all(&self.redactions, std::mem::take(&mut self.pending_text))
+        replace_all(
+            &self.redactions,
+            std::mem::take(&mut self.pending_text),
+            RestoreAs::Text,
+        )
             .into_event(StreamEvent::Delta)
             .into_iter()
             .collect()
@@ -1264,10 +1514,10 @@ impl Restorer {
 
     /// Releases the tail held back for one tool call, if any.
     fn settle_argument(&mut self, index: usize) -> Vec<StreamEvent> {
-        let Some(mut tail) = self.pending_arguments.remove(&index) else {
+        let Some(tail) = self.pending_arguments.remove(&index) else {
             return Vec::new();
         };
-        replace_all(&self.redactions, std::mem::take(&mut tail))
+        replace_all(&self.redactions, tail, RestoreAs::JsonString)
             .into_event(|arguments| StreamEvent::ToolCallDelta { index, arguments })
             .into_iter()
             .collect()
@@ -1279,16 +1529,30 @@ impl Restorer {
     /// the start or end of a tool call.
     pub fn restore_event(&mut self, mut event: StreamEvent) -> Vec<StreamEvent> {
         match event {
-            StreamEvent::Delta(text) => push(&self.redactions, &mut self.pending_text, &text)
-                .into_event(StreamEvent::Delta)
-                .into_iter()
-                .collect(),
-            StreamEvent::Content(ContentBlock::Text(text)) => {
-                push(&self.redactions, &mut self.pending_text, &text)
-                    .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
+            StreamEvent::Delta(text) => {
+                push(&self.redactions, &mut self.pending_text, &text, RestoreAs::Text)
+                    .into_event(StreamEvent::Delta)
                     .into_iter()
                     .collect()
             }
+            StreamEvent::Content(ContentBlock::Text(text)) => push(
+                &self.redactions,
+                &mut self.pending_text,
+                &text,
+                RestoreAs::Text,
+            )
+            .into_event(|text| StreamEvent::Content(ContentBlock::Text(text)))
+            .into_iter()
+            .collect(),
+            StreamEvent::Content(ContentBlock::OpenAIReasoning(text)) => push(
+                &self.redactions,
+                &mut self.pending_reasoning,
+                &text,
+                RestoreAs::Text,
+            )
+            .into_event(|text| StreamEvent::Content(ContentBlock::OpenAIReasoning(text)))
+            .into_iter()
+            .collect(),
             StreamEvent::ToolCallDelta { index, arguments } => self
                 .restore_arguments(index, &arguments)
                 .into_iter()
@@ -1306,7 +1570,7 @@ impl Restorer {
             | StreamEvent::Content(ContentBlock::ToolCall { .. }) => {
                 let mut events = self.settle_text();
                 if let StreamEvent::Content(ContentBlock::ToolCall { arguments, .. }) = &mut event {
-                    *arguments = restore_text(arguments, &self.redactions);
+                    *arguments = replace_all(&self.redactions, arguments, RestoreAs::JsonString);
                 }
                 events.push(event);
                 events
@@ -1320,8 +1584,18 @@ impl Restorer {
     /// without an end event.
     pub fn finish(&mut self) -> Vec<StreamEvent> {
         let mut events = self.settle_text();
+        let reasoning = replace_all(
+            &self.redactions,
+            std::mem::take(&mut self.pending_reasoning),
+            RestoreAs::Text,
+        );
+        if !reasoning.is_empty() {
+            events.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
+                reasoning,
+            )));
+        }
         for (index, tail) in std::mem::take(&mut self.pending_arguments) {
-            let restored = replace_all(&self.redactions, tail);
+            let restored = replace_all(&self.redactions, tail, RestoreAs::JsonString);
             if !restored.is_empty() {
                 events.push(StreamEvent::ToolCallDelta {
                     index,
@@ -1465,6 +1739,107 @@ mod tests {
         let outcome = apply(&policy, &key, &mut replay);
         assert_eq!(outcome.decision, Decision::Allow);
         assert_eq!(replay.messages[0].text, placeholder);
+    }
+
+    // Reference for the fixed-width rules below, with no allowlist or
+    // placeholders in the input. Keep the old linear conflict scan here.
+    fn linear_reference<'t>(policy: &Policy, text: &'t str, count: usize) -> Vec<Finding<'t>> {
+        use std::cmp::Reverse;
+        let mut candidates = Vec::new();
+        for spec in &policy.specs {
+            for (start, end, value) in spec.spans(text) {
+                candidates.push(Finding {
+                    start,
+                    end,
+                    kind: spec.kind,
+                    value,
+                });
+            }
+        }
+        assert_eq!(candidates.len(), count);
+        candidates.sort_by_key(|hit| {
+            (
+                Reverse(hit.kind.priority()),
+                Reverse(hit.end - hit.start),
+                hit.start,
+                hit.kind,
+            )
+        });
+        let mut accepted: Vec<Finding> = Vec::new();
+        for hit in candidates {
+            if accepted
+                .iter()
+                .all(|other| hit.end <= other.start || hit.start >= other.end)
+            {
+                accepted.push(hit);
+            }
+        }
+        accepted.sort_by_key(|hit| hit.start);
+        accepted
+    }
+
+    #[test]
+    fn warn_checks_at_most_two_neighbors_for_each_of_256_adjacent_hits() {
+        let mut policy = policy_with(Action::Warn);
+        policy.specs = vec![Spec::new(Kind::Email, "甲", None, None).unwrap()];
+        let text = "甲".repeat(256);
+        let expected = linear_reference(&policy, &text, 256);
+        assert_eq!(expected.len(), 256);
+        let mut request = request_with(&text);
+        OVERLAP_PROBES.set(0);
+        let outcome = apply(&policy, &[7; 32], &mut request);
+        let probes = OVERLAP_PROBES.get();
+        eprintln!("overlap probes: warn {probes}");
+        assert!((1..=512).contains(&probes), "{probes} probes");
+        assert_eq!(outcome.decision, Decision::Warn);
+        assert_eq!(
+            outcome.counts,
+            BTreeMap::from([(Kind::Email, expected.len())])
+        );
+        assert_eq!(outcome.warning_summary(), "emailx256");
+        assert!(outcome.redactions.is_empty());
+        assert_eq!(request.messages[0].text, text);
+    }
+
+    #[test]
+    fn dry_run_matches_linear_selection_with_at_most_768_probes_for_384_candidates() {
+        let mut policy = policy_with(Action::Redact);
+        // "bc" wins against a longer match with the same start, an
+        // overlap from either side, and still permits both touching spans.
+        policy.specs = [
+            (Kind::Url, "de"),
+            (Kind::Email, "甲"),
+            (Kind::Phone, "甲b"),
+            (Kind::CnMobile, "cd"),
+            (Kind::PaymentCard, "bcd"),
+            (Kind::CommonSecret, "bc"),
+        ]
+        .map(|(kind, pattern)| Spec::new(kind, pattern, None, None).unwrap())
+        .into();
+        let text = "甲bcde".repeat(64);
+        let key = [7; 32];
+        let mut allocator = Allocator {
+            key: &key,
+            issued: HashMap::new(),
+        };
+        let expected: Vec<_> = linear_reference(&policy, &text, 384)
+            .into_iter()
+            .map(|hit| {
+                (
+                    hit.kind,
+                    hit.start,
+                    hit.end,
+                    allocator.placeholder(hit.kind, hit.value),
+                )
+            })
+            .collect();
+        assert_eq!(expected.len(), 192);
+        OVERLAP_PROBES.set(0);
+        let actual = dry_run(&policy, &key, &text);
+        let probes = OVERLAP_PROBES.get();
+        eprintln!("overlap probes: dry_run {probes}");
+        assert!((1..=768).contains(&probes), "{probes} probes");
+        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1722,6 +2097,122 @@ mod tests {
     }
 
     #[test]
+    fn builtin_spans_are_exact_next_to_cjk_and_punctuation() {
+        let policy = policy_with(Action::Redact);
+        let known = format!("AKIA{}", "A".repeat(16));
+        let bearer = format!("Bearer {}", "0123456789abcdef".repeat(2));
+        for (kind, sample, offset) in [
+            (Kind::Email, "alice@example.com", 0),
+            (Kind::CnMobile, "13800138000", 0),
+            (Kind::IdCard, "11010519491231002X", 0),
+            (Kind::Phone, "415-555-2671", 0),
+            (Kind::Phone, "(415) 555-2671", 0),
+            (Kind::Phone, "+1 (415) 555-2671", 0),
+            (Kind::Phone, "+442079460018x123", 0),
+            (Kind::Phone, "+14155552671x123", 0),
+            (Kind::Phone, "+442079460018X12345", 0),
+            (Kind::IpAddress, "10.0.0.1", 0),
+            (Kind::IpAddress, "2001:db8::1", 0),
+            (Kind::Account, "DE44500105175407324931", 0),
+            (Kind::Account, "account:12345678", 0),
+            (Kind::PaymentCard, "4111-1111-1111-1111", 0),
+            (Kind::CommonSecret, known.as_str(), 0),
+            (Kind::CommonSecret, bearer.as_str(), "Bearer ".len()),
+        ] {
+            for (before, after) in [
+                ("前", "后"),
+                ("は", "です"),
+                ("은", "입니다"),
+                ("（", "），"),
+                ("", ""),
+            ] {
+                let text = format!("{before}{sample}{after}");
+                let spans = detect(&policy, &text);
+                assert_eq!(spans.len(), 1, "{kind:?} between {before} and {after}");
+                assert_eq!(spans[0].kind, kind);
+                assert_eq!(spans[0].start, before.len() + offset);
+                assert_eq!(spans[0].end, before.len() + sample.len());
+            }
+        }
+    }
+
+    #[test]
+    fn fullwidth_digits_do_not_split_numeric_identifiers() {
+        let policy = policy_with(Action::Redact);
+        for number in [
+            "13800138000",
+            "110105199003071239",
+            "4111111111111111",
+            "10.0.0.1",
+            "415-555-2671",
+        ] {
+            assert_eq!(detect(&policy, number).len(), 1, "{number}");
+            for text in [
+                format!("２{number}４"),
+                format!("２{number}"),
+                format!("{number}４"),
+            ] {
+                assert!(detect(&policy, &text).is_empty(), "{text}");
+            }
+        }
+        assert!(detect(&policy, "前+442079460018x123４后").is_empty());
+    }
+
+    #[test]
+    fn builtin_boundaries_do_not_extract_ascii_fragments() {
+        let policy = policy_with(Action::Redact);
+        let email = detect(&policy, "邮箱fooalice@example.com收");
+        assert_eq!(email.len(), 1);
+        assert_eq!(email[0].value, "fooalice@example.com");
+        for text in [
+            "x13800138000",
+            "13800138000_",
+            "1138001380001",
+            "x11010519491231002X",
+            "11010519491231002X9",
+            // The #265 example has an invalid checksum (expected 9).
+            "身份证110105199003071234",
+            "x415-555-2671",
+            "415-555-2671a",
+            "415-555-26710",
+            "+14155552671x",
+            "前+442079460018x后",
+            "前+442079460018abc后",
+            "前+14155552671xabc后",
+            "前+14155552671x123abc后",
+            "+14155552671123456",
+            "前+14155552671123456x123后",
+            "x10.0.0.1",
+            "10.0.0.1_",
+            "12345.10.0.0.1",
+            "10.0.0.1.23456",
+            "xDE44500105175407324931",
+            "_account:12345678",
+            "account:12345678x",
+            "x4111111111111111",
+            "4111111111111111_",
+            "41111111111111111111",
+            "alice@example.com123",
+            "package@1.2.3",
+            "版本v1.2.3.4",
+            "时间12:30",
+            "2026-01-01T12:34:56Z",
+        ] {
+            assert!(detect(&policy, text).is_empty(), "{text}");
+        }
+        let known = format!("AKIA{}", "A".repeat(16));
+        assert!(detect(&policy, &format!("x{known}")).is_empty());
+        assert!(detect(&policy, &format!("{known}9")).is_empty());
+        assert!(
+            detect(
+                &policy,
+                &format!("xBearer {}", "0123456789abcdef".repeat(2))
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn validator_rejects_false_positives() {
         assert!(valid_payment_card("4111-1111-1111-1111"));
         assert!(valid_payment_card("4111 1111 1111 1111"));
@@ -1846,6 +2337,117 @@ mod tests {
     }
 
     #[test]
+    fn persistent_privacy_protects_native_only_fields_even_without_restoration() {
+        let mut policy = policy_with(Action::Redact);
+        policy.restore = false;
+        let mut body = serde_json::json!({
+            "input":[{"type":"reasoning","encrypted_content":"sealed"}],
+            "tools":[{"type":"clock","note":"a@b.com"}],
+            "user":"a@b.com"
+        });
+        let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(outcome.counts[&Kind::Email], 2);
+        assert!(outcome.redactions.is_empty());
+        assert_eq!(body["input"][0]["encrypted_content"], "sealed");
+        assert_eq!(body["user"], body["tools"][0]["note"]);
+        assert!(body["user"].as_str().unwrap().starts_with("<email_"));
+    }
+
+    #[test]
+    fn persistent_privacy_blocks_matches_that_cannot_be_rewritten_safely() {
+        let policy = policy_with(Action::Redact);
+        for mut body in [
+            serde_json::json!({"input":[{"type":"reasoning","encrypted_content":"a@b.com"}]}),
+            serde_json::json!({"tools":[{"parameters":{"properties":{"a@b.com":{}}}}]}),
+            serde_json::json!({"input":[{"number":13800138000_i64}]}),
+            serde_json::json!({"input":[{"type":"function_call_output","call_id":"c",
+                "output":[{"type":"input_text","text":"a@"},{"type":"input_text","text":"b.com"}]}]}),
+        ] {
+            let original = body.clone();
+            let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+            assert_eq!(outcome.decision, Decision::Block);
+            assert_eq!(body, original);
+        }
+    }
+
+    #[test]
+    fn persistent_privacy_preserves_unmatched_media_references_verbatim() {
+        use serde_json::json;
+        let mut body = json!({"input":[{"role":"user","content":[
+            {"type":"input_image","image_url":"https://cdn.example.org/a%2Fb.png?size=L"},
+            {"type":"input_file","file_url":"https://cdn.example.org/a%20b.pdf"},
+            {"type":"input_file","file_id":"file-AbCd"},
+            {"type":"input_image","file_id":"file-XyZ"}
+        ]}]});
+        let original = body.clone();
+        for action in [Action::Redact, Action::Block] {
+            let mut policy = policy_with(action);
+            policy.allowlist = Allowlist::from_settings(Some(&json!(["cdn.example.org"])));
+            let outcome = apply_persistent(&policy, &Default::default(), &mut body);
+            assert_eq!(outcome.decision, Decision::Allow);
+            assert_eq!(body, original);
+        }
+    }
+
+    #[test]
+    fn persistent_privacy_checks_decoded_arguments_and_preserves_json_literals() {
+        use serde_json::json;
+        let policy = policy_with(Action::Redact);
+        let raw = r#"{ "items": [1e400,"a\u0040b.com",true,null,1.2300], "n":42, "n":43 }"#;
+        let mut body = json!({"type":"function_call","arguments":raw});
+        let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert_eq!(outcome.counts, BTreeMap::from([(Kind::Email, 1)]));
+        let replacement = &outcome.redactions[0].placeholder;
+        assert_eq!(body["arguments"], raw.replace(r"a\u0040b.com", replacement));
+        serde_json::from_str::<serde::de::IgnoredAny>(body["arguments"].as_str().unwrap()).unwrap();
+
+        for raw in [
+            r#"{"nested":[{"a\u0040b.com":1}]}"#,
+            r#"{"n":13800138000}"#,
+            r#"{"to":"a@b.com""#,
+            r#"{"url":" DATA:text/plain,a@b.com"}"#,
+        ] {
+            let mut body = json!({"type":"function_call","arguments":raw});
+            let outcome = apply_persistent(&policy, &[7; 32], &mut body);
+            assert_eq!(outcome.decision, Decision::Block);
+            assert_eq!(body["arguments"], raw);
+            assert!(outcome.redactions.is_empty());
+        }
+    }
+
+    #[test]
+    fn restores_responses_reasoning_separately_from_answer_text() {
+        let mut request = request_with("a@b.com");
+        let redactions = apply(&policy_with(Action::Redact), &[7; 32], &mut request).redactions;
+        let (head, tail) = redactions[0].placeholder.split_at(5);
+        let reasoning =
+            |text: &str| StreamEvent::Content(ContentBlock::OpenAIReasoning(text.into()));
+        let mut restorer = Restorer::new(&redactions).unwrap();
+        assert!(restorer.restore_event(reasoning(head)).is_empty());
+        assert_eq!(
+            restorer.restore_event(StreamEvent::Delta("answer".into())),
+            vec![StreamEvent::Delta("answer".into())],
+        );
+        assert_eq!(
+            restorer.restore_event(reasoning(tail)),
+            vec![reasoning("a@b.com")]
+        );
+        assert!(restorer.restore_event(reasoning(head)).is_empty());
+        assert_eq!(restorer.finish(), vec![reasoning(head)]);
+
+        // A complete placeholder shorter than another mapping can be held
+        // until the terminal frame too.
+        let mut request = request_with("a@b.com 10.0.0.1");
+        let redactions = apply(&policy_with(Action::Redact), &[7; 32], &mut request).redactions;
+        let mut restorer = Restorer::new(&redactions).unwrap();
+        let mut events = restorer.restore_event(reasoning(&redactions[0].placeholder));
+        events.extend(restorer.finish());
+        assert_eq!(events, vec![reasoning("a@b.com")]);
+    }
+
+    #[test]
     fn restorer_releases_argument_tails_before_the_call_ends() {
         let policy = policy_with(Action::Redact);
         let key = placeholder_key(&[7; 32]);
@@ -1917,6 +2519,84 @@ mod tests {
     }
 
     #[test]
+    fn escaped_tool_arguments_round_trip_in_complete_calls_and_four_byte_deltas() {
+        use serde_json::json;
+        let label = "tag \"first\"\\path\nsecond";
+        let rules = json!([{"kind":"account", "pattern":regex::escape(label)}]);
+        validate_setting("privacy_custom_rules", &rules).unwrap();
+        let policy = policy(&HashMap::from([
+            ("privacy_enabled".into(), json!(true)),
+            ("privacy_custom_rules".into(), rules),
+        ]))
+        .unwrap();
+        let original = json!({"label":label,"to":"alice@example.com"});
+        let mut item = json!({"type":"function_call","arguments":original.to_string()});
+        let outcome = apply_persistent(&policy, &Default::default(), &mut item);
+        assert_eq!(outcome.decision, Decision::Redact);
+        let arguments = item["arguments"].as_str().unwrap().to_owned();
+        let sent: Value = serde_json::from_str(&arguments).unwrap();
+        let placeholder = sent["label"].as_str().unwrap();
+        assert!(placeholder.starts_with("<account_"));
+        assert!(sent["to"].as_str().unwrap().starts_with("<email_"));
+
+        let call = ContentBlock::ToolCall {
+            id: "c".into(),
+            name: "send".into(),
+            arguments: arguments.clone(),
+        };
+        let mut response = ChatResponse::from_content(
+            "r".into(),
+            "m".into(),
+            vec![ContentBlock::Text(placeholder.into()), call.clone()],
+            crate::protocol::FinishReason::ToolUse,
+            1,
+            1,
+        );
+        response.native_responses_output = Some(vec![item]);
+        restore_response(&mut response, &outcome.redactions);
+        assert_eq!(response.text, label);
+        let check = |raw: &str| assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), original);
+        let ContentBlock::ToolCall {
+            arguments: complete,
+            ..
+        } = &response.content[1]
+        else {
+            panic!("missing tool call");
+        };
+        check(complete);
+        let output = response.native_responses_output.unwrap();
+        check(output[0]["arguments"].as_str().unwrap());
+
+        let mut restorer = Restorer::new(&outcome.redactions).unwrap();
+        assert_eq!(
+            restorer.restore_event(StreamEvent::Content(call)),
+            vec![StreamEvent::Content(response.content[1].clone())]
+        );
+        let mut restored = String::new();
+        for chunk in arguments.as_bytes().chunks(4) {
+            for event in restorer.restore_event(StreamEvent::ToolCallDelta {
+                index: 0,
+                arguments: std::str::from_utf8(chunk).unwrap().into(),
+            }) {
+                let StreamEvent::ToolCallDelta {
+                    index: 0,
+                    arguments,
+                } = event
+                else {
+                    panic!("unexpected tool call event");
+                };
+                restored.push_str(&arguments);
+            }
+        }
+        assert_eq!(
+            restorer.restore_event(StreamEvent::ToolCallEnd { index: 0 }),
+            vec![StreamEvent::ToolCallEnd { index: 0 }]
+        );
+        assert!(restorer.finish().is_empty());
+        check(&restored);
+    }
+
+    #[test]
     fn restore_response_handles_text_arguments_and_native_output() {
         let redactions = vec![Redaction {
             placeholder: "<email_0123456789abcdef>".into(),
@@ -1932,6 +2612,7 @@ mod tests {
                     name: "send".into(),
                     arguments: "{\"to\":\"<email_0123456789abcdef>\"}".into(),
                 },
+                ContentBlock::OpenAIReasoning("think <email_0123456789abcdef>".into()),
             ],
             crate::protocol::FinishReason::ToolUse,
             1,
@@ -1939,7 +2620,10 @@ mod tests {
         );
         response.native_responses_output = Some(vec![serde_json::json!({
             "type": "message",
-            "content": [{"type": "output_text", "text": "hi <email_0123456789abcdef>"}]
+            "content": [
+                {"type": "output_text", "text": "hi <email_0123456789abcdef>"},
+                {"type": "refusal", "refusal": "no <email_0123456789abcdef>"}
+            ]
         })]);
         restore_response(&mut response, &redactions);
         assert_eq!(response.text, "reply a@b.com");
@@ -1948,8 +2632,11 @@ mod tests {
         };
         assert_eq!(arguments, "{\"to\":\"a@b.com\"}");
         assert_eq!(
-            response.native_responses_output.unwrap()[0]["content"][0]["text"],
-            "hi a@b.com"
+            response.content[2],
+            ContentBlock::OpenAIReasoning("think a@b.com".into())
         );
+        let items = response.native_responses_output.unwrap();
+        assert_eq!(items[0]["content"][0]["text"], "hi a@b.com");
+        assert_eq!(items[0]["content"][1]["refusal"], "no a@b.com");
     }
 }
