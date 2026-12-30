@@ -241,8 +241,8 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
             }
         }
     }
-    let normalizer = ModelNormalizer::without_mappings(rules);
-    let mut mappings_by_key: HashMap<String, String> = HashMap::new();
+    let normalizer = ModelNormalizer::new(rules);
+    let mut mappings_by_key = HashMap::new();
     for (index, (raw_variant, raw_canonical)) in rules.explicit_mappings.iter().enumerate() {
         let variant = raw_variant.trim();
         let canonical = raw_canonical.trim().to_lowercase();
@@ -267,15 +267,53 @@ pub fn validate(rules: &NormalizeRules) -> Result<(), String> {
             if key.is_empty() {
                 return Err(format!("explicit mapping {} must not be empty", index + 1));
             }
-            if let Some(previous) = mappings_by_key.get(&key)
-                && previous != &canonical
-            {
+            let (previous, _) = mappings_by_key
+                .entry(key.clone())
+                .or_insert_with(|| (canonical.clone(), index + 1));
+            if previous != &canonical {
                 return Err(format!(
                     "mapping conflict on '{key}': '{previous}' vs '{canonical}'"
                 ));
             }
-            mappings_by_key.insert(key, canonical.clone());
         }
+    }
+
+    // Check original names after conflicts, even for previously visited targets.
+    // An alias resolving to itself (a-cc → a) is a valid fixed point.
+    let mut checked = HashSet::new();
+    for (index, (variant, canonical)) in rules.explicit_mappings.iter().enumerate() {
+        let source = variant.trim().to_lowercase();
+        let mut current = canonical.trim().to_lowercase();
+        if source == current {
+            return Err(format!(
+                "explicit mapping {} maps '{source}' to itself",
+                index + 1
+            ));
+        }
+        if checked.contains(&current) {
+            continue;
+        }
+
+        // Follow the same single hop as catalog lookup. Cache completed paths
+        // so shared tails are traversed only once, without recursion.
+        let mut path = HashSet::from([source]);
+        while !checked.contains(&current) {
+            let next = normalizer.names(&current).1;
+            if next == current {
+                path.insert(current);
+                break;
+            }
+            if path.contains(&next) {
+                // Stable targets have identical full and base lookup keys.
+                let edge = mappings_by_key[&dot_dash_key(&current)].1;
+                return Err(format!(
+                    "explicit mapping {edge} closes a cycle at '{next}'"
+                ));
+            }
+            path.insert(current);
+            current = next;
+        }
+        checked.extend(path);
     }
     Ok(())
 }
@@ -618,6 +656,100 @@ mod tests {
         .unwrap();
         assert!(validate(&rules(&[], &[], &[("x", "bad/name")])).is_err());
         assert!(validate(&rules(&[], &[], &[("", "x")])).is_err());
+    }
+
+    #[test]
+    fn mapping_conflicts_precede_original_self_loops() {
+        let conflict = rules(&[], &[], &[("a", "a"), ("A", "b")]);
+        assert!(
+            validate(&conflict)
+                .unwrap_err()
+                .contains("mapping conflict")
+        );
+
+        // A previous path may already have reached this fixed point.
+        let self_loop = rules(&[], &[], &[("start", "a"), (" A ", " a ")]);
+        assert_eq!(
+            validate(&self_loop).unwrap_err(),
+            "explicit mapping 2 maps 'a' to itself"
+        );
+    }
+
+    #[test]
+    fn mapping_cycles_are_rejected_in_either_order() {
+        for pairs in [
+            vec![("A", "a")],
+            vec![("a", "b"), ("b", "a")],
+            vec![("a-cc", "b"), ("b", "a")],
+            vec![("openai-a", "b"), ("b", "a")],
+            vec![("org/a", "b"), ("b", "a")],
+            vec![("a-b", "c"), ("c", "a.b")],
+            vec![("org/openai-a-cc", "b"), ("b", "c"), ("c", "a")],
+        ] {
+            let mut candidate = rules(&[], &[], &pairs);
+            for _ in 0..2 {
+                assert!(validate(&candidate).is_err(), "{candidate:?}");
+                candidate.explicit_mappings.reverse();
+            }
+        }
+
+        let chain = rules(&[], &[], &[("start", "a"), (" A ", "B"), ("b", " A ")]);
+        assert_eq!(
+            validate(&chain).unwrap_err(),
+            "explicit mapping 3 closes a cycle at 'a'"
+        );
+    }
+
+    #[test]
+    fn mapping_fixed_points_and_chains_preserve_one_hop_lookup() {
+        for pairs in [
+            vec![("a-cc", "a")],
+            vec![("a-b", "a.b")],
+            vec![("a", "b"), ("b", "c")],
+            vec![("a", "b"), ("c", "b")],
+        ] {
+            let mut candidate = rules(&[], &[], &pairs);
+            for _ in 0..2 {
+                validate(&candidate).unwrap();
+                let normalizer = ModelNormalizer::new(&candidate);
+                for &(source, target) in &pairs {
+                    assert_eq!(normalizer.names(source).1, target);
+                }
+                candidate.explicit_mappings.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn merged_suffix_update_can_create_a_mapping_cycle() {
+        let mut settings = HashMap::from([(
+            MAPPINGS_KEY.to_string(),
+            serde_json::json!([
+                {"variant": "a-extra", "canonical": "b"},
+                {"variant": "b", "canonical": "a"}
+            ]),
+        )]);
+        validate(&rules_from_settings(&settings).unwrap()).unwrap();
+        settings.insert(SUFFIXES_KEY.to_string(), serde_json::json!(["-extra"]));
+        let merged = rules_from_settings(&settings).unwrap();
+        assert!(validate(&merged).unwrap_err().contains("cycle"));
+    }
+
+    #[test]
+    fn long_alias_chain_and_tail_cycle_are_checked_iteratively() {
+        let mut candidate = NormalizeRules {
+            explicit_mappings: (0..20_000)
+                .map(|i| (format!("org/openai-m{i}-cc"), format!("m{}", i + 1)))
+                .collect(),
+            ..Default::default()
+        };
+        validate(&candidate).unwrap();
+        candidate.explicit_mappings.last_mut().unwrap().1 = "m1234".to_string();
+        assert!(validate(&candidate).unwrap_err().contains("cycle"));
+        candidate.explicit_mappings.reverse();
+        assert!(validate(&candidate).unwrap_err().contains("cycle"));
+        candidate.explicit_mappings[0].1 = "m20000".to_string();
+        validate(&candidate).unwrap();
     }
 
     #[test]
