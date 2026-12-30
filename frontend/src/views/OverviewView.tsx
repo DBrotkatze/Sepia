@@ -266,14 +266,16 @@ export function OverviewView({
       // Answers served earlier (in this tab, or persisted for the aggregate
       // reads) fill each region at once; the network answers then replace
       // them region by region, as each region's own requests settle.
+      const requests = new Map(urls.filter((url) => url !== null).map((url) => [url, readCache.beginRequest(url)]))
       loadOverviewTiers<unknown>({
         requests: urls,
         tiers: SLOT_TIERS,
         cached: (url) => readCache.get(url),
         read: (url) => api(url),
-        remember: (url, value) => readCache.remember(url, value, true),
+        remember: (url, value) => requests.get(url)?.remember(value, true),
         apply,
         settled: () => {
+          for (const request of requests.values()) request.finish()
           inFlight.current = Math.max(0, inFlight.current - 1)
           if (rerun.current && inFlight.current === 0) {
             rerun.current = false
