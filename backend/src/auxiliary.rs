@@ -1336,7 +1336,7 @@ async fn forward(
                                         "settlement failed after unreadable task response for {request_id}: {cause}"
                                     );
                                 }
-                                return response;
+                                return *response;
                             }
                             retryable_failure = true;
                             continue 'addresses;
@@ -1614,7 +1614,7 @@ mod usage_tokens_tests {
 
 enum BodyReadFailure {
     Retry,
-    Terminal(axum::response::Response),
+    Terminal(Box<axum::response::Response>),
 }
 
 async fn read_success_body(
@@ -1624,10 +1624,10 @@ async fn read_success_body(
     match response.bytes().await {
         Ok(bytes) => Ok(bytes.to_vec()),
         // A successful status may already represent a billable task.
-        Err(_) if is_task => Err(BodyReadFailure::Terminal(error(
+        Err(_) if is_task => Err(BodyReadFailure::Terminal(Box::new(error(
             StatusCode::BAD_GATEWAY,
             "upstream task response body unavailable; upstream task may already exist",
-        ))),
+        )))),
         Err(_) => Err(BodyReadFailure::Retry),
     }
 }
@@ -1676,7 +1676,7 @@ mod success_body_tests {
                 assert_eq!(response.status(), StatusCode::OK);
                 match read_success_body(response, is_task).await {
                     Ok(bytes) => return passthrough(StatusCode::OK, None, bytes),
-                    Err(BodyReadFailure::Terminal(response)) => return response,
+                    Err(BodyReadFailure::Terminal(response)) => return *response,
                     Err(BodyReadFailure::Retry) => continue,
                 }
             }
