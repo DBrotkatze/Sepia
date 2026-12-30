@@ -188,12 +188,8 @@ fn tunnel_endpoint(host: &str, port: i64) -> Option<(String, i64)> {
 fn parse_vmess(line: &str) -> Option<FeedNode> {
     let payload = line.strip_prefix("vmess://")?;
     // Some airports wrap the JSON in a second URL-encoding layer.
-    let payload = if payload.starts_with("eyJ") {
-        payload.to_string()
-    } else {
-        percent_decode(payload)
-    };
-    let decoded = decode_base64(&payload).ok()?;
+    // Escapes may appear only in the trailing Base64 padding.
+    let decoded = decode_base64(&percent_decode(payload)).ok()?;
     let value: Value = serde_json::from_str(&decoded).ok()?;
     let host = value.get("add").and_then(Value::as_str)?;
     let port = match value.get("port") {
@@ -1115,6 +1111,29 @@ mod tests {
             "vmess://{}\n",
             base64::engine::general_purpose::STANDARD.encode(json)
         )
+    }
+
+    fn check_vmess_padding(json: &str, padding: &str) {
+        let link = vmess_link(json);
+        let unpadded = link.trim_end().strip_suffix(padding).unwrap();
+        assert!(!unpadded.ends_with('='));
+        let plain = parse_feed("raw", &link).unwrap();
+        assert_eq!((plain.nodes.len(), plain.skipped), (1, 0));
+        assert_eq!(parse_feed("raw", unpadded).unwrap(), plain);
+        let escaped = link.replace('=', "%3D");
+        let parsed = parse_feed("raw", &escaped).unwrap();
+        assert_eq!((parsed.nodes.len(), parsed.skipped), (1, 0));
+        assert_eq!(parsed, plain);
+    }
+
+    #[test]
+    fn vmess_escaped_single_padding() {
+        check_vmess_padding(r#"{"add":"vm.example","port":443,"id":"node1"}"#, "=");
+    }
+
+    #[test]
+    fn vmess_escaped_double_padding() {
+        check_vmess_padding(r#"{"add":"vm.example","port":443,"id":"node"}"#, "==");
     }
 
     #[test]
