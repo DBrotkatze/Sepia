@@ -209,13 +209,14 @@ fn read_remotes(directory: &Path) -> Result<Vec<RemoteStored>, RemoteSaveError> 
     if bytes.len() > REMOTE_FILE_LIMIT {
         return Err(invalid());
     }
-    if let Ok(file) = serde_json::from_slice::<RemoteFile>(&bytes) {
+    let contents = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    if let Ok(file) = serde_json::from_str::<RemoteFile>(contents) {
         if file.version != 2 {
             return Err(invalid());
         }
         return Ok(file.destinations);
     }
-    match serde_json::from_slice::<LegacyS3>(&bytes) {
+    match serde_json::from_str::<LegacyS3>(contents) {
         Ok(legacy) => Ok(vec![RemoteStored {
             id: LEGACY_S3_ID.into(),
             name: "S3".into(),
@@ -1996,6 +1997,9 @@ mod tests {
 
     #[test]
     fn creating_a_remote_preserves_damaged_settings_and_initializes_a_missing_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let directory = tempfile::tempdir().unwrap();
         let copies = tempfile::tempdir().unwrap();
         let input = RemoteInput {
@@ -2015,11 +2019,26 @@ mod tests {
         ));
         assert_eq!(fs::read(&path).unwrap(), damaged);
 
-        fs::remove_file(path).unwrap();
+        fs::remove_file(&path).unwrap();
         let id = create_remote(directory.path(), &keys, &input).unwrap();
         let stored = load_remotes(directory.path());
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].id, id);
+
+        let mut damaged = fs::read(&path).unwrap();
+        assert_eq!(damaged.pop(), Some(b'}'));
+        damaged.extend_from_slice(b",\"note\":\"\xff\"}");
+        fs::write(&path, &damaged).unwrap();
+        #[cfg(unix)]
+        let inode = fs::metadata(&path).unwrap().ino();
+
+        assert!(matches!(
+            set_remote_enabled(directory.path(), &id, false),
+            Err(RemoteSaveError::Storage(_))
+        ));
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read(&path).unwrap(), damaged);
     }
 
     #[test]
