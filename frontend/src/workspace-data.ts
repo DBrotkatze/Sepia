@@ -142,9 +142,12 @@ export async function completeWorkspaceMutation<Value>(
   operation: () => Promise<Value>,
   refresh: () => Promise<void>,
   onRefreshError: (cause: unknown) => void,
+  shouldNotifyRefreshError: () => boolean = () => true,
 ): Promise<Value> {
   const result = await operation()
-  try { await refresh() } catch (cause) { onRefreshError(cause) }
+  try { await refresh() } catch (cause) {
+    if (shouldNotifyRefreshError()) onRefreshError(cause)
+  }
   return result
 }
 
