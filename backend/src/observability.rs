@@ -740,6 +740,7 @@ impl Store {
     /// open `streaming` attempt placeholder with it.
     pub async fn recover_orphaned_requests(&self) -> Result<u64, String> {
         self.recover_orphaned_quota().await?;
+        self.recover_orphaned_realtime_sessions().await?;
         let mut recovered = 0;
         loop {
             let ids: Vec<String> = sqlx::query_scalar(
@@ -774,6 +775,31 @@ impl Store {
                 return Ok(recovered);
             }
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    // A previous startup may have already cancelled the parent request.
+    // Recover sessions independently, leaving counters and event history intact.
+    async fn recover_orphaned_realtime_sessions(&self) -> Result<(), String> {
+        loop {
+            // Materialize the limited batch in a derived table for MySQL.
+            let recovered = sqlx::query(
+                "UPDATE realtime_sessions
+                 SET status = 'cancelled', close_reason = 'gateway_restart', ended_at = ?
+                 WHERE status IN ('connecting', 'open') AND id IN (
+                     SELECT id FROM (
+                         SELECT id FROM realtime_sessions
+                         WHERE status IN ('connecting', 'open') LIMIT 100
+                     ) AS orphans
+                 )",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .rows_affected();
+            if recovered < 100 {
+                return Ok(());
+            }
         }
     }
     pub async fn request_bodies(
