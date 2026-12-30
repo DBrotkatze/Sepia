@@ -97,15 +97,23 @@ export class ApiError extends Error {
   }
 }
 
+type ApiOptions<T> =
+  | (RequestInit & { inFlight?: never })
+  | ({ inFlight: Map<string, Promise<T>> } & { [K in keyof RequestInit]?: never })
+
 export function apiClient(fetcher: typeof fetch = fetch) {
   const request = async <T>(url: string, options: RequestInit = {}): Promise<T> => {
     const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData
+    // Spreading a Headers instance or a list of pairs loses the header names.
+    const headers = typeof Headers !== 'undefined' && (options.headers instanceof Headers || Array.isArray(options.headers))
+      ? Object.fromEntries(new Headers(options.headers))
+      : options.headers
     const response = await fetcher(url, {
       credentials: 'same-origin',
       ...options,
       headers: {
         ...(options.body && !isForm ? { 'content-type': 'application/json' } : {}),
-        ...options.headers,
+        ...headers,
       },
     })
     const text = response.status === 204 ? '' : await response.text()
@@ -134,9 +142,11 @@ export function apiClient(fetcher: typeof fetch = fetch) {
 
   // Only plain GETs opt in. Each poller owns its map so a refresh can detach
   // earlier reads without sharing data between components or sessions.
-  return <T>(url: string, options: RequestInit | { inFlight: Map<string, Promise<T>> } = {}): Promise<T> => {
+  return <T>(url: string, options: ApiOptions<T> = {}): Promise<T> => {
     if (!('inFlight' in options)) return request<T>(url, options)
-    const { inFlight } = options
+    const { inFlight, ...init } = options
+    // Untyped callers may mix the two. Forward every fetch option without sharing.
+    if (!inFlight || Object.keys(init).length) return request<T>(url, init)
     const pending = inFlight.get(url)
     if (pending) return pending
     const read = request<T>(url).finally(() => {
